@@ -1,0 +1,14 @@
+[package]
+name = "tslan-cert-engine"
+description = "The tester's engine: the harness a test runs against, the simulated network, and emulated peers that misbehave on request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gptp.workspace = true

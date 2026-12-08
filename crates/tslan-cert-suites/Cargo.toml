@@ -1,0 +1,19 @@
+[package]
+name = "tslan-cert-suites"
+description = "The tslan-cert tests, one module per tsLAN profile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gptp.workspace = true
+tslan-cert-engine.workspace = true
+
+[dev-dependencies]
+tslan-cert-catalog.workspace = true
+tslan-faulty-dut.workspace = true
