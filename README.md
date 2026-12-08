@@ -1,0 +1,33 @@
+# tslan-cert
+
+A conformance test tool for the [tsLAN profiles](https://github.com/tslan-org/profiles). It checks whether an endpoint or a bridge meets the profiles it claims, for a developer at their desk, for a vendor's CI, and for tsLAN certification.
+
+Early work: see the [guide](docs/guide.md) to use it and to certify a device, and the [plan](docs/plan.md) for what comes next. Today it has the first AVB Core gPTP tests, run against a built-in simulated device; runs on a network port come next.
+
+## Try it
+
+```sh
+cargo run -p tslan-cert -- list
+cargo run -p tslan-cert -- run --sim
+cargo run -p tslan-cert -- run --sim --fault late-response
+cargo run -p tslan-cert -- coverage
+```
+
+`run --sim` runs every test against a simulated device on simulated time, in well under a second. `--fault` makes that device break one requirement (`tslan-cert faults` lists them), and the tests for that requirement must then fail and every other test pass. Results go to `tslan-cert-results/results.json`.
+
+## Layout
+
+| Crate | What it holds |
+|---|---|
+| `tslan-cert-engine` | The harness a test runs against, the simulated network, and emulated neighbors that misbehave on request |
+| `tslan-cert-catalog` | The requirement IDs of each profile, read from the profiles it embeds |
+| `tslan-cert-suites` | The tests, one module per profile |
+| `tslan-cert-report` | Results as JSON and text |
+| `tslan-faulty-dut` | A simulated device that breaks one requirement at a time, for testing the tests |
+| `tslan-cert` | The command line |
+
+The catalog embeds each profile's title, version and Conformance section, copied from a checkout of tslan-org/profiles with `scripts/sync-profiles.sh`; `crates/tslan-cert-catalog/profiles/SOURCE` records the commit.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
