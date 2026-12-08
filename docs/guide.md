@@ -242,9 +242,9 @@ The command exits with status 0 when no test failed, 1 when at least one did, an
 
 ## 8. Certify a device
 
-tsLAN certification is self-run, and it happens on GitHub. You run the tests yourself with a released version of tslan-cert and submit the result as a pull request to the certifications repository. A workflow checks it, a tsLAN maintainer reviews it, and merging it lists your device. Because the profiles and the tool are both open, anyone can check your result and repeat the run.
+tsLAN certification is self-run, and it happens on GitHub. You run the tests yourself with a released version of tslan-cert and submit the result as a pull request to the certifications repository, [tslan-org/cert](https://github.com/tslan-org/cert). A workflow checks it, a tsLAN maintainer reviews it, and merging it lists your device. Because the profiles and the tool are both open, anyone can check your result and repeat the run.
 
-All of this is planned: the tool cannot make a certification run yet, and the certifications repository, `tslan-org/cert`, does not exist yet.
+All of this is planned: the tool cannot make a certification run yet, and the certifications repository opens for submissions when the tool is complete.
 
 ### Before you start
 

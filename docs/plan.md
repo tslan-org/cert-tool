@@ -381,9 +381,11 @@ Every test has to be shown to pass a good DUT and fail a bad one.
 
 The profiles are open, and the tool is too, so certification rests on
 evidence anyone can check. It is tracked, checked and published on
-GitHub, in a public repository of listings, `tslan-org/cert`. A
-listing, everything it rests on and every change to it are in that
-repository's history.
+GitHub, in a public repository of listings,
+[tslan-org/cert](https://github.com/tslan-org/cert). A listing,
+everything it rests on and every change to it are in that repository's
+history. The repository exists, with only a README, and opens for
+submissions when the tool is complete.
 
 1. **Run.** The vendor runs `tslan-cert run --certify` on a released
    version of the tool, then `tslan-cert verify` on the bundle.
