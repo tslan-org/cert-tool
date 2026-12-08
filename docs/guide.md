@@ -149,7 +149,7 @@ You do not write it from scratch. On its first run, the tool discovers the devic
 
 ```text
 studio-mic: talker of AAF 48 kHz, 2 and 8 channels, Classes A and B; answers GET_LITE_STATUS.
-Profiles: AVB Core 0.1, Basic Audio 1.1, AVB Lite 1.0. Restart: ATDECC REBOOT.
+Profiles: AVB Core 0.9, Basic Audio 1.1, AVB Lite 1.0. Restart: ATDECC REBOOT.
 Accept, or edit?
 ```
 
@@ -215,7 +215,7 @@ Every run writes `results.json` to `tslan-cert-results/`, or to the folder given
   "tool": "tslan-cert",
   "tool_version": "0.1.0",
   "dut": "simulated DUT, fault early-ascapable: sets asCapable after its first exchange",
-  "profiles_source": "tslan-org/profiles 571a68530926",
+  "profiles_source": "tslan-org/profiles 4fff09e6466b",
   "results": [
     {
       "test": "CORE-03.1",

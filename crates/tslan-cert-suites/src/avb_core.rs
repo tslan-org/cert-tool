@@ -1,4 +1,4 @@
-//! AVB Core Profile 0.1: the gPTP link requirements of §2.2.
+//! AVB Core Profile 0.9: the gPTP link requirements of §2.2.
 
 use gptp::message::Body;
 use gptp::{ClockIdentity, MessageType};

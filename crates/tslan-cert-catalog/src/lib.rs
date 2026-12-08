@@ -33,7 +33,7 @@ pub struct Profile {
     pub key: String,
     /// Its title, such as "AVB Core Profile".
     pub name: String,
-    /// Its version, such as "0.1-draft".
+    /// Its version, such as "0.9-draft".
     pub version: String,
     pub requirements: Vec<Requirement>,
 }

@@ -2,7 +2,7 @@
 
 # AVB Core Profile
 
-Version: 0.1-draft
+Version: 0.9-draft
 
 ## 6. Conformance
 
