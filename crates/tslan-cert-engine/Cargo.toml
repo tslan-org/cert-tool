@@ -11,4 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atdecc.workspace = true
 gptp.workspace = true
+raw-ether.workspace = true

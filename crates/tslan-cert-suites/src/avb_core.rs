@@ -2,6 +2,7 @@
 
 use gptp::message::Body;
 use gptp::{ClockIdentity, MessageType};
+use tslan_cert_engine::atdecc::{Atdecc, AtdeccError};
 use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent, RunEnd};
 use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, milliseconds,
@@ -45,7 +46,7 @@ pub static TESTS: [TestCase; 5] = [
         id: "CORE-05.1",
         requirement: "CORE-05",
         title: "asCapable with a negative link delay",
-        purpose: "Once the DUT is asCapable, moves the request receipt times in the tester's \
+        purpose: "Once the DUT is asCapable, moves the request receipt times in tslan-cert's \
             responses so that the DUT measures a link delay of -40 ns and then -70 ns, and checks, \
             until the DUT has taken the delay up and over 8 exchanges more, that asCapable stays \
             TRUE after every exchange.",
@@ -120,16 +121,37 @@ fn next_exchange(
     Ok(true)
 }
 
-fn describe_as_capable(state: Option<bool>) -> &'static str {
+fn describe_as_capable(state: &Result<bool, AtdeccError>) -> &'static str {
     match state {
-        Some(true) => "TRUE",
-        Some(false) => "FALSE",
-        None => "unreadable",
+        Ok(true) => "TRUE",
+        Ok(false) => "FALSE",
+        Err(_) => "unreadable",
     }
 }
 
-const UNREADABLE_AS_CAPABLE: &str =
-    "the DUT's asCapable cannot be read: it needs GET_AVB_INFO or a test agent";
+fn unreadable_as_capable(error: &AtdeccError) -> String {
+    format!("the DUT's asCapable cannot be read: {error}")
+}
+
+/// Reads asCapable once before the test starts, to find the DUT's entity:
+/// the evidence that names it, or the outcome when it cannot be read.
+fn check_readable(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Result<Evidence, Outcome> {
+    match atdecc.as_capable(harness, 0) {
+        Ok(_) => {
+            let entity = atdecc
+                .entity(harness, 0)
+                .map_or_else(|error| error.to_string(), |entity| entity.to_string());
+            Ok(note(
+                harness.now(),
+                format!("reads the DUT's state from {entity}"),
+            ))
+        }
+        Err(error) => Err(Outcome::inconclusive(
+            unreadable_as_capable(&error),
+            Vec::new(),
+        )),
+    }
+}
 
 fn pdelay_intervals(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
     const OBSERVE: Nanos = 30 * SECOND;
@@ -225,14 +247,16 @@ fn pdelay_intervals(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, 
 
 fn as_capable_at_start(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
     const MOST_EXCHANGES: u32 = 8;
-    if harness.dut_as_capable(0).is_none() {
-        return Ok(Outcome::inconclusive(UNREADABLE_AS_CAPABLE, Vec::new()));
-    }
+    let mut atdecc = Atdecc::new(harness);
+    let entity = match check_readable(&mut atdecc, harness) {
+        Ok(entity) => entity,
+        Err(outcome) => return Ok(outcome),
+    };
     let mut peer = GptpPeer::new(harness, 0);
     peer.cycle_link(harness, 2 * SECOND)?;
     let start = harness.now();
-    let mut evidence = vec![note(start, "link up")];
-    if harness.dut_as_capable(0) == Some(true) {
+    let mut evidence = vec![entity, note(start, "link up")];
+    if atdecc.as_capable(harness, 0) == Ok(true) {
         evidence.push(note(start, "asCapable TRUE before any exchange"));
         return Ok(Outcome::fail(
             "asCapable TRUE before any Pdelay exchange",
@@ -246,30 +270,35 @@ fn as_capable_at_start(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
             break;
         }
         exchanges += 1;
-        let state = harness.dut_as_capable(0);
+        let state = atdecc.as_capable(harness, 0);
         evidence.push(note(
             harness.now(),
             format!(
                 "after exchange {exchanges}: asCapable {}",
-                describe_as_capable(state)
+                describe_as_capable(&state)
             ),
         ));
         match state {
-            None => return Ok(Outcome::inconclusive(UNREADABLE_AS_CAPABLE, evidence)),
-            Some(true) if exchanges < 2 => {
+            Err(error) => {
+                return Ok(Outcome::inconclusive(
+                    unreadable_as_capable(&error),
+                    evidence,
+                ));
+            }
+            Ok(true) if exchanges < 2 => {
                 return Ok(Outcome::fail(
                     format!("asCapable TRUE after {exchanges} exchange, fewer than 2"),
                     evidence,
                 ));
             }
-            Some(true) if exchanges <= 5 => {
+            Ok(true) if exchanges <= 5 => {
                 return Ok(Outcome::pass(
                     format!("asCapable TRUE after {exchanges} exchanges"),
                     evidence,
                 ));
             }
-            Some(true) => break,
-            Some(false) => {}
+            Ok(true) => break,
+            Ok(false) => {}
         }
     }
     if exchanges > 5 {
@@ -357,7 +386,7 @@ fn pdelay_turnaround(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome,
     }
     if sent.is_empty() {
         return Ok(Outcome::inconclusive(
-            "the tester sent no Pdelay_Req",
+            "tslan-cert sent no Pdelay_Req",
             evidence,
         ));
     }
@@ -412,15 +441,17 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
     // Exchanges run when the DUT does not report its link delay.
     const BLIND_EXCHANGES: u32 = 30;
 
-    if harness.dut_as_capable(0).is_none() {
-        return Ok(Outcome::inconclusive(UNREADABLE_AS_CAPABLE, Vec::new()));
-    }
+    let mut atdecc = Atdecc::new(harness);
+    let entity = match check_readable(&mut atdecc, harness) {
+        Ok(entity) => entity,
+        Err(outcome) => return Ok(outcome),
+    };
     let mut peer = GptpPeer::new(harness, 0);
     peer.cycle_link(harness, 2 * SECOND)?;
     let settled = harness.now() + 10 * SECOND;
     peer.run_until(harness, settled, &mut |_| Control::Continue)?;
-    let mut evidence = Vec::new();
-    if harness.dut_as_capable(0) != Some(true) {
+    let mut evidence = vec![entity];
+    if atdecc.as_capable(harness, 0) != Ok(true) {
         return Ok(Outcome::inconclusive(
             "the DUT was not asCapable 10 s after the link came up with a conformant neighbor (see CORE-03)",
             evidence,
@@ -428,14 +459,14 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
     }
     let Some(measurement) = peer.measurement() else {
         return Ok(Outcome::inconclusive(
-            "the tester could not measure the link delay",
+            "tslan-cert could not measure the link delay",
             evidence,
         ));
     };
     let real_delay = measurement.mean_link_delay;
     evidence.push(note(
         harness.now(),
-        format!("link delay {real_delay:.0} ns, as the tester measured it"),
+        format!("link delay {real_delay:.0} ns, as tslan-cert measured it"),
     ));
 
     for target in TARGETS {
@@ -452,9 +483,9 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
         let mut confirmed = 0;
         while exchanges < MOST_EXCHANGES && next_exchange(&mut peer, harness, deadline)? {
             exchanges += 1;
-            if harness.dut_as_capable(0) == Some(false) {
-                let delay = harness
-                    .dut_link_delay(0)
+            if atdecc.as_capable(harness, 0) == Ok(false) {
+                let delay = atdecc
+                    .link_delay(harness, 0)
                     .map_or("unreadable".to_owned(), |delay| format!("{delay:.0} ns"));
                 evidence.push(note(
                     harness.now(),
@@ -465,7 +496,7 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
                     evidence,
                 ));
             }
-            match harness.dut_link_delay(0) {
+            match atdecc.link_delay(harness, 0).ok() {
                 Some(measured) if (-80.0..=0.0).contains(&measured) => confirmed += 1,
                 Some(_) => confirmed = 0,
                 None if exchanges >= BLIND_EXCHANGES => break,
@@ -479,7 +510,7 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
             harness.now(),
             format!("{exchanges} exchanges at {target:.0} ns"),
         ));
-        match harness.dut_link_delay(0) {
+        match atdecc.link_delay(harness, 0).ok() {
             Some(measured) if !(-80.0..=0.0).contains(&measured) => {
                 evidence.push(note(harness.now(), format!("the DUT measured {measured:.0} ns")));
                 return Ok(Outcome::inconclusive(
@@ -492,7 +523,7 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
             }
             None => evidence.push(note(
                 harness.now(),
-                "the DUT's link delay cannot be read; the shift was worked out from the tester's own measurement",
+                "the DUT's link delay cannot be read; the shift was worked out from tslan-cert's own measurement",
             )),
         }
     }
@@ -513,7 +544,7 @@ fn several_responders(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
     let requests = collect_requests(&mut peer, harness, start + OBSERVE)?;
     let mut evidence = vec![note(
         start,
-        format!("link up; every Pdelay_Req answered by the tester and {SECOND_RESPONDER}"),
+        format!("link up; every Pdelay_Req answered by tslan-cert and {SECOND_RESPONDER}"),
     )];
     if requests.len() < 3 {
         return Ok(Outcome::inconclusive(

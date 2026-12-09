@@ -2,7 +2,7 @@
 
 A conformance test tool for the [tsLAN profiles](https://github.com/tslan-org/profiles). It checks whether an endpoint or a bridge meets the profiles it claims, for a developer at their desk, for a vendor's CI, and for tsLAN certification.
 
-Early work: see the [guide](docs/guide.md) to use it and to certify a device, and the [plan](docs/plan.md) for what comes next. Today it has the first AVB Core gPTP tests, run against a built-in simulated device; runs on a network port come next.
+Early work: see the [guide](docs/guide.md) to use it and to certify a device, and the [plan](docs/plan.md) for what comes next. Today it has the first AVB Core gPTP tests, run against a built-in simulated device or on a network port cabled to the device.
 
 ## Try it
 
@@ -14,6 +14,8 @@ cargo run -p tslan-cert -- coverage
 ```
 
 `run --sim` runs every test against a simulated device on simulated time, in well under a second. `--fault` makes that device break one requirement (`tslan-cert faults` lists them), and the tests for that requirement must then fail and every other test pass. Results go to `tslan-cert-results/results.json`.
+
+On Linux, `tslan-cert run --port INTERFACE` runs the tests on the device cabled to that port, as root, timed by the port's PTP hardware clock. `sudo scripts/try-on-veth.sh` runs them on a virtual link, on software time stamps, against ptp4l or, with `DUT=sim`, the simulated device played on the far end. tslan-cert reads the device's own state, such as asCapable, through ATDECC with GET_AVB_INFO.
 
 ## Layout
 

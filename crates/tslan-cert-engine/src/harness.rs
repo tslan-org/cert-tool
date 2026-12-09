@@ -27,7 +27,7 @@ pub enum HarnessError {
 impl fmt::Display for HarnessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSuchPort(port) => write!(formatter, "the tester has no port {port}"),
+            Self::NoSuchPort(port) => write!(formatter, "tslan-cert has no test port {port}"),
             Self::LinkDown(port) => write!(formatter, "the link on port {port} is down"),
             Self::Io(reason) => write!(formatter, "{reason}"),
         }
@@ -59,17 +59,13 @@ pub trait Harness {
     /// back with its port, or `None` once the deadline has passed.
     fn receive(&mut self, deadline: Nanos) -> Result<Option<(PortIndex, Received)>, HarnessError>;
 
+    /// Gives frames back, to be received again before any others, in the
+    /// order given: those a test took while it waited for another, such as
+    /// an answer from the DUT's ATDECC entity.
+    fn give_back(&mut self, frames: Vec<(PortIndex, Received)>);
+
     /// Takes a port's link down (`false`) or up.
     fn set_link(&mut self, port: PortIndex, up: bool) -> Result<(), HarnessError>;
-
-    /// Whether the DUT's port on the other end of `port` is asCapable, if
-    /// the DUT reports it: through GET_AVB_INFO, or a test agent. `None`
-    /// when it cannot be read, so a test that needs it is inconclusive.
-    fn dut_as_capable(&mut self, port: PortIndex) -> Option<bool>;
-
-    /// The mean link delay, in nanoseconds, that the DUT's port on the
-    /// other end of `port` has measured, if the DUT reports it.
-    fn dut_link_delay(&mut self, port: PortIndex) -> Option<f64>;
 
     /// Lets time pass until `deadline`, dropping what arrives.
     fn wait_until(&mut self, deadline: Nanos) -> Result<(), HarnessError> {

@@ -2,19 +2,25 @@
 //!
 //! - [`harness`]: what a test runs against. A test sends frames, receives
 //!   the device under test's (DUT's) frames with their hardware time
-//!   stamps, takes its own link down and up, and reads the DUT's state
-//!   where the DUT reports it. The same test runs on a network port and
-//!   in [`sim`].
+//!   stamps, and takes its own link down and up. The same test runs on a
+//!   network port and in [`sim`].
 //! - [`sim`]: a simulated network, on simulated time, that connects the
 //!   tester to a [`SimDevice`](sim::SimDevice). A test that takes minutes
 //!   on a cable takes milliseconds here, with the same result every run.
+//! - `port`: the harness on the tester's network ports, Linux only. It
+//!   times frames by the ports' PTP hardware clock.
 //! - [`peer`]: emulated neighbors built on the protocol crates, that
 //!   behave as the standards say or misbehave on request.
+//! - [`atdecc`]: the tester's ATDECC controller, which reads the DUT's
+//!   state, such as asCapable, with GET_AVB_INFO.
 //! - [`verdict`]: what a test concludes, and the evidence for it.
 
+pub mod atdecc;
 pub mod frame;
 pub mod harness;
 pub mod peer;
+#[cfg(target_os = "linux")]
+pub mod port;
 pub mod sim;
 pub mod verdict;
 

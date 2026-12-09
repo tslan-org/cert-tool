@@ -8,7 +8,7 @@
 //! time.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use crate::{
     Frame, Harness, HarnessError, MICROSECOND, MacAddress, Nanos, PortIndex, Received, SECOND,
@@ -47,12 +47,6 @@ pub trait SimDevice {
 
     /// The link came up (`true`) or went down at `now`.
     fn set_link(&mut self, now: Nanos, up: bool);
-
-    /// Whether its port is asCapable, if it reports that.
-    fn as_capable(&self) -> Option<bool>;
-
-    /// The mean link delay its port has measured, if it reports that.
-    fn link_delay(&self) -> Option<f64>;
 }
 
 /// How the simulated cable and tester behave.
@@ -124,6 +118,7 @@ pub struct SimHarness {
     events: BinaryHeap<Scheduled>,
     next_order: u64,
     emissions: Vec<Emission>,
+    given_back: VecDeque<(PortIndex, Received)>,
 }
 
 impl SimHarness {
@@ -136,6 +131,7 @@ impl SimHarness {
             events: BinaryHeap::new(),
             next_order: 0,
             emissions: Vec::new(),
+            given_back: VecDeque::new(),
         };
         harness.device.set_link(harness.now, true);
         harness
@@ -191,6 +187,9 @@ impl Harness for SimHarness {
     }
 
     fn receive(&mut self, deadline: Nanos) -> Result<Option<(PortIndex, Received)>, HarnessError> {
+        if let Some(given_back) = self.given_back.pop_front() {
+            return Ok(Some(given_back));
+        }
         // A device whose timer stays due without doing anything would spin
         // here forever; this many in a row at one instant ends the wait.
         let mut idle_timeouts = 0;
@@ -278,13 +277,9 @@ impl Harness for SimHarness {
         Ok(())
     }
 
-    fn dut_as_capable(&mut self, port: PortIndex) -> Option<bool> {
-        self.check_port(port).ok()?;
-        self.device.as_capable()
-    }
-
-    fn dut_link_delay(&mut self, port: PortIndex) -> Option<f64> {
-        self.check_port(port).ok()?;
-        self.device.link_delay()
+    fn give_back(&mut self, frames: Vec<(PortIndex, Received)>) {
+        for frame in frames.into_iter().rev() {
+            self.given_back.push_front(frame);
+        }
     }
 }

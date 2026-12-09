@@ -17,3 +17,6 @@ tslan-cert-engine.workspace = true
 tslan-cert-report.workspace = true
 tslan-cert-suites.workspace = true
 tslan-faulty-dut.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ctrlc.workspace = true

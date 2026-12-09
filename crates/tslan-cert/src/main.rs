@@ -47,8 +47,11 @@ enum Command {
     /// Runs tests, all of them or those named (CORE-04.1, or CORE-04 for
     /// every test of that requirement).
     Run {
+        /// The test port the DUT is cabled to, such as enp5s0.
+        #[arg(long, value_name = "INTERFACE", required_unless_present = "sim")]
+        port: Option<String>,
         /// Runs against the built-in simulated device instead of a port.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "port")]
         sim: bool,
         /// Makes the simulated device break one requirement (see `faults`).
         #[arg(long, requires = "sim")]
@@ -64,6 +67,16 @@ enum Command {
     },
     /// Lists the faults the simulated device can be given.
     Faults,
+    /// Plays the simulated device on a port, until stopped: a DUT for
+    /// trying tslan-cert on the other end of a link, such as a virtual one.
+    SimDut {
+        /// The port to play it on.
+        #[arg(long, value_name = "INTERFACE")]
+        port: String,
+        /// Makes it break one requirement (see `faults`).
+        #[arg(long)]
+        fault: Option<String>,
+    },
 }
 
 fn profiles() -> Result<Vec<Profile>, String> {
@@ -170,35 +183,128 @@ fn select(names: &[String]) -> Result<Vec<&'static TestCase>, String> {
     Ok(selected)
 }
 
+/// When the program is stopped, by Ctrl+C or a signal to end it, brings
+/// back up any link the tests took down, before it ends.
+#[cfg(target_os = "linux")]
+fn restore_links_when_stopped() -> Result<(), String> {
+    ctrlc::set_handler(|| {
+        let mut restored = Vec::new();
+        for result in tslan_cert_engine::port::stop_and_restore_links() {
+            match result {
+                Ok(name) => restored.push(name),
+                Err(error) => eprintln!("tslan-cert: {error}"),
+            }
+        }
+        if restored.is_empty() {
+            eprintln!("tslan-cert: stopped");
+        } else {
+            eprintln!(
+                "tslan-cert: stopped, and brought the link on {} back up",
+                restored.join(", ")
+            );
+        }
+        std::process::exit(130);
+    })
+    .map_err(|error| format!("cannot watch for Ctrl+C: {error}"))
+}
+
+/// What a run tests.
+enum Target<'a> {
+    /// The built-in simulated device, with a fault or none.
+    Sim(Option<Fault>),
+    /// The device cabled to a tester port.
+    Port(&'a str),
+}
+
+/// The harness the tests of a run share: a port's, opened once. The
+/// simulated device starts afresh for each test instead.
+enum Shared {
+    Sim(Option<Fault>),
+    #[cfg(target_os = "linux")]
+    Port(Box<tslan_cert_engine::port::PortHarness>),
+}
+
+impl Shared {
+    /// Opens the harness, and prints what it runs against.
+    fn open(target: &Target) -> Result<(Self, String), String> {
+        match target {
+            Target::Sim(fault) => {
+                let dut = match fault {
+                    None => "simulated DUT, no fault".to_owned(),
+                    Some(fault) => format!(
+                        "simulated DUT, fault {}: {}",
+                        fault.name(),
+                        fault.describe()
+                    ),
+                };
+                say!("{dut}");
+                Ok((Self::Sim(*fault), dut))
+            }
+            #[cfg(target_os = "linux")]
+            Target::Port(interface) => {
+                restore_links_when_stopped()?;
+                let mut harness = tslan_cert_engine::port::PortHarness::open(&[interface])
+                    .map_err(|error| format!("cannot test on {interface}: {error}"))?;
+                say!("the DUT cabled to {interface}");
+                say!("{}", harness.timing().describe());
+                let mut atdecc = tslan_cert_engine::atdecc::Atdecc::new(&harness);
+                match atdecc.entity(&mut harness, 0) {
+                    Ok(entity) => say!("{entity}"),
+                    Err(error) => {
+                        say!("{error}: the tests that need the DUT's state will be INCONCLUSIVE")
+                    }
+                }
+                Ok((
+                    Self::Port(Box::new(harness)),
+                    format!("the DUT cabled to {interface}"),
+                ))
+            }
+            #[cfg(not(target_os = "linux"))]
+            Target::Port(_) => Err("network ports need Linux for now".to_owned()),
+        }
+    }
+
+    fn run(&mut self, case: &TestCase, pics: &Pics) -> tslan_cert_suites::TestRun {
+        match self {
+            Self::Sim(fault) => {
+                let mut harness =
+                    SimHarness::new(Box::new(FaultyDut::new(*fault)), SimConfig::default());
+                tslan_cert_suites::run(case, &mut harness, pics)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Port(harness) => tslan_cert_suites::run(case, harness.as_mut(), pics),
+        }
+    }
+
+    /// What to warn about once the tests have run.
+    fn warning(&self) -> Option<String> {
+        match self {
+            Self::Sim(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Port(harness) => (harness.unstamped() > 0).then(|| {
+                format!(
+                    "{} the port did not stamp were timed by the system clock, so the times are suspect",
+                    plural(
+                        usize::try_from(harness.unstamped()).unwrap_or(usize::MAX),
+                        "frame",
+                        "frames"
+                    )
+                )
+            }),
+        }
+    }
+}
+
 fn run(
-    sim: bool,
-    fault: Option<&str>,
+    target: &Target,
     pics: &Pics,
     out: &std::path::Path,
     names: &[String],
 ) -> Result<ExitCode, String> {
-    if !sim {
-        return Err("runs on a network port are not ready yet: use --sim to run against the built-in simulated device".to_owned());
-    }
-    let fault = match fault {
-        None => None,
-        Some(name) => Some(
-            Fault::from_name(name)
-                .ok_or_else(|| format!("no fault {name} (see `tslan-cert faults`)"))?,
-        ),
-    };
     let cases = select(names)?;
     let profiles = profiles()?;
-    let dut = match fault {
-        None => "simulated DUT, no fault".to_owned(),
-        Some(fault) => format!(
-            "simulated DUT, fault {}: {}",
-            fault.name(),
-            fault.describe()
-        ),
-    };
+    let (mut shared, dut) = Shared::open(target)?;
     let cable_seconds: u32 = cases.iter().map(|case| case.duration_seconds).sum();
-    say!("{dut}");
     say!(
         "{}, about {cable_seconds} s on a cable\n",
         plural(cases.len(), "test", "tests")
@@ -212,8 +318,7 @@ fn run(
         results: Vec::new(),
     };
     for case in cases {
-        let mut harness = SimHarness::new(Box::new(FaultyDut::new(fault)), SimConfig::default());
-        let test_run = tslan_cert_suites::run(case, &mut harness, pics);
+        let test_run = shared.run(case, pics);
         let requirement = profiles
             .iter()
             .find_map(|profile| profile.requirement(case.requirement));
@@ -233,6 +338,9 @@ fn run(
         report.results.push(result);
     }
     say!("\n{}", report.totals());
+    if let Some(warning) = shared.warning() {
+        say!("warning: {warning}");
+    }
 
     std::fs::create_dir_all(out)
         .map_err(|error| format!("cannot make {}: {error}", out.display()))?;
@@ -247,19 +355,68 @@ fn run(
     })
 }
 
+fn fault(name: Option<&str>) -> Result<Option<Fault>, String> {
+    name.map(|name| {
+        Fault::from_name(name).ok_or_else(|| format!("no fault {name} (see `tslan-cert faults`)"))
+    })
+    .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn sim_dut(interface: &str, fault_name: Option<&str>) -> Result<ExitCode, String> {
+    use tslan_cert_engine::port::{PortHarness, Timing};
+
+    let fault = fault(fault_name)?;
+    let mut harness = PortHarness::open(&[interface])
+        .map_err(|error| format!("cannot play the simulated DUT on {interface}: {error}"))?;
+    let mut device = if harness.timing() == Timing::Software {
+        FaultyDut::on_software_time(fault)
+    } else {
+        FaultyDut::new(fault)
+    };
+    say!(
+        "playing the simulated DUT on {interface}, {}, until stopped",
+        fault.map_or("no fault".to_owned(), |fault| format!(
+            "fault {}",
+            fault.name()
+        ))
+    );
+    say!("{}", harness.timing().describe());
+    harness
+        .serve(&mut device, tslan_cert_engine::Nanos::MAX)
+        .map_err(|error| format!("the simulated DUT stopped: {error}"))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sim_dut(_interface: &str, _fault: Option<&str>) -> Result<ExitCode, String> {
+    Err("network ports need Linux for now".to_owned())
+}
+
+fn target<'a>(port: Option<&'a str>, sim: bool, fault: Option<&str>) -> Result<Target<'a>, String> {
+    if sim {
+        return Ok(Target::Sim(self::fault(fault)?));
+    }
+    port.map(Target::Port)
+        .ok_or_else(|| "name the port the DUT is cabled to with --port, or use --sim".to_owned())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::List => Ok(list()),
         Command::Coverage { profile } => coverage(profile.as_deref()),
         Command::Faults => Ok(faults()),
+        Command::SimDut { port, fault } => sim_dut(&port, fault.as_deref()),
         Command::Run {
+            port,
             sim,
             fault,
             avb_lite,
             out,
             tests,
-        } => run(sim, fault.as_deref(), &Pics { avb_lite }, &out, &tests),
+        } => target(port.as_deref(), sim, fault.as_deref())
+            .and_then(|target| run(&target, &Pics { avb_lite }, &out, &tests)),
     };
     result.unwrap_or_else(|message| {
         eprintln!("tslan-cert: {message}");
