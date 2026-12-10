@@ -430,7 +430,8 @@ withdrawn or superseded. A GitHub Project can show both across vendors.
 tslan-cert itself is released from `tslan-org/cert-tool` by a workflow,
 as GitHub Releases with checksums and build provenance attestations,
 so the check workflow, and anyone else, can confirm that a binary was
-built from the tagged source (`gh attestation verify`).
+built from the tagged source (`gh attestation verify`). The workflow
+drafts each release, and a maintainer publishes it after reading it.
 
 A lab may run the tool for a vendor and open the pull request on the
 vendor's behalf; the listing then names the lab as well.

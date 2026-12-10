@@ -10,7 +10,7 @@ How tslan-cert is released, and how to build its packages yourself.
 | `tests/run.sh` | Runs `test-package.sh` in a fresh Docker container |
 | `tests/build-arch.sh` | Builds the Arch package from this tree in a fresh Arch container |
 | `../scripts/dist-install.sh` | Lays the files out as every package installs them |
-| `../.github/workflows/release.yml` | Builds, tests, attests and publishes a release |
+| `../.github/workflows/release.yml` | Builds, tests and attests a release, and drafts it on GitHub |
 
 Every package installs the same files: `/usr/bin/tslan-cert`; the LICENSE, README and guide in `/usr/share/doc/tslan-cert`; `scripts/try-on-veth.sh` as `/usr/share/tslan-cert/try-on-veth.sh`; and the sample PICS from `scripts/pics` in `/usr/share/tslan-cert/pics`. The Arch package also puts the LICENSE in `/usr/share/licenses/tslan-cert`, as Arch asks. tslan-cert runs as root when it tests a device, so no package adds a service or a user.
 
@@ -24,9 +24,10 @@ Every package installs the same files: `/usr/bin/tslan-cert`; the LICENSE, READM
    git push origin v0.1.0
    ```
 
-3. The release workflow does the rest. It checks that the tag is the workspace version and the PKGBUILD's, builds tslan-cert for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, makes a `.deb`, an `.rpm` and a `.tar.gz` for each, and installs and runs each package in fresh Debian 13, Ubuntu 24.04, Ubuntu 26.04, Fedora 44 and Arch Linux containers. It then writes `SHA256SUMS`, attests the build provenance of every file and of the program inside them, and publishes the GitHub release with the files, the `PKGBUILD` with the checksum of the tag's source, and notes made from the pull requests since the last release.
+3. The release workflow does the rest. It checks that the tag is the workspace version and the PKGBUILD's, builds tslan-cert for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, makes a `.deb`, an `.rpm` and a `.tar.gz` for each, and installs and runs each package in fresh Debian 13, Ubuntu 24.04, Ubuntu 26.04, Fedora 44 and Arch Linux containers. It then writes `SHA256SUMS`, attests the build provenance of every file and of the program inside them, and drafts the GitHub release with the files, the `PKGBUILD` with the checksum of the tag's source, and notes made from the pull requests since the last release.
+4. Read the draft on the repository's Releases page, edit its notes if need be, and publish it. Until then nobody else sees it, and the certifications repository cannot check a bundle made with that version.
 
-If any step fails, nothing is released. Fix the cause, move the tag to the fixed commit (`git tag -f`, then `git push -f origin v0.1.0`), and the workflow runs again.
+If any step fails, nothing is drafted. Fix the cause, move the tag to the fixed commit (`git tag -f`, then `git push -f origin v0.1.0`), and the workflow runs again. To start over after a draft was made, delete the draft first (`gh release delete v0.1.0`), so one draft is left for the version.
 
 To build and test the same files without a release, run the workflow by hand: `gh workflow run release.yml`, or "Run workflow" on the Actions tab.
 

@@ -3,8 +3,9 @@ name: Release
 # A tag such as v0.1.0 builds tslan-cert for x86_64 and aarch64 Linux, a
 # Debian package, an RPM package and a tarball for each, tests the
 # packages in fresh containers, attests where every file was built, and
-# publishes a GitHub release with them and their checksums. Running the
-# workflow by hand builds and tests the same files without a release.
+# drafts a GitHub release with them and their checksums, which a
+# maintainer reads and publishes. Running the workflow by hand builds and
+# tests the same files without a release.
 on:
   push:
     tags: ['v*']
@@ -245,10 +246,10 @@ jobs:
           subject-path: |
             upload/*
             artifacts/program-*/tslan-cert
-      - name: Publish the release
+      - name: Draft the release
         run: |
           gh release create "$GITHUB_REF_NAME" upload/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "tslan-cert $VERSION" --generate-notes
+            --draft --verify-tag --title "tslan-cert $VERSION" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
