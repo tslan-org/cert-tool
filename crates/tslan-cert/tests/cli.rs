@@ -228,3 +228,147 @@ fn analyze_wireless_reads_a_capture_and_runs_every_check() {
     assert_eq!(results.as_array().unwrap().len(), AIR_CHECKS.len());
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn analyze_wireless_adds_its_checks_to_a_bundle_that_verify_recomputes() {
+    use tslan_cert_engine::MacAddress;
+    use tslan_cert_engine::wireless_capture::{build, write_pcap};
+    use tslan_cert_report::bundle::file_hash;
+
+    let directory = folder("analyze-wireless-bundle");
+    std::fs::create_dir_all(&directory).unwrap();
+    let bssid = MacAddress([0x30, 0xed, 0xa0, 0x11, 0x22, 0x34]);
+    let start: i128 = 1_700_000_000_000_000_000;
+    let interval: i128 = 102_400_000;
+    let frames: Vec<(i128, Vec<u8>)> = (0..700u16)
+        .map(|sequence| {
+            let at = i128::from(sequence) * interval;
+            let tsf = u64::try_from(at / 1000).unwrap();
+            let beacon = build::beacon(bssid, tsf, sequence, &[0, 4, b't', b'e', b's', b't']);
+            (start + at, build::on_air(&beacon))
+        })
+        .collect();
+    let capture = directory.join("air.pcap");
+    std::fs::write(&capture, write_pcap(&frames)).unwrap();
+    let pics = directory.join("pics.toml");
+    std::fs::write(
+        &pics,
+        "profiles = [{ key = \"avb_wireless\", version = \"1.1-draft\" }]\n\
+         roles = [\"access-point\"]\n\n[wireless]\nmode = \"mode-b\"\n",
+    )
+    .unwrap();
+    let bundle = directory.join("bundle");
+    let run = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&bundle),
+    ]);
+    assert!(matches!(run.status.code(), Some(0 | 1)), "{}", text(&run));
+
+    let check = |name: &str| -> serde_json::Value {
+        let verify = tslan_cert(&["verify", "--allow-unreleased", "--json", path(&bundle)]);
+        let json: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+        json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap()
+            .clone()
+    };
+
+    // Without the capture checks, coverage says how to add them.
+    let coverage = check("coverage");
+    assert_eq!(coverage["passed"], false, "{coverage}");
+    assert!(
+        coverage["detail"]
+            .as_str()
+            .unwrap()
+            .contains("analyze-wireless --bundle"),
+        "{coverage}"
+    );
+
+    let analyze = tslan_cert(&[
+        "analyze-wireless",
+        path(&capture),
+        "--bundle",
+        path(&bundle),
+    ]);
+    let printed = text(&analyze);
+    assert!(
+        matches!(analyze.status.code(), Some(0 | 1)),
+        "{printed}{}",
+        String::from_utf8_lossy(&analyze.stderr)
+    );
+    assert!(printed.contains("added to the bundle"), "{printed}");
+    assert!(bundle.join("wireless/air.pcap").is_file());
+    let results = std::fs::read_to_string(bundle.join("results.json")).unwrap();
+    assert!(results.contains("\"WL-06.1\""), "{results}");
+
+    let hashes = check("hashes");
+    assert_eq!(hashes["passed"], true, "{hashes}");
+    let coverage = check("coverage");
+    assert!(
+        !coverage["detail"]
+            .as_str()
+            .unwrap()
+            .contains("analyze-wireless --bundle"),
+        "{coverage}"
+    );
+    let evidence = check("evidence");
+    assert_eq!(evidence["passed"], true, "{evidence}");
+    assert!(
+        evidence["detail"]
+            .as_str()
+            .unwrap()
+            .contains("capture checks computed again"),
+        "{evidence}"
+    );
+
+    // A result changed by hand, with its hash put right, no longer
+    // matches the capture.
+    let mut report: serde_json::Value = serde_json::from_str(&results).unwrap();
+    let air_result = report["results"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|result| result["test"] == "WL-06.1")
+        .unwrap();
+    air_result["summary"] = serde_json::Value::from("changed by hand");
+    let changed = serde_json::to_string_pretty(&report).unwrap();
+    std::fs::write(bundle.join("results.json"), &changed).unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(bundle.join("manifest.json")).unwrap())
+            .unwrap();
+    manifest["files"]["results.json"] = serde_json::Value::from(file_hash(changed.as_bytes()));
+    std::fs::write(
+        bundle.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let evidence = check("evidence");
+    assert_eq!(evidence["passed"], false, "{evidence}");
+    assert!(
+        evidence["detail"]
+            .as_str()
+            .unwrap()
+            .contains("when computed again from the capture"),
+        "{evidence}"
+    );
+
+    // A new run leaves no capture of the air behind.
+    let run = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&bundle),
+    ]);
+    assert!(matches!(run.status.code(), Some(0 | 1)), "{}", text(&run));
+    assert!(!bundle.join("wireless/air.pcap").exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}

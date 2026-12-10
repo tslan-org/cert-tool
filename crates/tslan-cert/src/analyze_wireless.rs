@@ -4,66 +4,53 @@
 //!
 //! The operator takes the capture with a monitor-mode card beside the
 //! DUT; the guide says how. Each check prints as a test of `run` does,
-//! timed from the first frame of the capture.
+//! timed from the first frame of the capture. With `--bundle`, the
+//! results and the captures go into the bundle a run wrote, which
+//! `verify` then checks with them.
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use tslan_cert_engine::wireless_air::{self, AirCheck};
-use tslan_cert_engine::wireless_capture::{self, Capture, WiredCapture};
+use tslan_cert_engine::wireless_capture;
 use tslan_cert_engine::{SECOND, Verdict, plural};
-use tslan_cert_report::{Knowledge, TestResult, VERDICTS};
+use tslan_cert_report::{Knowledge, VERDICTS, air, bundle};
 use tslan_cert_suites::Pics;
 
 /// A capture shorter than this holds too few beacons and declarations for
 /// most checks.
 const SHORT_CAPTURE_SECONDS: i128 = 60;
 
-/// The checks' results, as `run` records a test's.
-fn results(checks: &[AirCheck], capture: &Capture, knowledge: &Knowledge) -> Vec<TestResult> {
-    let started = capture.frames.first().map_or(0, |frame| frame.time);
-    checks
-        .iter()
-        .map(|check| {
-            let requirement = knowledge
-                .requirement(check.requirement)
-                .map(|(_, requirement)| requirement);
-            let mut result = TestResult::new(
-                check.id,
-                check.requirement,
-                requirement.map_or("", |requirement| requirement.text.as_str()),
-                requirement.map_or("", |requirement| requirement.reference.as_str()),
-                check.title,
-                started,
-                &check.outcome,
-            );
-            result.seconds = capture.span() as f64 / SECOND as f64;
-            result
-        })
-        .collect()
-}
-
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
-/// Runs the capture checks and prints them; with `out`, also writes the
-/// results there as JSON.
+/// Where the checks' results go besides the terminal.
+pub struct Destinations<'a> {
+    /// A file for the results as JSON.
+    pub out: Option<&'a Path>,
+    /// A bundle a run wrote, which takes the results and the captures.
+    pub bundle: Option<&'a Path>,
+}
+
+/// Runs the capture checks and prints them; then writes the results to
+/// `destinations`.
 pub fn command(
     capture_path: &Path,
     wired_path: Option<&Path>,
     pics: &Pics,
-    out: Option<&Path>,
+    destinations: &Destinations,
 ) -> Result<ExitCode, String> {
     let knowledge = Knowledge::builtin()?;
-    let capture = wireless_capture::read_capture(&read(capture_path)?)
+    let air_bytes = read(capture_path)?;
+    let wired_bytes = wired_path.map(read).transpose()?;
+    let capture = wireless_capture::read_capture(&air_bytes)
         .map_err(|error| format!("{}: {error}", capture_path.display()))?;
-    let wired: Option<WiredCapture> = match wired_path {
-        Some(path) => Some(
-            wireless_capture::read_wired_capture(&read(path)?)
+    let wired = match (wired_path, &wired_bytes) {
+        (Some(path), Some(bytes)) => Some(
+            wireless_capture::read_wired_capture(bytes)
                 .map_err(|error| format!("{}: {error}", path.display()))?,
         ),
-        None => None,
+        _ => None,
     };
     let span = capture.span();
     say!(
@@ -94,8 +81,14 @@ pub fn command(
     }
     say!("");
 
-    let checks = wireless_air::analyze_with_wired(&capture, wired.as_ref(), pics);
-    let results = results(&checks, &capture, &knowledge);
+    let air_name = air::bundle_name(air::AIR, &air_bytes);
+    let results = air::results(
+        &capture,
+        wired.as_ref(),
+        pics,
+        &knowledge,
+        destinations.bundle.map(|_| air_name.as_str()),
+    );
     for result in &results {
         say!("{}", result.line());
         if result.verdict() != Some(Verdict::Pass)
@@ -119,12 +112,28 @@ pub fn command(
         plural(results.len(), "check", "checks"),
         totals.join(", ")
     );
-    if let Some(out) = out {
+    if let Some(out) = destinations.out {
         let json = serde_json::to_string_pretty(&results)
             .map_err(|error| format!("the results do not encode: {error}"))?;
         std::fs::write(out, json + "\n")
             .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
         say!("results in {}", out.display());
+    }
+    if let Some(directory) = destinations.bundle {
+        let mut captures = vec![(air_name, air_bytes)];
+        if let Some(bytes) = wired_bytes {
+            captures.push((air::bundle_name(air::WIRED, &bytes), bytes));
+        }
+        bundle::add_air_checks(directory, &results, &captures, &knowledge)?;
+        say!(
+            "added to the bundle in {}: the results, and {}",
+            directory.display(),
+            captures
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ")
+        );
     }
     let failed = results
         .iter()

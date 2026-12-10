@@ -314,10 +314,12 @@ type, a talker that changes its TSpec under the same stream ID.
 The bundle for certification is a folder: the report, `results.json`,
 the PICS, the captures, and `manifest.json`, which gives the tool
 version, the DUT's firmware version from its entity model, and a hash
-of each file. It goes into a pull request as it is (see
-Certification), so the captures keep only the frames the tests used,
-cut to their headers where the payload does not matter, and `verify`
-refuses a bundle over 50 MB, where GitHub starts to warn.
+of each file. For AVB Wireless, `analyze-wireless --bundle` adds the
+capture checks' results and the capture of the air they read. It goes
+into a pull request as it is (see Certification), so the captures keep
+only the frames the tests used, cut to their headers where the payload
+does not matter, and `verify` refuses a bundle over 50 MB, where GitHub
+starts to warn.
 
 `tslan-cert verify BUNDLE` checks a bundle without the DUT:
 
@@ -326,9 +328,11 @@ refuses a bundle over 50 MB, where GitHub starts to warn.
 - the evidence each result cites is in the captures at the times it
   gives, and the values a result rests on (intervals, turnaround
   times, link delays) come out the same when computed again from the
-  captures;
-- the results cover every test of the profiles and roles the PICS
-  claims;
+  captures; the AVB Wireless capture checks come out the same when
+  computed again from the capture of the air;
+- the results cover every test and capture check of the profiles and
+  roles the PICS claims, and every requirement of a claimed profile
+  has a test, a capture check or an UNTESTED entry;
 - no test ended FAIL, and none of a "shall" requirement ended
   INCONCLUSIVE.
 

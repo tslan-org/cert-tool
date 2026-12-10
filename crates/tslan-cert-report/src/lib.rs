@@ -7,6 +7,8 @@
 //! - [`bundle`]: the folder a run writes, with its captures, `pics.toml`
 //!   and `manifest.json`, which a certification submits.
 //! - [`verify`]: the checks `tslan-cert verify` makes of a bundle.
+//! - [`air`]: the AVB Wireless checks on a capture of the air, which a
+//!   bundle can carry.
 //! - [`coverage`]: what the tool knows: its profiles, its tests, and how
 //!   each requirement is covered.
 //!
@@ -18,6 +20,7 @@ use tslan_cert_engine::record::{Capture, RecordingHarness, cut_stream_payloads, 
 use tslan_cert_engine::{Harness, Nanos, Outcome, Pics, SECOND, Verdict, plural};
 use tslan_cert_suites::TestCase;
 
+pub mod air;
 pub mod bundle;
 pub mod coverage;
 pub mod escape;

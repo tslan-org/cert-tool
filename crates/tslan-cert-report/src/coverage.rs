@@ -153,21 +153,31 @@ impl Knowledge {
 
     /// A requirement's verdict from its tests' results: the worst of
     /// them, a test without a result counting as `NO RESULT`, worse than
-    /// all but FAIL; NOT APPLICABLE only when every test is. A requirement
+    /// all but FAIL; NOT APPLICABLE only when every test is. One checked
+    /// on a capture of the air takes its checks' results the same way
+    /// once the results hold any, and is `CAPTURE` before. A requirement
     /// without tests is `DECLARED`, `NOT TESTABLE` or `NO TEST`.
     pub fn requirement_verdict(&self, requirement: &str, results: &[TestResult]) -> String {
+        let verdicts_of = |tests: &[&str]| -> Vec<Option<String>> {
+            tests
+                .iter()
+                .map(|test| {
+                    results
+                        .iter()
+                        .find(|result| result.test == *test)
+                        .map(|result| result.verdict.clone())
+                })
+                .collect()
+        };
         match self.covered(requirement) {
-            Covered::Tests(tests) => {
-                let verdicts: Vec<Option<&str>> = tests
-                    .iter()
-                    .map(|test| {
-                        results
-                            .iter()
-                            .find(|result| result.test == *test)
-                            .map(|result| result.verdict.as_str())
-                    })
-                    .collect();
-                worst(&verdicts).to_owned()
+            Covered::Tests(tests) => worst_of(&verdicts_of(&tests)).to_owned(),
+            Covered::Captures(checks) => {
+                let verdicts = verdicts_of(&checks);
+                if verdicts.iter().any(Option::is_some) {
+                    worst_of(&verdicts).to_owned()
+                } else {
+                    "CAPTURE".to_owned()
+                }
             }
             other => other.label().unwrap_or("NO TEST").to_owned(),
         }
@@ -201,6 +211,11 @@ impl Knowledge {
 
 /// The worst of some tests' verdicts, `None` being a test without a
 /// result.
+fn worst_of(verdicts: &[Option<String>]) -> &'static str {
+    let borrowed: Vec<Option<&str>> = verdicts.iter().map(Option::as_deref).collect();
+    worst(&borrowed)
+}
+
 fn worst(verdicts: &[Option<&str>]) -> &'static str {
     const ORDER: [&str; 6] = [
         "FAIL",

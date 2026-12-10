@@ -7,12 +7,18 @@
 //! junit.xml
 //! pics.toml         the PICS the run used
 //! captures/         one pcapng for each test that ran
+//! wireless/         for AVB Wireless, the capture of the air and of the
+//!                   access point's wired port the capture checks read
 //! ```
 //!
 //! `manifest.json` names the tool and its version, whether the run was a
 //! certification run, what the DUT reported of itself, the profiles the
 //! PICS claims, and the SHA-256 of every other file. A certification
 //! submits the bundle as it is, and `tslan-cert verify` checks it.
+//!
+//! `run` writes the bundle. `tslan-cert analyze-wireless --bundle` then
+//! adds the capture checks' results and their captures to it, with
+//! [`add_air_checks`].
 
 use std::path::Path;
 
@@ -94,7 +100,8 @@ pub struct Bundle<'a> {
 }
 
 /// Removes what an earlier run left in `directory`: the bundle's own
-/// files and the captures, and nothing else.
+/// files and the captures, those of the air checks too, and nothing
+/// else.
 fn clear(directory: &Path) -> Result<(), String> {
     for name in [MANIFEST, RESULTS, REPORT, JUNIT, PICS] {
         let path = directory.join(name);
@@ -103,15 +110,20 @@ fn clear(directory: &Path) -> Result<(), String> {
                 .map_err(|error| format!("cannot remove {}: {error}", path.display()))?;
         }
     }
-    let captures = directory.join(CAPTURES);
-    let Ok(entries) = std::fs::read_dir(&captures) else {
+    remove_captures(&directory.join(CAPTURES))?;
+    remove_captures(&directory.join(crate::air::FOLDER))
+}
+
+/// Removes the pcapng and pcap files in `folder`, and nothing else.
+fn remove_captures(folder: &Path) -> Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path
             .extension()
-            .is_some_and(|extension| extension == "pcapng")
+            .is_some_and(|extension| extension == "pcapng" || extension == "pcap")
             && path.is_file()
         {
             std::fs::remove_file(&path)
@@ -230,6 +242,66 @@ impl Bundle<'_> {
         write(directory, MANIFEST, manifest.to_json().as_bytes())?;
         Ok(manifest)
     }
+}
+
+fn read_text(directory: &Path, name: &str) -> Result<String, String> {
+    std::fs::read_to_string(directory.join(name))
+        .map_err(|error| format!("cannot read {name} in {}: {error}", directory.display()))
+}
+
+/// Adds the air checks' `results` and the `captures` they read to the
+/// bundle `run` wrote in `directory`. Results and captures of an earlier
+/// analysis are replaced; `report.html` and `junit.xml` are written
+/// again, and the manifest with the hashes of the files that changed.
+/// The bundle must be one this tool version wrote, and keeps its PICS.
+/// Gives back the manifest.
+pub fn add_air_checks(
+    directory: &Path,
+    results: &[crate::TestResult],
+    captures: &[(String, Vec<u8>)],
+    knowledge: &Knowledge,
+) -> Result<Manifest, String> {
+    let mut manifest: Manifest = serde_json::from_str(&read_text(directory, MANIFEST)?)
+        .map_err(|error| format!("{MANIFEST} does not read: {error}"))?;
+    if manifest.tool_version != knowledge.tool_version {
+        return Err(format!(
+            "tslan-cert {} wrote the bundle, and this is {}: analyze the capture with the version that ran the tests",
+            manifest.tool_version, knowledge.tool_version
+        ));
+    }
+    let mut report = RunReport::from_json(&read_text(directory, RESULTS)?)
+        .map_err(|error| format!("{RESULTS} does not read: {error}"))?;
+    let pics_text = read_text(directory, PICS)?;
+    let pics =
+        Pics::from_toml(&pics_text).map_err(|error| format!("{PICS} does not read: {error}"))?;
+
+    report
+        .results
+        .retain(|result| !crate::air::is_air_check(&result.test));
+    report.results.extend(results.iter().cloned());
+    remove_captures(&directory.join(crate::air::FOLDER))?;
+    manifest
+        .files
+        .retain(|name, _| !crate::air::is_capture_name(name));
+
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        (RESULTS.to_owned(), report.to_json().into_bytes()),
+        (
+            REPORT.to_owned(),
+            crate::html::render(&report, &pics, &pics_text, knowledge).into_bytes(),
+        ),
+        (
+            JUNIT.to_owned(),
+            crate::junit::render(&report, knowledge).into_bytes(),
+        ),
+    ];
+    files.extend(captures.iter().cloned());
+    for (name, bytes) in &files {
+        write(directory, name, bytes)?;
+        manifest.files.insert(name.clone(), file_hash(bytes));
+    }
+    write(directory, MANIFEST, manifest.to_json().as_bytes())?;
+    Ok(manifest)
 }
 
 #[cfg(test)]

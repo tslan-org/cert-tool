@@ -8,7 +8,7 @@ tslan-cert is early work. Each section says what works today and marks what is s
 |---|---|---|
 | Tests | Every requirement of the ten profiles has a test, a capture check or a stated reason it cannot be seen from the network | Checking the tests against real devices, profile by profile ([Milestones](plan.md#milestones)) |
 | Where tests run | Against a built-in simulated device, or on one network port cabled to your device; bridges on several ports through an example program; AVB Wireless air checks from a capture | Several ports in `tslan-cert run` itself |
-| Results | Lines on the terminal, and a bundle: `report.html`, `results.json`, `junit.xml`, the PICS, a capture of each test and a manifest, which `tslan-cert verify` checks | |
+| Results | Lines on the terminal, and a bundle: `report.html`, `results.json`, `junit.xml`, the PICS, a capture of each test, for AVB Wireless the capture checks and the capture they read, and a manifest, which `tslan-cert verify` checks | |
 | Certification | Not open yet | Submitted, checked and listed on GitHub |
 
 ## 1. What you need
@@ -589,6 +589,14 @@ To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests
    tslan-cert analyze-wireless air.pcapng --pics pics.toml --wired wired.pcapng --out air.json
    ```
 
+   To certify, add them to the bundle of the run instead, once the run is over. They take the bundle's PICS, go into its `results.json`, report and `junit.xml`, and the captures go into its `wireless/` folder:
+
+   ```sh
+   tslan-cert analyze-wireless air.pcapng --wired wired.pcapng --bundle tslan-cert-results/bundle
+   ```
+
+   `verify` computes them again from the bundle's capture and checks that they come out the same. Analyzing again replaces them; running the tests again removes them, so analyze after the last run. The captures count toward the 50 MB a bundle may take, so 3 to 5 minutes is enough.
+
 Evidence names frames by their number in the file, as Wireshark numbers them. A check that cannot see enough ends INCONCLUSIVE and says what it needed. Monitor radios can miss MU-MIMO and OFDMA frames, so a missing frame counts against the device only when many are missing.
 
 **Bridges.** A device with the `bridge` role gets the AVB Core tests on port 0, and the bridge tests on two or three ports, tester port `i` cabled to bridge port `i`. `tslan-cert run` takes one port today, so a run on several real ports goes through an example program for now:
@@ -651,6 +659,7 @@ Every run writes its results into a folder, `tslan-cert-results/` or the one giv
 | `junit.xml` | For a CI system: FAIL is a failure, INCONCLUSIVE an error, NOT APPLICABLE skipped with its reason, WARN a pass with a note |
 | `pics.toml` | The PICS the run used |
 | `captures/` | One pcapng file for each test: every frame tslan-cert sent and received, each marked sent or received. Stream frames past the first 100 of a test keep only their headers |
+| `wireless/` | For AVB Wireless, once `analyze-wireless --bundle` has run: the capture of the air its checks read, `air.pcapng` or `air.pcap`, and of the access point's wired port if given. The checks' results are in `results.json` |
 | `manifest.json` | The tool, the DUT, the profiles claimed, and the SHA-256 of every other file |
 
 Together they are a bundle, which `tslan-cert verify` checks (see [Certify a device](#8-certify-a-device)). Keep other files out of the folder: `verify` refuses a file the manifest does not list, and `run` warns when it finds one.
@@ -718,7 +727,7 @@ The tool can make a certification run and check its bundle today. The certificat
    It needs a port with hardware time stamps, and a PICS that claims at least one profile, at the version this tool carries (`tslan-cert coverage` lists them). It runs every test that applies, so it takes no test names, `--quick`, `--sim`, `--fault` or `--avb-lite` (say AVB Lite in the PICS). It reads the device's entity ID, name and firmware version over ATDECC for the manifest, and warns when the firmware differs from the PICS. Without `--certify`, a run is a trial: its bundle is the same, but `verify` does not pass it.
 
    The run passes when no test ends FAIL, and no test of a "shall" requirement ends INCONCLUSIVE. WARN does not block certification.
-3. **Check the bundle.** The run writes a bundle, a folder in `tslan-cert-results/bundle`: the report, `results.json`, the PICS, the captures, and `manifest.json` with the tool's version, the firmware version read from the device and a hash of each file. Check it the way the certifications repository will:
+3. **Check the bundle.** The run writes a bundle, a folder in `tslan-cert-results/bundle`: the report, `results.json`, the PICS, the captures, and `manifest.json` with the tool's version, the firmware version read from the device and a hash of each file. For AVB Wireless, first add the capture checks to it with `tslan-cert analyze-wireless --bundle` (see [AVB Wireless, from a capture](#what-the-tests-do-profile-by-profile)). Check it the way the certifications repository will:
 
    ```sh
    tslan-cert verify tslan-cert-results/bundle
@@ -729,9 +738,9 @@ The tool can make a certification run and check its bundle today. The certificat
    - `manifest`: `manifest.json` reads.
    - `hashes`: every file the manifest lists matches its hash, and no other file is there.
    - `release`: the tool was a release, and the run was a `--certify` run on hardware time stamps.
-   - `coverage`: every test that applies to the PICS has a result, and every requirement of each claimed profile has a test or a stated reason why not.
+   - `coverage`: every test and capture check that applies to the PICS has a result, and every requirement of each claimed profile has a test, a capture check or a stated reason why not.
    - `verdicts`: no FAIL, and no INCONCLUSIVE for a "shall" requirement.
-   - `evidence`: each test's capture is there and fits the test's time, and where tslan-cert knows how, the values a result rests on (intervals, turnaround times) come out the same when computed again from the capture.
+   - `evidence`: each test's capture is there and fits the test's time, and where tslan-cert knows how, the values a result rests on (intervals, turnaround times) come out the same when computed again from the capture. The AVB Wireless capture checks are computed again from the capture of the air, and must come out the same.
    - `size`: the bundle is under 50 MB.
 
    It exits with status 0 when every check passes, 1 when one fails, and 2 when the folder is not a bundle. `--json` prints the result as JSON, `--markdown` as a Markdown summary, and `--allow-unreleased` skips `release`, for trying a build of your own. Fix what it reports, and run again.
@@ -810,7 +819,7 @@ Anyone can check any listing: clone the certifications repository and run `tslan
 | `tslan-cert doctor` | `--port INTERFACE`, once for each port: checks the ports are ready for a run | Today |
 | `tslan-cert discover` | `--port INTERFACE` or `--sim`: watches the device and proposes its PICS; `--seconds N` (default 10); `--out FILE` (default `pics.toml`); `--force` | Today |
 | `tslan-cert verify BUNDLE` | `--json`, `--markdown`: the result as JSON or Markdown; `--allow-unreleased`: skips the release check | Today |
-| `tslan-cert analyze-wireless CAPTURE` | `--pics FILE` (required): an AVB Wireless device's PICS; `--wired FILE`: a capture of the access point's wired port, taken at the same time; `--out FILE`: the results as JSON | Today |
+| `tslan-cert analyze-wireless CAPTURE` | `--pics FILE`: an AVB Wireless device's PICS; `--wired FILE`: a capture of the access point's wired port, taken at the same time; `--out FILE`: the results as JSON; `--bundle FOLDER`: adds the results and the captures to a run's bundle, taking its PICS (instead of `--pics`) | Today |
 
 `TESTS` are test IDs, such as `CORE-04.1`, or requirement IDs, such as `CORE-04`; with none, every test runs. Until `run` takes several ports, a bridge's tests run with `cargo run -p tslan-cert-suites --example bridge_ports -- run --ports P0,P1,P2,P3 --pics FILE [TESTS]...` (see [Bridges](#what-the-tests-do-profile-by-profile)). `tslan-cert --help` and `tslan-cert run --help` list the options of the version you have.
 

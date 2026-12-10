@@ -10,13 +10,15 @@
 //! - `release`: the tool version is a release, and the run was a
 //!   certification run, on hardware time stamps.
 //! - `coverage`: every requirement of every profile the PICS claims is
-//!   covered: each of its tests has a result, or it is declared or not
+//!   covered: each of its tests has a result, each of its checks on a
+//!   capture of the air that applies has one, or it is declared or not
 //!   testable.
 //! - `verdicts`: no FAIL, and no INCONCLUSIVE in a requirement that is
 //!   not a recommendation.
 //! - `evidence`: every test that ran has its capture, which reads, holds
 //!   only frames of the test's own time, and, where the test says how,
-//!   gives the same values again.
+//!   gives the same values again; the checks on a capture of the air come
+//!   out the same when computed again from the bundle's capture.
 //! - `size`: the bundle is under 50 MB.
 //!
 //! A bundle that cannot be read at all (not a folder, no manifest,
@@ -28,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tslan_cert_engine::record::{Direction, read_pcapng};
+use tslan_cert_engine::wireless_air::AIR_CHECKS;
 use tslan_cert_engine::{Nanos, Pics, SECOND, Verdict};
 
 use crate::bundle::{MANIFEST, MOST_BYTES, Manifest, PICS, RESULTS, file_hash};
@@ -516,7 +519,31 @@ fn coverage_check(report: &RunReport, pics: Result<&Pics, &str>, knowledge: &Kno
                         }
                     }
                 }
-                Covered::Captures(_) => captured += 1,
+                Covered::Captures(checks) => {
+                    captured += 1;
+                    for check in checks {
+                        let applies = AIR_CHECKS
+                            .iter()
+                            .find(|info| info.id == check)
+                            .is_some_and(|info| (info.applies)(pics).is_none());
+                        let result = report.results.iter().find(|result| result.test == check);
+                        match result {
+                            None if applies => problems.push(format!(
+                                "{check} ({}) has no result: add the capture checks to the bundle with tslan-cert analyze-wireless --bundle",
+                                requirement.id
+                            )),
+                            Some(result)
+                                if applies
+                                    && result.verdict() == Some(Verdict::NotApplicable) =>
+                            {
+                                problems.push(format!(
+                                    "{check} is NOT APPLICABLE in results.json, yet applies to the PICS"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Covered::Declared(_) | Covered::NotTestable(_) => untested += 1,
                 Covered::NotYet => without.push(requirement.id.as_str()),
             }
@@ -533,7 +560,7 @@ fn coverage_check(report: &RunReport, pics: Result<&Pics, &str>, knowledge: &Kno
             ));
         }
         let captured = if captured > 0 {
-            format!(", {captured} by capture checks, which this bundle does not hold")
+            format!(", {captured} by capture checks")
         } else {
             String::new()
         };
@@ -566,12 +593,95 @@ fn verdicts_check(report: &RunReport, knowledge: &Knowledge) -> Check {
     )
 }
 
-fn evidence_check(bundle: &Path, report: &RunReport) -> Check {
+/// The checks on a capture of the air, computed again from the bundle's
+/// captures with its PICS: the problems found, and how many came out the
+/// same.
+fn air_evidence(
+    bundle: &Path,
+    report: &RunReport,
+    manifest: &Manifest,
+    pics: Option<&Pics>,
+    knowledge: &Knowledge,
+) -> (Vec<String>, usize) {
+    let recorded: Vec<&crate::TestResult> = report
+        .results
+        .iter()
+        .filter(|result| crate::air::is_air_check(&result.test))
+        .collect();
+    let Some(first) = recorded.first() else {
+        return (Vec::new(), 0);
+    };
+    let Some(air_name) = &first.capture else {
+        return (
+            vec![format!(
+                "{} is a capture check, and names no capture of the air",
+                first.test
+            )],
+            0,
+        );
+    };
+    if let Some(other) = recorded
+        .iter()
+        .find(|result| result.capture.as_ref() != Some(air_name))
+    {
+        return (
+            vec![format!(
+                "{} and {} name different captures of the air",
+                first.test, other.test
+            )],
+            0,
+        );
+    }
+    if !crate::air::is_capture_name(air_name) {
+        return (
+            vec![format!(
+                "the capture checks name {air_name}, not wireless/air.pcapng or wireless/air.pcap"
+            )],
+            0,
+        );
+    }
+    let Some(pics) = pics else {
+        return (
+            vec!["cannot compute the capture checks again without the PICS".to_owned()],
+            0,
+        );
+    };
+    let air = match std::fs::read(bundle.join(air_name)) {
+        Ok(bytes) => bytes,
+        Err(error) => return (vec![format!("cannot read {air_name}: {error}")], 0),
+    };
+    let wired_name = manifest
+        .files
+        .keys()
+        .find(|name| crate::air::is_capture_name(name) && name.starts_with("wireless/wired."));
+    let wired = match wired_name {
+        Some(name) => match std::fs::read(bundle.join(name)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return (vec![format!("cannot read {name}: {error}")], 0),
+        },
+        None => None,
+    };
+    match crate::air::recheck(&recorded, &air, wired.as_deref(), pics, knowledge) {
+        Ok(same) => (Vec::new(), same.len()),
+        Err(problems) => (problems, 0),
+    }
+}
+
+fn evidence_check(
+    bundle: &Path,
+    report: &RunReport,
+    manifest: &Manifest,
+    pics: Option<&Pics>,
+    knowledge: &Knowledge,
+) -> Check {
     const SLACK: Nanos = 1_000;
-    let mut problems = Vec::new();
+    let (mut problems, air_checks) = air_evidence(bundle, report, manifest, pics, knowledge);
     let mut read = 0;
     let mut recomputed = Vec::new();
     for result in &report.results {
+        if crate::air::is_air_check(&result.test) {
+            continue;
+        }
         let ran = result.verdict() != Some(Verdict::NotApplicable);
         let Some(name) = &result.capture else {
             if ran {
@@ -647,6 +757,11 @@ fn evidence_check(bundle: &Path, report: &RunReport) -> Check {
         detail.push_str(&format!(
             "; the values of {} computed again from their captures, and the same",
             recomputed.join(", ")
+        ));
+    }
+    if air_checks > 0 {
+        detail.push_str(&format!(
+            "; the {air_checks} capture checks computed again from the capture of the air, and the same"
         ));
     }
     from_problems("evidence", &problems, detail)
@@ -764,7 +879,13 @@ pub fn verify(bundle: &Path, knowledge: &Knowledge, options: &Options) -> Verifi
                 knowledge,
             ));
             checks.push(verdicts_check(report, knowledge));
-            checks.push(evidence_check(bundle, report));
+            checks.push(evidence_check(
+                bundle,
+                report,
+                &manifest,
+                pics.as_ref().ok(),
+                knowledge,
+            ));
             requirement_verdicts(report, pics.as_ref().ok(), knowledge)
         }
         Err(reason) => {

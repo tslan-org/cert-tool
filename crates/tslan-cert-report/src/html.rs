@@ -309,6 +309,28 @@ fn coverage(page: &mut String, report: &RunReport, pics: &Pics, knowledge: &Know
                     .collect::<Vec<_>>()
                     .join("<br>"),
                 Covered::Declared(reason) | Covered::NotTestable(reason) => escape(reason),
+                Covered::Captures(checks)
+                    if checks.iter().any(|check| {
+                        report.results.iter().any(|result| result.test == *check)
+                    }) =>
+                {
+                    checks
+                        .iter()
+                        .map(|check| {
+                            let label = report
+                                .results
+                                .iter()
+                                .find(|result| result.test == *check)
+                                .map_or("not run", |result| result.verdict.as_str());
+                            format!(
+                                "<a class=\"id\" href=\"#test-{0}\">{0}</a> {1} <span class=\"note\">on the capture of the air</span>",
+                                escape(check),
+                                escape(label)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("<br>")
+                }
                 Covered::Captures(checks) => format!(
                     "{} <span class=\"note\">on a capture of the air, with tslan-cert analyze-wireless</span>",
                     escape(&checks.join(", "))

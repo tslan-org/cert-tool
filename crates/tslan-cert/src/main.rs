@@ -96,9 +96,15 @@ enum Command {
     AnalyzeWireless {
         /// The capture of the air, pcap or pcapng with radiotap headers.
         capture: PathBuf,
-        /// The DUT's PICS: its roles, and the `[wireless]` table.
-        #[arg(long, value_name = "FILE")]
-        pics: PathBuf,
+        /// The DUT's PICS: its roles, and the `[wireless]` table. Not
+        /// with --bundle, which takes the bundle's own.
+        #[arg(
+            long,
+            value_name = "FILE",
+            required_unless_present = "bundle",
+            conflicts_with = "bundle"
+        )]
+        pics: Option<PathBuf>,
         /// A capture of the access point's wired port, for the checks that
         /// compare the two sides.
         #[arg(long, value_name = "CAPTURE")]
@@ -106,6 +112,10 @@ enum Command {
         /// Also writes the results to this file, as JSON.
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+        /// Adds the results and the captures to the bundle a run wrote
+        /// in this folder, with its PICS, for certification.
+        #[arg(long, value_name = "FOLDER")]
+        bundle: Option<PathBuf>,
     },
     /// Checks a bundle, as the certifications repository does: its
     /// manifest and hashes, the tool release, coverage of the claimed
@@ -728,9 +738,22 @@ fn main() -> ExitCode {
             pics: pics_path,
             wired,
             out,
-        } => pics(Some(&pics_path), None, false).and_then(|pics| {
-            analyze_wireless::command(&capture, wired.as_deref(), &pics, out.as_deref())
-        }),
+            bundle,
+        } => {
+            let pics_path =
+                pics_path.or_else(|| bundle.as_ref().map(|folder| folder.join("pics.toml")));
+            pics(pics_path.as_deref(), None, false).and_then(|pics| {
+                analyze_wireless::command(
+                    &capture,
+                    wired.as_deref(),
+                    &pics,
+                    &analyze_wireless::Destinations {
+                        out: out.as_deref(),
+                        bundle: bundle.as_deref(),
+                    },
+                )
+            })
+        }
         Command::Verify {
             bundle,
             json,
