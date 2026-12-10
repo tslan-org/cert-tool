@@ -478,10 +478,10 @@ with these gaps:
 - Bridges run on several ports through an example program, not yet
   through `tslan-cert run`.
 - LITE-04.1 cannot play several listeners on a real port yet.
-- No device implements GET_WORKING_CLOCK_STATUS, the provisional
-  status query, yet, so the four Working Clock tests that need it end
-  INCONCLUSIVE on real devices. The AVB Lite tests read GET_LITE_STATUS,
-  which the profile defines.
+- No device implements GET_WORKING_CLOCK_STATUS, the status query of
+  AVB Core §2.5, yet, so the four Working Clock tests that need it end
+  INCONCLUSIVE on real devices, and CORE-33.1 ends WARN. The AVB Lite
+  tests read GET_LITE_STATUS, which its profile defines too.
 - The image, the web page and the media probe (milestone 8) are not
   started; the bundles, `verify`, the certifications repository and the
   release workflow are written but have not run on GitHub.

@@ -131,7 +131,7 @@ tslan-cert run --sim
 
 ```text
 simulated DUT, no fault
-152 tests, 10 that apply to the DUT, about 246 s on a cable
+153 tests, 10 that apply to the DUT, about 246 s on a cable
 
 CORE-01.1  PASS          Pdelay_Req intervals                       29 intervals at 1 s, 1000.0 to 1000.0 ms
 CORE-02.1  PASS          Domain 0 intervals and timeouts            11 Announce intervals from 1000.000 ms to 1000.000 ms; ...
@@ -144,7 +144,7 @@ CORE-08.1  PASS          EndMark before padding                     2 MRPDUs wit
 CORE-09.1  NOT APPLICABLE Declarations split into MRPDUs             the PICS lists no stream output
 ...
 
-152 tests: 10 PASS, 142 NOT APPLICABLE
+153 tests: 10 PASS, 143 NOT APPLICABLE
 results in tslan-cert-results/results.json
 report in tslan-cert-results/report.html, with junit.xml, pics.toml, manifest.json and 10 captures
 ```
@@ -175,7 +175,7 @@ CORE-03.1  FAIL          asCapable after 2 to 5 exchanges           asCapable TR
 1 test: 1 FAIL
 ```
 
-Under a test that failed or could not decide, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes. `tslan-cert faults` lists 217 of them.
+Under a test that failed or could not decide, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes. `tslan-cert faults` lists 218 of them.
 
 To see how each requirement of a profile is covered, by a test or by a stated reason:
 
@@ -636,7 +636,7 @@ Some requirements are about the device's own state, such as when it sets `asCapa
 
 GET_AVB_INFO reports the link delay as an unsigned number, so tslan-cert reads it as a signed one: a negative delay written in two's complement reads back negative.
 
-Four Working Clock tests, CORE-26.2, CORE-29.2, CORE-31.2 and CORE-32.1, need the device's gPTP domain 1 state: whether it is locked to the Working Clock, holding over or has lost it, and the time it recovered. No standard descriptor reports these, so tslan-cert asks with GET_WORKING_CLOCK_STATUS, a tsLAN vendor unique command, provisional until tsLAN publishes it. A device that does not answer it gets INCONCLUSIVE for those tests.
+Four Working Clock tests, CORE-26.2, CORE-29.2, CORE-31.2 and CORE-32.1, need the device's gPTP domain 1 state: whether it is locked to the Working Clock, holding over or has lost it, and the time it recovered. No standard descriptor reports these, so tslan-cert asks with GET_WORKING_CLOCK_STATUS, the Working Clock status query of AVB Core §2.5 (protocol ID `8C-1F-64-36-C0-0A`). A device that does not answer it gets INCONCLUSIVE for those tests. The profile recommends the query to every device with an ATDECC entity that runs the Working Clock (CORE-33), and CORE-33.1 checks the answer: a device that gives none gets WARN, and one whose answer breaks §2.5 gets FAIL.
 
 Planned: tsLAN will define a small set of messages, a test agent, that a maker can add to a device to report what the wire and the standard descriptors do not. It is optional. Without it, tslan-cert asks the operator a yes or no question for those few tests, such as "Did the tone play from the left speaker?", and the device can still be certified.
 

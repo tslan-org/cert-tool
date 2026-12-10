@@ -22,7 +22,8 @@ use ::gptp::message::Body;
 use ::gptp::relay::{Config, Destination, Relay, Role, Stamp, TimeBase};
 use ::gptp::{Message, MessageType};
 use tslan_cert_engine::domain1_status::{
-    StatusFlags, WorkingClockStatus, decode_command, encode_response,
+    NO_SUCH_DESCRIPTOR, PROTOCOL_VERSION, StatusFlags, WorkingClockStatus, decode_command,
+    encode_response,
 };
 use tslan_cert_engine::gptp_grandmaster::interval;
 use tslan_cert_engine::pics::{Pics, Role as PicsRole, SrClass};
@@ -89,6 +90,9 @@ pub enum Domain1Fault {
     /// As endpoint, never says it is in holdover, only that it lost the
     /// clock.
     NoHoldoverIndication,
+    /// Answers the status query in the provisional layout from before
+    /// §2.5, with protocol_version 0.
+    ProvisionalStatusLayout,
 }
 
 impl Domain1Fault {
@@ -110,6 +114,7 @@ impl Domain1Fault {
         Self::LateHoldover,
         Self::HoldoverFromHoldoverStart,
         Self::NoHoldoverIndication,
+        Self::ProvisionalStatusLayout,
     ];
 
     /// Whether the fault is a grandmaster's, tried on a Working Clock
@@ -147,6 +152,7 @@ impl FaultKind for Domain1Fault {
             Self::LateHoldover => "late-holdover",
             Self::HoldoverFromHoldoverStart => "holdover-from-holdover-start",
             Self::NoHoldoverIndication => "no-holdover-indication",
+            Self::ProvisionalStatusLayout => "provisional-status-layout",
         }
     }
 
@@ -164,6 +170,7 @@ impl FaultKind for Domain1Fault {
             | Self::LateHoldover
             | Self::HoldoverFromHoldoverStart
             | Self::NoHoldoverIndication => "CORE-32",
+            Self::ProvisionalStatusLayout => "CORE-33",
         }
     }
 
@@ -197,6 +204,9 @@ impl FaultKind for Domain1Fault {
             Self::LateHoldover => "enters holdover after 6 Sync intervals",
             Self::HoldoverFromHoldoverStart => "counts the holdover time from holdover's start",
             Self::NoHoldoverIndication => "never says it is in holdover",
+            Self::ProvisionalStatusLayout => {
+                "answers the Working Clock status query with protocol_version 0"
+            }
         }
     }
 
@@ -791,6 +801,10 @@ impl FaultyDut {
             holdovers: domain1.holdovers,
             losses: domain1.losses,
             time,
+            protocol_version: match domain1.fault {
+                Some(Domain1Fault::ProvisionalStatusLayout) => 0,
+                _ => PROTOCOL_VERSION,
+            },
         }
     }
 
@@ -804,11 +818,15 @@ impl FaultyDut {
         let Ok(pdu) = VendorUniquePdu::decode(&frame.payload) else {
             return;
         };
-        if decode_command(&pdu).is_none() {
+        let Some(interface) = decode_command(&pdu) else {
             return;
-        }
+        };
         let status = self.working_clock_status(now);
-        let response = encode_response(&pdu, Ok(&status));
+        let response = if interface == 0 {
+            encode_response(&pdu, Ok(&status))
+        } else {
+            encode_response(&pdu, Err(NO_SUCH_DESCRIPTOR))
+        };
         self.emit(
             frame.source,
             crate::atdecc::ETHERTYPE,

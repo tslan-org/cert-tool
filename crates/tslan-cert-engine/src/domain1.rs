@@ -876,9 +876,31 @@ impl TimePeer {
         atdecc: &mut Atdecc,
         observer: &mut dyn FnMut(&TimeEvent) -> Control,
     ) -> Result<StatusReading, AtdeccError> {
+        self.query_status(harness, atdecc, None, observer)
+    }
+
+    /// [`status`](Self::status) of the AVB_INTERFACE `interface`, not
+    /// the one the DUT's entity advertises on this port.
+    pub fn status_of(
+        &mut self,
+        harness: &mut dyn Harness,
+        atdecc: &mut Atdecc,
+        interface: u16,
+    ) -> Result<StatusReading, AtdeccError> {
+        self.query_status(harness, atdecc, Some(interface), &mut |_| Control::Continue)
+    }
+
+    fn query_status(
+        &mut self,
+        harness: &mut dyn Harness,
+        atdecc: &mut Atdecc,
+        interface: Option<u16>,
+        observer: &mut dyn FnMut(&TimeEvent) -> Control,
+    ) -> Result<StatusReading, AtdeccError> {
         const NAME: &str = "GET_WORKING_CLOCK_STATUS";
         let port = self.port();
         let entity = atdecc.entity(harness, port)?;
+        let interface = interface.unwrap_or(entity.interface);
         let controller = atdecc.controller_id();
         for _ in 0..COMMAND_TRIES {
             self.sequence = self.sequence.wrapping_add(1).max(0x8000);
@@ -890,7 +912,7 @@ impl TimePeer {
                     destination: entity.mac,
                     source,
                     ethertype: ATDECC_ETHERTYPE,
-                    payload: encode_command(entity.id, controller, sequence, entity.interface),
+                    payload: encode_command(entity.id, controller, sequence, interface),
                 },
             )?;
             let mut answer = None;

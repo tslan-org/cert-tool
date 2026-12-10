@@ -5,16 +5,13 @@
 //! endpoint that follows the clock does with it: whether it took or
 //! rejected a Sync, whether it is in holdover, whether it has lost the
 //! clock, and the time it recovered. IEEE 1722.1's descriptors have no
-//! field for these, so the tester asks the DUT's test agent (docs/plan.md,
-//! "Observing the DUT") with this query, an AECP VENDOR_UNIQUE_COMMAND.
-//!
-//! **Provisional.** tsLAN has not yet defined the test agent's messages.
-//! [`PROTOCOL_ID`] and the layout below are the tester's own until it
-//! does, kept in this one file so they change in one place. A DUT that
-//! does not answer leaves the tests that need the query INCONCLUSIVE.
+//! field for these, so the AVB Core Profile defines this query (§2.5), an
+//! AECP VENDOR_UNIQUE_COMMAND, which a device with an ATDECC entity should
+//! answer (CORE-33). A DUT that does not answer leaves the tests that need
+//! it INCONCLUSIVE.
 //!
 //! The command's data is the AVB_INTERFACE's descriptor type and index.
-//! The response's data, after them, is 40 octets:
+//! The response's data, after them, is 40 octets in protocol version 1:
 //!
 //! | Octets | Field |
 //! |---|---|
@@ -27,16 +24,23 @@
 //! | 20 to 23 | times it entered holdover |
 //! | 24 to 27 | times it lost the clock |
 //! | 28 to 37 | the Working Clock time when the command arrived, as a PTP timestamp (TIME_VALID) |
-//! | 38 to 39 | reserved |
+//! | 38 | protocol_version, 1 |
+//! | 39 | reserved |
+//!
+//! A later version only adds fields at the end, which the tester skips.
 
 use atdecc::{AecpHeader, AecpMessageType, DescriptorType, EntityId, VendorUniquePdu};
 use gptp::{ClockIdentity, Timestamp};
 
 use crate::Nanos;
 
-/// The test agent's protocol ID: the tsLAN MA-S `8C-1F-64-36-C` with the
-/// provisional sub-protocol `0xFFF`.
-pub const PROTOCOL_ID: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xcf, 0xff];
+/// The query's protocol ID (§2.5): the tsLAN MA-S `8C-1F-64-36-C` with
+/// the sub-protocol `0x00A`.
+pub const PROTOCOL_ID: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x0a];
+
+/// The version of the query this tester implements, in the response's
+/// `protocol_version`.
+pub const PROTOCOL_VERSION: u8 = 1;
 
 /// The status query's command type.
 pub const GET_WORKING_CLOCK_STATUS: u16 = 0x0000;
@@ -45,6 +49,8 @@ pub const GET_WORKING_CLOCK_STATUS: u16 = 0x0000;
 pub const SUCCESS: u8 = 0;
 /// The status of a DUT that has no Working Clock status to give.
 pub const NOT_IMPLEMENTED: u8 = 1;
+/// The status for an interface the entity does not have.
+pub const NO_SUCH_DESCRIPTOR: u8 = 2;
 
 /// The length of the response's data after the descriptor.
 const DATA_LENGTH: usize = 40;
@@ -68,6 +74,8 @@ impl StatusFlags {
     pub const LOST: u8 = 0x20;
     /// The time field holds the Working Clock time.
     pub const TIME_VALID: u8 = 0x40;
+    /// Bit 7, which is zero.
+    pub const RESERVED: u8 = 0x80;
 
     /// Whether every bit of `flag` is set.
     pub fn contains(self, flag: u8) -> bool {
@@ -76,7 +84,7 @@ impl StatusFlags {
 }
 
 /// A Working Clock status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkingClockStatus {
     /// Its state, as [`StatusFlags`] bits.
     pub flags: StatusFlags,
@@ -96,6 +104,26 @@ pub struct WorkingClockStatus {
     pub losses: u32,
     /// The Working Clock time when the command arrived, in nanoseconds.
     pub time: Option<Nanos>,
+    /// The version of the query the DUT implements.
+    pub protocol_version: u8,
+}
+
+impl Default for WorkingClockStatus {
+    /// Not running, in this tester's protocol version.
+    fn default() -> Self {
+        Self {
+            flags: StatusFlags::default(),
+            log_sync_interval: 0,
+            last_sequence: 0,
+            grandmaster: ClockIdentity(0),
+            valid_syncs: 0,
+            rejected_syncs: 0,
+            holdovers: 0,
+            losses: 0,
+            time: None,
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
 }
 
 impl WorkingClockStatus {
@@ -156,6 +184,7 @@ impl WorkingClockStatus {
             data[28..34].copy_from_slice(&timestamp.seconds.to_be_bytes()[2..]);
             data[34..38].copy_from_slice(&timestamp.nanoseconds.to_be_bytes());
         }
+        data[38] = self.protocol_version;
         data
     }
 
@@ -184,6 +213,7 @@ impl WorkingClockStatus {
             holdovers: read_u32(20),
             losses: read_u32(24),
             time,
+            protocol_version: data[38],
         })
     }
 }
@@ -312,6 +342,7 @@ mod tests {
             holdovers: 1,
             losses: 0,
             time: Some(5_000_000_123),
+            protocol_version: PROTOCOL_VERSION,
         };
         let command = encode_command(EntityId(7), EntityId(9), 42, 0);
         let pdu = VendorUniquePdu::decode(&command).unwrap();
@@ -331,5 +362,23 @@ mod tests {
             decode_response(&refused, EntityId(7), EntityId(9), 42),
             Some(Err(NOT_IMPLEMENTED))
         );
+    }
+
+    #[test]
+    fn speaks_the_profiles_protocol_and_version() {
+        let command = encode_command(EntityId(7), EntityId(9), 1, 3);
+        let pdu = VendorUniquePdu::decode(&command).unwrap();
+        assert_eq!(pdu.protocol_id, [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x0a]);
+        assert_eq!(pdu.payload, [0x00, 0x00, 0x00, 0x09, 0x00, 0x03]);
+        let response = encode_response(&pdu, Ok(&WorkingClockStatus::default()));
+        let response = VendorUniquePdu::decode(&response).unwrap();
+        assert_eq!(response.payload.len(), 6 + 40);
+        assert_eq!(response.payload[6 + 38], 1);
+        assert_eq!(response.payload[6 + 39], 0);
+        // A later version's longer response still reads.
+        let mut longer = response.payload.to_vec();
+        longer.extend_from_slice(&[0xaa; 8]);
+        let read = WorkingClockStatus::decode(&longer[6..]).unwrap();
+        assert_eq!(read.protocol_version, 1);
     }
 }

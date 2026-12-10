@@ -1,5 +1,6 @@
-//! AVB Core Profile 0.9: the Working Clock, gPTP domain 1 (§2.1, §2.2 and
-//! §2.4), for devices whose PICS says `working_clock`.
+//! AVB Core Profile 0.9: the Working Clock, gPTP domain 1 (§2.1, §2.2,
+//! §2.4 and its status query, §2.5), for devices whose PICS says
+//! `working_clock`.
 //!
 //! The tester runs domain 1 on its port beside domain 0
 //! ([`TimePeer`]): as the Working Clock grandmaster for an endpoint that
@@ -10,9 +11,12 @@
 
 use gptp::link::CMLDS;
 use gptp::{ClockIdentity, Message, MessageType};
-use tslan_cert_engine::atdecc::Atdecc;
+use tslan_cert_engine::atdecc::{Atdecc, AtdeccError};
 use tslan_cert_engine::domain1::{
     DOMAIN, StatusReading, TimeEvent, TimePeer, WorkingClockEvent, precise_link,
+};
+use tslan_cert_engine::domain1_status::{
+    NO_SUCH_DESCRIPTOR, NOT_IMPLEMENTED, PROTOCOL_VERSION, StatusFlags,
 };
 use tslan_cert_engine::gptp_grandmaster::{interval, is_domain0_time};
 use tslan_cert_engine::peer::{Control, RunEnd, clock_identity};
@@ -27,7 +31,7 @@ use crate::{Observes, Pics, TestCase, UntestedRequirement};
 pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The Working Clock's tests.
-pub static TESTS: [TestCase; 11] = [
+pub static TESTS: [TestCase; 12] = [
     TestCase {
         id: "CORE-26.1",
         requirement: "CORE-26",
@@ -183,6 +187,23 @@ pub static TESTS: [TestCase; 11] = [
         applies: working_clock_endpoints,
         ports: 1,
         run: endpoint_integrity,
+    },
+    TestCase {
+        id: "CORE-33.1",
+        requirement: "CORE-33",
+        title: "Working Clock status query",
+        purpose: "Brings the link up as the DUT's Working Clock grandmaster, or as its \
+            neighbor when the DUT is the grandmaster, and sends GET_WORKING_CLOCK_STATUS for \
+            the DUT's AVB_INTERFACE and for one it does not have. The answer must follow \
+            §2.5: protocol_version 1 or later, RUNNING set and bit 7 clear, at most one of \
+            LOCKED, HOLDOVER and LOST and none from a grandmaster, GRANDMASTER as the PICS \
+            says, and NO_SUCH_DESCRIPTOR for the other interface. The query is recommended, \
+            so a DUT that does not answer, or answers NOT_IMPLEMENTED, gets WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 2,
+        applies: crate::working_clock,
+        ports: 1,
+        run: status_query,
     },
 ];
 
@@ -1616,5 +1637,150 @@ fn endpoint_holdover(
             ms(lost_at)
         ),
         Vec::new(),
+    ))
+}
+
+/// The time the DUT has after the link comes up to run domain 1 before
+/// its status is read.
+const STATUS_SETTLE: Nanos = SECOND;
+
+/// An AVB_INTERFACE index no entity has, for NO_SUCH_DESCRIPTOR.
+const NO_INTERFACE: u16 = u16::MAX;
+
+/// What is wrong with a status the DUT gave for its own interface, by
+/// §2.5, `grandmaster` being whether its PICS says it leads the clock.
+fn status_problems(
+    status: &tslan_cert_engine::domain1_status::WorkingClockStatus,
+    grandmaster: bool,
+) -> Vec<String> {
+    let flags = status.flags;
+    let mut problems = Vec::new();
+    if status.protocol_version < PROTOCOL_VERSION {
+        problems.push(format!(
+            "its protocol_version is {}, not {PROTOCOL_VERSION} or later",
+            status.protocol_version
+        ));
+    }
+    if flags.contains(StatusFlags::RESERVED) {
+        problems.push("it sets flag bit 7, which is zero".to_owned());
+    }
+    if !flags.contains(StatusFlags::RUNNING) {
+        problems.push("it says domain 1 does not run on the interface that carries it".to_owned());
+    }
+    let states = [
+        StatusFlags::LOCKED,
+        StatusFlags::HOLDOVER,
+        StatusFlags::LOST,
+    ]
+    .into_iter()
+    .filter(|state| flags.contains(*state))
+    .count();
+    if states > 1 {
+        problems.push("it sets more than one of LOCKED, HOLDOVER and LOST".to_owned());
+    }
+    let says_grandmaster = flags.contains(StatusFlags::GRANDMASTER);
+    if says_grandmaster && states > 0 {
+        problems.push("it sets GRANDMASTER, and LOCKED, HOLDOVER or LOST beside it".to_owned());
+    }
+    if says_grandmaster != grandmaster {
+        problems.push(
+            if grandmaster {
+                "its PICS says it is the Working Clock grandmaster, and it does not set GRANDMASTER"
+            } else {
+                "it follows the tester's Working Clock, and sets GRANDMASTER"
+            }
+            .to_owned(),
+        );
+    }
+    problems
+}
+
+fn status_query(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let mut evidence = match discover(&mut atdecc, harness) {
+        Ok(found) => vec![found],
+        Err(outcome) => return Ok(outcome),
+    };
+    let grandmaster = pics.gptp.working_clock_grandmaster;
+    let mut peer = if grandmaster {
+        TimePeer::working_clock_neighbor(harness, 0)
+    } else {
+        TimePeer::working_clock_grandmaster(harness, 0, -7)
+    };
+    peer.cycle_link(harness, LINK_DOWN)?;
+    let up = harness.now();
+    evidence.push(note(up, "the link came up"));
+    peer.run_until(harness, up + STATUS_SETTLE, &mut |_| Control::Continue)?;
+    let reading = match peer.status(harness, &mut atdecc) {
+        Ok(reading) => reading,
+        Err(AtdeccError::NoResponse(_)) => {
+            return Ok(Outcome::new(
+                Verdict::Warn,
+                "the DUT did not answer GET_WORKING_CLOCK_STATUS, which AVB Core §2.5 recommends",
+                evidence,
+            ));
+        }
+        Err(AtdeccError::Refused {
+            status: NOT_IMPLEMENTED,
+            ..
+        }) => {
+            return Ok(Outcome::new(
+                Verdict::Warn,
+                "the DUT answered GET_WORKING_CLOCK_STATUS with NOT_IMPLEMENTED: it gives no \
+                 Working Clock status, which AVB Core §2.5 recommends",
+                evidence,
+            ));
+        }
+        Err(AtdeccError::Harness(error)) => return Err(error),
+        Err(error) => {
+            return Ok(Outcome::fail(
+                format!("the DUT's answer to GET_WORKING_CLOCK_STATUS for its interface: {error}"),
+                evidence,
+            ));
+        }
+    };
+    let status = reading.status;
+    evidence.push(note(
+        reading.sent,
+        format!(
+            "for its interface: {}, flags {:#04x}, protocol_version {}",
+            status.describe(),
+            status.flags.0,
+            status.protocol_version
+        ),
+    ));
+    let mut problems = status_problems(&status, grandmaster);
+    match peer.status_of(harness, &mut atdecc, NO_INTERFACE) {
+        Err(AtdeccError::Refused {
+            status: NO_SUCH_DESCRIPTOR,
+            ..
+        }) => evidence.push(note(
+            harness.now(),
+            format!("NO_SUCH_DESCRIPTOR for AVB_INTERFACE {NO_INTERFACE}"),
+        )),
+        Err(AtdeccError::Harness(error)) => return Err(error),
+        Ok(_) => problems.push(format!(
+            "it answered SUCCESS for AVB_INTERFACE {NO_INTERFACE}, which it does not have, not \
+             NO_SUCH_DESCRIPTOR"
+        )),
+        Err(AtdeccError::Refused { status, .. }) => problems.push(format!(
+            "it answered status {status} for AVB_INTERFACE {NO_INTERFACE}, which it does not \
+             have, not NO_SUCH_DESCRIPTOR ({NO_SUCH_DESCRIPTOR})"
+        )),
+        Err(error) => problems.push(format!(
+            "for AVB_INTERFACE {NO_INTERFACE}, which it does not have: {error}"
+        )),
+    }
+    if !problems.is_empty() {
+        return Ok(Outcome::fail(problems.join("; "), evidence));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "the DUT answered GET_WORKING_CLOCK_STATUS in protocol version {}: {}; and \
+             NO_SUCH_DESCRIPTOR for an interface it does not have",
+            status.protocol_version,
+            status.describe()
+        ),
+        evidence,
     ))
 }

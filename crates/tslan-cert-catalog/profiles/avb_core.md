@@ -46,6 +46,7 @@ Version: 0.9-draft
 | CORE-30 | As the Working Clock grandmaster, never steps while the clock is in use, changes its rate by no more than 1 ppm over any 1 s, and stays within ±100 ppm of nominal | §2.4 |
 | CORE-31 | Sets `asCapable` to TRUE after 2 successful Pdelay exchanges on each port that carries domain 1 | §2.2 |
 | CORE-32 | As an endpoint, checks each domain 1 Sync for plausibility, enters holdover after `syncReceiptTimeout` Sync intervals, counts the holdover time from the last valid Sync, and indicates holdover and loss of the clock | §2.4 |
+| CORE-33 | If it has an ATDECC entity, answers GET_WORKING_CLOCK_STATUS for each interface that carries domain 1 (recommended) | §2.5 |
 
 ---
 
