@@ -37,6 +37,11 @@ use crate::{Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, PortIn
 const LISTENS: &[(u16, &[[u8; 6]])] = &[
     (gptp::ETHERTYPE_GPTP, &[gptp::DESTINATION]),
     (atdecc::ETHERTYPE, &[atdecc::ADP_DESTINATION.0]),
+    (avb_mrp::ETHERTYPE_MSRP, &[avb_mrp::MSRP_DESTINATION.0]),
+    (avb_mrp::ETHERTYPE_MVRP, &[avb_mrp::MVRP_DESTINATION.0]),
+    // IEEE 802 local experimental: the frames the bridge tests send
+    // through the DUT, to see how it forwards and shapes them.
+    (0x88b5, &[]),
 ];
 
 /// The most of a received frame kept: a whole untagged frame and a tag.
@@ -56,8 +61,10 @@ const STEP_FLOOR: Nanos = MILLISECOND;
 /// How often a port played by [`PortHarness::serve`] looks at its link.
 const CARRIER_POLL: Nanos = 20 * MILLISECOND;
 
-/// The ethertypes of a VLAN tag, 802.1Q's and 802.1ad's.
-const ETHERTYPES_VLAN: [u16; 2] = [0x8100, 0x88a8];
+/// The ethertype of an 802.1ad service tag, whose frames the tester
+/// leaves out. Frames with an 802.1Q tag come as they are: ethertype
+/// `0x8100`, and the tag control information first in the payload.
+const ETHERTYPE_SERVICE_TAG: u16 = 0x88a8;
 
 /// How the tester times frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,14 +131,15 @@ fn system_now() -> Nanos {
 }
 
 /// The frame in `bytes`, from its destination address on, unless it is
-/// too short or tagged.
+/// too short or has a service tag. A frame with an 802.1Q tag keeps it:
+/// its ethertype is `0x8100`, and its payload starts with the tag control
+/// information and the ethertype inside.
 fn parse_frame(bytes: &[u8]) -> Option<Frame> {
     if bytes.len() < 14 {
         return None;
     }
     let ethertype = u16::from_be_bytes([bytes[12], bytes[13]]);
-    // Frame has no VLAN tag yet: tagged frames come with the stream tests.
-    if ETHERTYPES_VLAN.contains(&ethertype) {
+    if ethertype == ETHERTYPE_SERVICE_TAG {
         return None;
     }
     let mut destination = [0; 6];
@@ -316,7 +324,9 @@ impl PortHarness {
             })?;
         }
         let ethertypes: Vec<u16> = LISTENS.iter().map(|(ethertype, _)| *ethertype).collect();
-        let capture = Capture::open_stamped(name, &ethertypes, SNAP, false)
+        // Promiscuous, to hear the streams the DUT sends to multicast
+        // addresses the port has not joined.
+        let capture = Capture::open_stamped(name, &ethertypes, SNAP, true)
             .map_err(|error| io_error(format_args!("opening a capture on {name}"), error))?;
         let mut senders = Vec::new();
         for (ethertype, groups) in LISTENS {
@@ -352,19 +362,21 @@ impl PortHarness {
         self.ports.get(port).is_some_and(|port| carrier(&port.name))
     }
 
-    /// Plays `device` on port 0, in real time, until `deadline`: a DUT for
-    /// a tester on the other end of the link, for trying the tester
-    /// without a device. Its frames leave from the port's own address. It
-    /// sees the link go down and up as the port's carrier does, and a
-    /// frame that cannot be sent is dropped.
+    /// Plays `device` on the ports, its port `i` on port `i`, in real
+    /// time, until `deadline`: a DUT for a tester on the other end of the
+    /// links, for trying the tester without a device. Its frames leave from
+    /// the ports' own addresses. It sees each link go down and up as the
+    /// port's carrier does, and a frame that cannot be sent is dropped.
     pub fn serve(
         &mut self,
         device: &mut dyn SimDevice,
         deadline: Nanos,
     ) -> Result<(), HarnessError> {
-        let source = self.mac(0);
-        let mut up = self.carrier(0);
-        device.set_link(self.now(), up);
+        let ports = device.port_count().min(self.ports.len());
+        let mut up: Vec<bool> = (0..ports).map(|port| self.carrier(port)).collect();
+        for (port, link_up) in up.iter().enumerate() {
+            device.set_link(self.now(), port, *link_up);
+        }
         let mut pending: Vec<(Nanos, Emission)> = Vec::new();
         let mut out: Vec<Emission> = Vec::new();
         let mut polled = self.now();
@@ -375,12 +387,14 @@ impl PortHarness {
             let now = self.now();
             if now - polled >= CARRIER_POLL {
                 polled = now;
-                let carrier = self.carrier(0);
-                if carrier != up {
-                    up = carrier;
-                    pending.clear();
-                    out.clear();
-                    device.set_link(now, up);
+                for (port, link_up) in up.iter_mut().enumerate() {
+                    let carrier = self.carrier(port);
+                    if carrier != *link_up {
+                        *link_up = carrier;
+                        pending.retain(|(_, emission)| emission.port != port);
+                        out.retain(|emission| emission.port != port);
+                        device.set_link(now, port, carrier);
+                    }
                 }
             }
             for emission in out.drain(..) {
@@ -394,10 +408,13 @@ impl PortHarness {
                 .map(|(index, _)| index);
             if let Some(index) = due {
                 let (_, emission) = pending.remove(index);
+                let port = emission.port;
                 let mut frame = emission.frame;
-                frame.source = source;
-                if up
-                    && let Ok(sent) = self.send(0, &frame)
+                if port < ports {
+                    frame.source = self.mac(port);
+                }
+                if up.get(port).copied().unwrap_or(false)
+                    && let Ok(sent) = self.send(port, &frame)
                     && let Some(token) = emission.token
                 {
                     device.handle_transmitted(sent, token, &mut out);
@@ -424,10 +441,10 @@ impl PortHarness {
             if let Some(due) = timeout {
                 wake = wake.min(due);
             }
-            if let Some((_, received)) = self.receive(wake)?
-                && up
+            if let Some((port, received)) = self.receive(wake)?
+                && up.get(port).copied().unwrap_or(false)
             {
-                device.handle_frame(received.time, &received.frame, &mut out);
+                device.handle_frame(received.time, port, &received.frame, &mut out);
             }
         }
     }
@@ -586,6 +603,10 @@ impl Harness for PortHarness {
         self.read_clock() + self.correction
     }
 
+    fn precise_time_stamps(&self) -> bool {
+        matches!(self.timing, Timing::Hardware { .. })
+    }
+
     fn port_count(&self) -> usize {
         self.ports.len()
     }
@@ -691,8 +712,10 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_tagged_and_short_frames() {
-        assert!(parse_frame(&bytes(0x8100, &[0x20, 0x02, 0x88, 0xf7])).is_none());
+    fn keeps_a_vlan_tag_and_leaves_out_service_tagged_and_short_frames() {
+        let tagged = parse_frame(&bytes(0x8100, &[0x60, 0x02, 0x22, 0xf0, 0x02])).expect("a frame");
+        assert_eq!(tagged.ethertype, 0x8100);
+        assert_eq!(tagged.payload, [0x60, 0x02, 0x22, 0xf0, 0x02]);
         assert!(parse_frame(&bytes(0x88a8, &[0x20, 0x02, 0x81, 0x00])).is_none());
         assert!(parse_frame(&bytes(0x88f7, &[])[..13]).is_none());
     }

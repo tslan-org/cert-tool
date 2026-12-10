@@ -13,19 +13,57 @@
 //!   behave as the standards say or misbehave on request.
 //! - [`atdecc`]: the tester's ATDECC controller, which reads the DUT's
 //!   state, such as asCapable, with GET_AVB_INFO.
+//! - [`pics`]: what the DUT is and does, which decides the tests that
+//!   apply.
 //! - [`verdict`]: what a test concludes, and the evidence for it.
+//! - [`robotics`] and [`tscf`]: the Robotics Profile's frames and the
+//!   Robotics TSCF Streams Profile's formats, as pure functions.
+//! - [`robotics_peer`]: the tester as a robot's controller and safety
+//!   supervisor, for testing an actuator.
+//! - [`robotics_atdecc`]: the robotics tests' reads of the DUT's entity
+//!   model, sensor model included.
 
 pub mod atdecc;
+pub mod bridge_peer;
+pub mod calling;
+pub mod calling_streams;
+pub mod domain1;
+pub mod domain1_status;
 pub mod frame;
+pub mod gptp_grandmaster;
+pub mod gptp_pics;
 pub mod harness;
+pub mod lite;
+pub mod lite_ptp;
+pub mod media;
+pub mod media_audio;
+pub mod media_video;
 pub mod peer;
+pub mod pics;
 #[cfg(target_os = "linux")]
 pub mod port;
+pub mod record;
+pub mod robotics;
+pub mod robotics_atdecc;
+pub mod robotics_peer;
 pub mod sim;
+pub mod srp;
+pub mod srp_atdecc;
+pub mod tscf;
 pub mod verdict;
+pub mod voice;
+pub mod voice_endpoint;
+pub mod voice_streams;
+pub mod wireless;
+pub mod wireless_air;
+pub mod wireless_air_data;
+pub mod wireless_air_time;
+pub mod wireless_air_wired;
+pub mod wireless_capture;
 
 pub use frame::{Frame, MacAddress, Received};
 pub use harness::{Harness, HarnessError, PortIndex};
+pub use pics::{Pics, Role, SrClass};
 pub use verdict::{Evidence, Outcome, Verdict};
 
 /// A time on the tester's clock, in nanoseconds.

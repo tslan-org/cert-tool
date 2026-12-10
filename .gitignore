@@ -1,2 +1,6 @@
 /target
 /tslan-cert-results
+/stage
+/dist
+/dist-arch
+/cert-tool-*.tar.gz

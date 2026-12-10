@@ -1,0 +1,32 @@
+# A Basic Audio talker and listener in SR Classes A and B, with a 2-channel
+# Class B stream each way at 48 kHz, its talker sending one channel: the
+# simulated DUT's Basic Audio sample, for trying the audio tests on a
+# virtual link:
+#
+#   DUT=sim PICS=scripts/pics/audio-basic.toml scripts/try-on-veth.sh -- BA-01.1 BA-07.1
+#
+# A stream format is the 64 bits of IEEE 1722.1 in hex. 0x020502180080c000
+# is AAF at 48 kHz, 24-bit samples in 32-bit integers, 2 channels, 12
+# samples a frame: Class B.
+profiles = [
+    { key = "avb_core", version = "0.9-draft" },
+    { key = "audio_basic", version = "1.1-draft" },
+]
+roles = ["talker", "listener"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "basic audio endpoint"
+
+[audio]
+sample_rates = [48000]
+channel_counts = [2, 8, 16, 32]
+talker_channels = 1
+
+[[streams.outputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"

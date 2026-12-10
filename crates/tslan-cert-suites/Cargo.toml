@@ -11,6 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+atdecc.workspace = true
+avb-mrp.workspace = true
+avb-stream.workspace = true
 gptp.workspace = true
 tslan-cert-engine.workspace = true
 

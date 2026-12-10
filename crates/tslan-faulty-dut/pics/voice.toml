@@ -1,0 +1,38 @@
+# The simulated voice endpoint: an AVB Core talker and listener with a
+# voice unit (capture STREAM_OUTPUT 0, playback STREAM_INPUT 0), a second
+# stream output, and a playout delay control, restarted with ATDECC
+# REBOOT.
+#
+#   DUT=sim PICS=crates/tslan-faulty-dut/pics/voice.toml scripts/try-on-veth.sh -- VA-09.1
+
+roles = ["talker", "listener", "voice-endpoint"]
+sr_classes = ["a", "b"]
+restart = "atdecc-reboot"
+
+[device]
+name = "simulated voice endpoint"
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "voice_assistant"
+version = "1.0-draft"
+
+[audio]
+sample_rates = [48000]
+channel_counts = [2]
+
+[[streams.outputs]]
+class = "a"
+
+[[streams.outputs]]
+class = "a"
+
+[[streams.inputs]]
+class = "a"
+
+[voice]
+capture_output = 0
+playout_delay_control = 6

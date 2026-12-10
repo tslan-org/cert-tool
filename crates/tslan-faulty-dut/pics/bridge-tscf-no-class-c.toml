@@ -1,0 +1,13 @@
+# A sample PICS: a bridge of the Robotics TSCF Streams Profile that does
+# not support SR class C, so it must be an SRP domain boundary for it
+# (TSCF-17). An AVB Core bridge with classes A and B, such as
+# avb-bridged, is tried as one.
+profiles = [
+    { key = "avb_core", version = "0.9-draft" },
+    { key = "robotics_tscf", version = "1.0-draft" },
+]
+roles = ["bridge"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "simulated AVB bridge"

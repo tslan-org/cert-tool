@@ -117,7 +117,9 @@ impl From<HarnessError> for AtdeccError {
 }
 
 /// Encodes a command, given its addressing, into a buffer.
-type Encode<'a> = dyn Fn(Addressing, &mut [u8]) -> Result<usize, atdecc::EncodeError> + 'a;
+/// Writes an AEM command's PDU, for the addressing given, into the buffer
+/// and gives back its length, as `atdecc::aem`'s `encode_*` functions do.
+pub type Encode<'a> = dyn Fn(Addressing, &mut [u8]) -> Result<usize, atdecc::EncodeError> + 'a;
 
 /// The tester's ATDECC controller, for one test or one run.
 pub struct Atdecc {
@@ -189,6 +191,11 @@ impl Atdecc {
         }
     }
 
+    /// The entity ID the tester's controller uses.
+    pub fn controller_id(&self) -> EntityId {
+        self.controller
+    }
+
     /// The DUT's entity on `port`: the one entity that answers
     /// ENTITY_DISCOVER there.
     pub fn entity(
@@ -233,8 +240,12 @@ impl Atdecc {
     }
 
     /// Sends an AEM command to the DUT's entity on `port` and gives back
-    /// the payload of its SUCCESS response.
-    fn command(
+    /// the payload of its SUCCESS response. `name` is the command's name
+    /// for messages, such as "GET_AVB_INFO"; `encode` writes the PDU, as
+    /// `atdecc::aem`'s `encode_*` functions do. It waits 250 ms for the
+    /// answer, sends the command twice at most, and waits longer when the
+    /// entity answers IN_PROGRESS.
+    pub fn command(
         &mut self,
         harness: &mut dyn Harness,
         port: PortIndex,
@@ -252,7 +263,7 @@ impl Atdecc {
                 controller,
                 sequence_id: self.sequence,
             };
-            let mut payload = [0; 64];
+            let mut payload = [0; 1500];
             let length =
                 encode(addressing, &mut payload).map_err(|_| AtdeccError::Malformed(name))?;
             harness.send(
@@ -375,6 +386,7 @@ mod tests {
             out: &mut Vec<Emission>,
         ) {
             out.push(Emission {
+                port: 0,
                 frame: Frame {
                     destination,
                     source: DEVICE,
@@ -388,7 +400,7 @@ mod tests {
     }
 
     impl SimDevice for Responder {
-        fn mac(&self) -> MacAddress {
+        fn mac(&self, _port: PortIndex) -> MacAddress {
             DEVICE
         }
 
@@ -398,7 +410,13 @@ mod tests {
 
         fn handle_timeout(&mut self, _now: Nanos, _out: &mut Vec<Emission>) {}
 
-        fn handle_frame(&mut self, _now: Nanos, frame: &Frame, out: &mut Vec<Emission>) {
+        fn handle_frame(
+            &mut self,
+            _now: Nanos,
+            _port: PortIndex,
+            frame: &Frame,
+            out: &mut Vec<Emission>,
+        ) {
             Self::emit(frame.source, CHATTER, vec![1, 2, 3], 50 * MICROSECOND, out);
             if let Ok(adpdu) = Adpdu::decode(&frame.payload) {
                 if adpdu.message_type == AdpMessageType::ENTITY_DISCOVER {
@@ -443,7 +461,7 @@ mod tests {
 
         fn handle_transmitted(&mut self, _now: Nanos, _token: u64, _out: &mut Vec<Emission>) {}
 
-        fn set_link(&mut self, _now: Nanos, _up: bool) {}
+        fn set_link(&mut self, _now: Nanos, _port: PortIndex, _up: bool) {}
     }
 
     fn harness(entities: &[u64], status: Option<AemStatus>) -> SimHarness {

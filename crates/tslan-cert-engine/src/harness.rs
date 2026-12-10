@@ -72,4 +72,11 @@ pub trait Harness {
         while self.receive(deadline)?.is_some() {}
         Ok(())
     }
+
+    /// Whether its time stamps are precise enough to see how a stream is
+    /// shaped, as a port's hardware clock's and simulated time are. A port
+    /// on software time stamps, such as a veth, says no.
+    fn precise_time_stamps(&self) -> bool {
+        true
+    }
 }

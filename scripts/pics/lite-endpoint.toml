@@ -1,0 +1,22 @@
+# An AVB Lite talker and listener that can be the AVB Lite PTP grandmaster
+# and tags its PTP: the simulated DUT's `lite_endpoint` sample, for trying
+# the AVB Lite tests on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/lite-endpoint.toml scripts/try-on-veth.sh -- LITE-04.2
+roles = ["talker", "listener"]
+sr_classes = ["a", "b"]
+avb_lite = true
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "avb_lite"
+version = "1.0-draft"
+
+[lite]
+grandmaster_capable = true
+tags_ptp = true
+
+[[streams.inputs]]

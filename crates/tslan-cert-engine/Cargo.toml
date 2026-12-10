@@ -12,5 +12,9 @@ workspace = true
 
 [dependencies]
 atdecc.workspace = true
+avb-mrp.workspace = true
+avb-stream.workspace = true
 gptp.workspace = true
 raw-ether.workspace = true
+serde.workspace = true
+toml.workspace = true

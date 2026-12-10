@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -12,6 +15,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # The ALSA headers, for avb-stream's audio crate; tslan-cert does
+      # not load ALSA when it runs.
+      - run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The network-port harness on a virtual link, in network namespaces:
+  # tslan-cert against its own simulated DUT, good and with a fault, and
+  # against ptp4l.
+  veth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The ALSA headers, for avb-stream's audio crate; tslan-cert does
+      # not load ALSA when it runs.
+      - run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev
+      - run: cargo build -p tslan-cert
+      - name: Against the simulated DUT
+        run: sudo DUT=sim scripts/try-on-veth.sh -- CORE-03.1 CORE-04.1
+      - name: Against the simulated DUT with a fault, which must fail
+        run: |
+          status=0
+          sudo DUT=sim FAULT=early-ascapable scripts/try-on-veth.sh -- CORE-03.1 || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::the run with a fault ended $status, not 1 (a FAIL)"
+            exit 1
+          fi
+      - name: Against ptp4l
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y linuxptp
+          sudo scripts/try-on-veth.sh -- CORE-04.1

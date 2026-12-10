@@ -1,0 +1,32 @@
+# An AVB Core talker and listener with two stream outputs and two stream
+# inputs, restarted with ATDECC REBOOT: the simulated DUT's
+# `stream_endpoint` sample, for trying the stream reservation tests on a
+# virtual link:
+#
+#   DUT=sim PICS=scripts/pics/stream-endpoint.toml scripts/try-on-veth.sh -- CORE-07.1
+profiles = [{ key = "avb_core", version = "0.9-draft" }]
+roles = ["talker", "listener"]
+sr_classes = ["a", "b"]
+restart = "atdecc-reboot"
+
+[device]
+name = "stream endpoint"
+
+[audio]
+sample_rates = [48000]
+channel_counts = [2]
+
+[streams]
+probes = true
+
+[[streams.outputs]]
+class = "a"
+
+[[streams.outputs]]
+class = "a"
+
+[[streams.inputs]]
+class = "a"
+
+[[streams.inputs]]
+class = "a"

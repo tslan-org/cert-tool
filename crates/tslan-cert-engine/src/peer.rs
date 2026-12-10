@@ -236,6 +236,12 @@ impl GptpPeer {
             message: &message,
             time: received.time,
         });
+        // The peer measures the link for domain 0 alone: the Common Mean
+        // Link Delay Service's messages, which a domain 1 port sends, and
+        // every other domain's are for others.
+        if message.header.major_sdo_id != 1 || message.header.domain != 0 {
+            return control;
+        }
         match message.body {
             Body::PdelayReq { .. } => {
                 if !self.faults.silent
@@ -309,5 +315,68 @@ impl GptpPeer {
             }
         }
         Ok(())
+    }
+
+    /// The tester port the peer runs on.
+    pub fn port(&self) -> PortIndex {
+        self.port
+    }
+
+    /// When the peer next has something to send: an answer, or a request
+    /// of its own. For a loop that runs the peer beside others, as
+    /// [`TimePeer`](crate::domain1::TimePeer) does.
+    pub fn next_due(&self) -> Option<Nanos> {
+        let answer = self.pending.iter().map(|answer| answer.due).min();
+        let request = (!self.faults.no_requests)
+            .then(|| self.link.poll_timeout())
+            .flatten()
+            .map(|due| i128::try_from(due.as_nanos()).unwrap_or(Nanos::MAX));
+        match (answer, request) {
+            (Some(answer), Some(request)) => Some(answer.min(request)),
+            (answer, None) => answer,
+            (None, request) => request,
+        }
+    }
+
+    /// Sends one thing that is due now, if any, and tells `observer`.
+    /// `None` when nothing was due.
+    pub fn send_due(
+        &mut self,
+        harness: &mut dyn Harness,
+        observer: &mut dyn FnMut(&PeerEvent) -> Control,
+    ) -> Result<Option<Control>, HarnessError> {
+        let now = harness.now();
+        if let Some(index) = self.pending.iter().position(|answer| answer.due <= now) {
+            let answer = self.pending.remove(index);
+            let sequence = answer.response.header.sequence_id;
+            self.answer(harness, answer.response)?;
+            return Ok(Some(observer(&PeerEvent::Answered {
+                sequence,
+                time: harness.now(),
+            })));
+        }
+        if !self.faults.no_requests
+            && let Some(transmit) = self.link.handle_timeout(duration(now))
+        {
+            let sequence = transmit.message.header.sequence_id;
+            let sent = self.send(harness, &transmit.message)?;
+            self.link
+                .handle_transmit_time(MessageType::PdelayReq, sequence, sent);
+            return Ok(Some(observer(&PeerEvent::Requested {
+                sequence,
+                time: sent,
+            })));
+        }
+        Ok(None)
+    }
+
+    /// Takes a frame received on the peer's port, as
+    /// [`run_until`](Self::run_until) does, and tells `observer`.
+    pub fn take_received(
+        &mut self,
+        received: &Received,
+        observer: &mut dyn FnMut(&PeerEvent) -> Control,
+    ) -> Control {
+        self.handle_received(received, observer)
     }
 }

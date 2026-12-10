@@ -224,6 +224,18 @@ pub const EMBEDDED: &[(&str, &str)] = &[
         include_str!("../profiles/audio_extended.md"),
     ),
     ("video_basic", include_str!("../profiles/video_basic.md")),
+    ("avb_lite", include_str!("../profiles/avb_lite.md")),
+    ("avb_wireless", include_str!("../profiles/avb_wireless.md")),
+    (
+        "voice_assistant",
+        include_str!("../profiles/voice_assistant.md"),
+    ),
+    ("av_calling", include_str!("../profiles/av_calling.md")),
+    ("robotics", include_str!("../profiles/robotics.md")),
+    (
+        "robotics_tscf",
+        include_str!("../profiles/robotics_tscf.md"),
+    ),
 ];
 
 /// Where the embedded profiles were copied from.

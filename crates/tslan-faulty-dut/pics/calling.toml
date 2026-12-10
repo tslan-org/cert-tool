@@ -1,0 +1,54 @@
+# The simulated call endpoint: an AVB Core talker and listener whose
+# call entity takes calls in protocol version 3, with pictures, Class A
+# and call preview, answers tslan-cert's calls without a person and
+# previews those that permit it.
+#
+#   DUT=sim PICS=crates/tslan-faulty-dut/pics/calling.toml scripts/try-on-veth.sh -- CALL-24.1
+
+roles = ["talker", "listener", "call-endpoint", "call-entity"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "simulated call endpoint"
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "av_calling"
+version = "1.0-draft"
+
+[calling]
+protocol_version = 3
+pictures = true
+auto_answer = true
+class_a = true
+preview = true
+previews_tester = true
+
+[audio]
+sample_rates = [48000]
+channel_counts = [2]
+
+# Output 0 is an ordinary sound output; the call sound and picture
+# outputs, 1 and 2, are the ones it states in calls. Inputs 0 and 1 are
+# the ones it binds in a call.
+[[streams.outputs]]
+class = "a"
+
+[[streams.outputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800000a05a"
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x030200800000a05a"

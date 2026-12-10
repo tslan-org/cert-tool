@@ -1,5 +1,6 @@
-//! A simulated network on simulated time: one tester port cabled to one
-//! port of a [`SimDevice`].
+//! A simulated network on simulated time: each tester port cabled to the
+//! port of a [`SimDevice`] with the same index, one port for an endpoint,
+//! several for a bridge.
 //!
 //! Nothing waits on a real clock. [`receive`](Harness::receive) runs the
 //! network from one event to the next, the DUT's timers and frames and the
@@ -14,24 +15,33 @@ use crate::{
     Frame, Harness, HarnessError, MICROSECOND, MacAddress, Nanos, PortIndex, Received, SECOND,
 };
 
-/// A frame a simulated device sends, `delay` after the event that made
-/// it. With a `token`, the device is told the time the frame left, through
-/// [`SimDevice::handle_transmitted`], as a port that stamps frames would.
+/// A frame a simulated device sends from one of its ports, `delay` after
+/// the event that made it. With a `token`, the device is told the time the
+/// frame left, through [`SimDevice::handle_transmitted`], as a port that
+/// stamps frames would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Emission {
+    /// The device's port it leaves from.
+    pub port: PortIndex,
     pub frame: Frame,
     pub delay: Nanos,
     pub token: Option<u64>,
 }
 
-/// A simulated device under test with one port.
+/// A simulated device under test, with one port or several.
 ///
 /// Every time it is given is the simulated time; a device that keeps a
 /// clock of its own, with an offset or a rate of its own, works its own
 /// time out from it.
 pub trait SimDevice {
-    /// Its port's MAC address.
-    fn mac(&self) -> MacAddress;
+    /// How many ports it has. The simulation cables tester port `i` to
+    /// its port `i`.
+    fn port_count(&self) -> usize {
+        1
+    }
+
+    /// A port's MAC address.
+    fn mac(&self, port: PortIndex) -> MacAddress;
 
     /// When [`handle_timeout`](Self::handle_timeout) is next due.
     fn poll_timeout(&self) -> Option<Nanos>;
@@ -39,14 +49,14 @@ pub trait SimDevice {
     /// Runs the timers due at `now`.
     fn handle_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>);
 
-    /// A frame arrived at `now`.
-    fn handle_frame(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>);
+    /// A frame arrived on `port` at `now`.
+    fn handle_frame(&mut self, now: Nanos, port: PortIndex, frame: &Frame, out: &mut Vec<Emission>);
 
     /// The frame sent with `token` left at `now`.
     fn handle_transmitted(&mut self, now: Nanos, token: u64, out: &mut Vec<Emission>);
 
-    /// The link came up (`true`) or went down at `now`.
-    fn set_link(&mut self, now: Nanos, up: bool);
+    /// The link on `port` came up (`true`) or went down at `now`.
+    fn set_link(&mut self, now: Nanos, port: PortIndex, up: bool);
 }
 
 /// How the simulated cable and tester behave.
@@ -54,7 +64,8 @@ pub trait SimDevice {
 pub struct SimConfig {
     /// The time a frame takes from one end of the cable to the other.
     pub link_delay: Nanos,
-    /// The tester's MAC address.
+    /// The MAC address of tester port 0; port `i` has this address with
+    /// `i` added to its last byte.
     pub tester_mac: MacAddress,
     /// The time the simulation starts at. gPTP timestamps cannot be
     /// negative, so it starts well after zero.
@@ -73,12 +84,12 @@ impl Default for SimConfig {
 
 #[derive(Debug)]
 enum Event {
-    /// A frame reaches the device.
-    ToDevice(Frame),
+    /// A frame reaches the device's port.
+    ToDevice(PortIndex, Frame),
     /// The device's frame leaves its port.
     DeviceSends(Emission),
-    /// A frame reaches the tester.
-    ToTester(Frame),
+    /// A frame reaches the tester's port.
+    ToTester(PortIndex, Frame),
 }
 
 #[derive(Debug)]
@@ -109,12 +120,14 @@ impl Ord for Scheduled {
     }
 }
 
-/// A [`Harness`] whose one port is cabled to a simulated device.
+/// A [`Harness`] whose ports are cabled to a simulated device's, port `i`
+/// to port `i`.
 pub struct SimHarness {
     config: SimConfig,
     now: Nanos,
     device: Box<dyn SimDevice>,
-    link_up: bool,
+    /// Each port's link.
+    link_up: Vec<bool>,
     events: BinaryHeap<Scheduled>,
     next_order: u64,
     emissions: Vec<Emission>,
@@ -123,17 +136,20 @@ pub struct SimHarness {
 
 impl SimHarness {
     pub fn new(device: Box<dyn SimDevice>, config: SimConfig) -> Self {
+        let ports = device.port_count().max(1);
         let mut harness = Self {
             config,
             now: config.start,
             device,
-            link_up: true,
+            link_up: vec![true; ports],
             events: BinaryHeap::new(),
             next_order: 0,
             emissions: Vec::new(),
             given_back: VecDeque::new(),
         };
-        harness.device.set_link(harness.now, true);
+        for port in 0..ports {
+            harness.device.set_link(harness.now, port, true);
+        }
         harness
     }
 
@@ -155,11 +171,15 @@ impl SimHarness {
     }
 
     fn check_port(&self, port: PortIndex) -> Result<(), HarnessError> {
-        if port == 0 {
+        if port < self.link_up.len() {
             Ok(())
         } else {
             Err(HarnessError::NoSuchPort(port))
         }
+    }
+
+    fn link_up(&self, port: PortIndex) -> bool {
+        self.link_up.get(port).copied().unwrap_or(false)
     }
 }
 
@@ -169,20 +189,22 @@ impl Harness for SimHarness {
     }
 
     fn port_count(&self) -> usize {
-        1
+        self.link_up.len()
     }
 
-    fn mac(&self, _port: PortIndex) -> MacAddress {
-        self.config.tester_mac
+    fn mac(&self, port: PortIndex) -> MacAddress {
+        let mut mac = self.config.tester_mac;
+        mac.0[5] = mac.0[5].wrapping_add(u8::try_from(port).unwrap_or(u8::MAX));
+        mac
     }
 
     fn send(&mut self, port: PortIndex, frame: &Frame) -> Result<Nanos, HarnessError> {
         self.check_port(port)?;
-        if !self.link_up {
+        if !self.link_up(port) {
             return Err(HarnessError::LinkDown(port));
         }
         let arrival = self.now + self.config.link_delay;
-        self.schedule(arrival, Event::ToDevice(frame.clone()));
+        self.schedule(arrival, Event::ToDevice(port, frame.clone()));
         Ok(self.now)
     }
 
@@ -235,10 +257,10 @@ impl Harness for SimHarness {
                 continue;
             };
             match scheduled.event {
-                Event::ToDevice(frame) => {
-                    if self.link_up {
+                Event::ToDevice(port, frame) => {
+                    if self.link_up(port) {
                         self.device
-                            .handle_frame(self.now, &frame, &mut self.emissions);
+                            .handle_frame(self.now, port, &frame, &mut self.emissions);
                         self.schedule_emissions();
                     }
                 }
@@ -248,15 +270,15 @@ impl Harness for SimHarness {
                             .handle_transmitted(self.now, token, &mut self.emissions);
                         self.schedule_emissions();
                     }
-                    if self.link_up {
+                    if self.link_up(emission.port) {
                         let arrival = self.now + self.config.link_delay;
-                        self.schedule(arrival, Event::ToTester(emission.frame));
+                        self.schedule(arrival, Event::ToTester(emission.port, emission.frame));
                     }
                 }
-                Event::ToTester(frame) => {
-                    if self.link_up {
+                Event::ToTester(port, frame) => {
+                    if self.link_up(port) {
                         return Ok(Some((
-                            0,
+                            port,
                             Received {
                                 frame,
                                 time: self.now,
@@ -270,9 +292,9 @@ impl Harness for SimHarness {
 
     fn set_link(&mut self, port: PortIndex, up: bool) -> Result<(), HarnessError> {
         self.check_port(port)?;
-        if up != self.link_up {
-            self.link_up = up;
-            self.device.set_link(self.now, up);
+        if up != self.link_up(port) {
+            self.link_up[port] = up;
+            self.device.set_link(self.now, port, up);
         }
         Ok(())
     }

@@ -1,0 +1,13 @@
+# A Robotics TSCF Streams Profile actuator listener, for trying its entity
+# model test on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/tscf-actuator.toml scripts/try-on-veth.sh -- TSCF-16.1
+roles = ["actuator"]
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "robotics_tscf"
+version = "1.0-draft"

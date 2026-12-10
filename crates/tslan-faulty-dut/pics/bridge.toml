@@ -1,0 +1,8 @@
+# A sample PICS: an AVB Core bridge with SR classes A and B, as the
+# simulated bridge plays it (`tslan-cert sim-dut --pics bridge.toml`).
+profiles = [{ key = "avb_core", version = "0.9-draft" }]
+roles = ["bridge"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "simulated AVB bridge"

@@ -1,0 +1,18 @@
+# The simulated assistant: an AVB Core talker and listener that serves
+# every voice endpoint it finds in ADP.
+#
+#   DUT=sim PICS=crates/tslan-faulty-dut/pics/assistant.toml scripts/try-on-veth.sh -- VA-15.1
+
+roles = ["talker", "listener", "assistant"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "simulated assistant"
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "voice_assistant"
+version = "1.0-draft"

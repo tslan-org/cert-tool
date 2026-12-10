@@ -1,0 +1,35 @@
+# A Basic Video listener of MJPEG and H.264 at 720p and 1080p, Class B:
+# the simulated DUT's video listener sample, for trying the video tests
+# on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/video-listener.toml scripts/try-on-veth.sh -- BV-20.1 BV-27.1
+#
+# Its first stream input takes AAF (48 kHz, 2 channels, Class B) for its
+# sound, as AVB Core's listener tests send AAF to the first input. The
+# second takes MJPEG of type 0 at 720p (0x030200800000a05a), the third
+# H.264 (0x0302010000000000).
+profiles = [
+    { key = "avb_core", version = "0.9-draft" },
+    { key = "video_basic", version = "1.0-draft" },
+]
+roles = ["listener"]
+sr_classes = ["b"]
+
+[device]
+name = "video listener"
+
+[video]
+mjpeg_sizes = ["720p", "1080p"]
+h264 = true
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x030200800000a05a"
+
+[[streams.inputs]]
+class = "b"
+format = "0x0302010000000000"

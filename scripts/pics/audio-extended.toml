@@ -1,0 +1,48 @@
+# An Extended Audio talker and listener with a stream each way at 48, 96
+# and 192 kHz, each listing every rate of the profile: the simulated DUT's
+# Extended Audio sample, for trying the audio tests on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/audio-extended.toml scripts/try-on-veth.sh -- EA-02.1
+#
+# The stream formats are AAF in 24-bit samples in 32-bit integers:
+# 2 channels at 48 kHz in Class B (12 samples a frame), and 8 channels at
+# 96 kHz (12 samples) and at 192 kHz (24 samples) in Class A.
+profiles = [
+    { key = "avb_core", version = "0.9-draft" },
+    { key = "audio_basic", version = "1.1-draft" },
+    { key = "audio_extended", version = "1.1-draft" },
+]
+roles = ["talker", "listener"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "extended audio endpoint"
+
+[audio]
+sample_rates = [48000, 96000, 192000]
+channel_counts = [2, 8, 16, 32]
+talker_channels = 1
+
+[[streams.outputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.outputs]]
+class = "a"
+format = "0x020702180200c000"
+
+[[streams.outputs]]
+class = "a"
+format = "0x0209021802018000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "a"
+format = "0x020702180200c000"
+
+[[streams.inputs]]
+class = "a"
+format = "0x0209021802018000"

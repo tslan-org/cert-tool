@@ -2,13 +2,19 @@
 
 use gptp::message::Body;
 use gptp::{ClockIdentity, MessageType};
+use tslan_cert_engine::Verdict;
 use tslan_cert_engine::atdecc::{Atdecc, AtdeccError};
 use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent, RunEnd};
 use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, milliseconds,
 };
 
-use crate::{Observes, Pics, TestCase};
+use crate::{Observes, Pics, TestCase, UntestedRequirement, any_device};
+use tslan_cert_engine::domain1::{TimeEvent, TimePeer};
+use tslan_cert_engine::gptp_grandmaster::{Domain0Grandmaster, Sent, is_domain0_time};
+
+/// The AVB Core requirements covered without a test.
+pub const UNTESTED: &[UntestedRequirement] = &[];
 
 pub static TESTS: [TestCase; 5] = [
     TestCase {
@@ -20,6 +26,8 @@ pub static TESTS: [TestCase; 5] = [
             and 1500 ms, and that no interval is longer than 1500 ms.",
         observes: Observes::Wire,
         duration_seconds: 32,
+        applies: any_device,
+        ports: 1,
         run: pdelay_intervals,
     },
     TestCase {
@@ -30,6 +38,8 @@ pub static TESTS: [TestCase; 5] = [
             each exchange: it must be FALSE after none or one and TRUE by the fifth.",
         observes: Observes::WireAndManagement,
         duration_seconds: 10,
+        applies: any_device,
+        ports: 1,
         run: as_capable_at_start,
     },
     TestCase {
@@ -40,6 +50,8 @@ pub static TESTS: [TestCase; 5] = [
             arriving within 15 ms of the request leaving.",
         observes: Observes::Wire,
         duration_seconds: 11,
+        applies: any_device,
+        ports: 1,
         run: pdelay_turnaround,
     },
     TestCase {
@@ -52,6 +64,8 @@ pub static TESTS: [TestCase; 5] = [
             TRUE after every exchange.",
         observes: Observes::WireAndManagement,
         duration_seconds: 50,
+        applies: any_device,
+        ports: 1,
         run: negative_link_delay,
     },
     TestCase {
@@ -63,9 +77,33 @@ pub static TESTS: [TestCase; 5] = [
             so answered (or, at an interval under 1 s, after 3 s of them).",
         observes: Observes::Wire,
         duration_seconds: 22,
+        applies: any_device,
+        ports: 1,
         run: several_responders,
     },
 ];
+
+/// The tests of domain 0's Announce and Sync (§2.3), which run after
+/// those of the link.
+pub static DOMAIN0_TESTS: [TestCase; 1] = [TestCase {
+    id: "CORE-02.1",
+    requirement: "CORE-02",
+    title: "Domain 0 intervals and timeouts",
+    purpose: "Answers the DUT's Pdelay_Req with no grandmaster on the link, so the DUT, \
+            grandmaster capable, leads domain 0: for 16 s every Announce interval must lie \
+            between 900 ms and 1500 ms and every Sync interval between 112.5 ms and 187.5 ms. \
+            Then leads domain 0 itself as a better grandmaster, and stops its Sync just after an \
+            Announce: the DUT's first Announce or Sync must arrive between 375 ms and 750 ms \
+            after the last Sync (the timeout's default, and its maximum of 562.5 ms with the \
+            longest Sync interval). Last it stops its Announce, Sync going on: the DUT's first \
+            must arrive between 3 s and 4.6875 s after the last Announce. The Follow_Up receipt \
+            timeout changes nothing on the wire, so it is not checked.",
+    observes: Observes::Wire,
+    duration_seconds: 38,
+    applies: domain0_grandmaster_capable,
+    ports: 1,
+    run: domain0_timing,
+}];
 
 /// The clock that answers alongside the tester in CORE-06.1.
 const SECOND_RESPONDER: ClockIdentity = ClockIdentity(0x0200_5eff_fe99_0001);
@@ -91,6 +129,7 @@ fn collect_requests(
     peer.run_until(harness, deadline, &mut |event| {
         if let PeerEvent::Message { message, time } = event
             && message.message_type() == MessageType::PdelayReq
+            && message.header.major_sdo_id == 1
         {
             requests.push((*time, message.header.log_interval));
         }
@@ -513,8 +552,16 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
         match atdecc.link_delay(harness, 0).ok() {
             Some(measured) if !(-80.0..=0.0).contains(&measured) => {
                 evidence.push(note(harness.now(), format!("the DUT measured {measured:.0} ns")));
+                let why = if harness.precise_time_stamps() {
+                    ""
+                } else {
+                    "; software time stamps are too coarse for it"
+                };
                 return Ok(Outcome::inconclusive(
-                    format!("the DUT measured {measured:.0} ns, not a negative link delay, so the condition was not made"),
+                    format!(
+                        "the DUT measured {measured:.0} ns, not the {target:.0} ns the test set up, \
+                         so the condition was not made{why}"
+                    ),
                     evidence,
                 ));
             }
@@ -534,6 +581,9 @@ fn negative_link_delay(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcom
 }
 
 fn several_responders(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    if pics.avb_lite {
+        return crate::lite::several_responders(harness, pics);
+    }
     const OBSERVE: Nanos = 20 * SECOND;
     const LEAST_SPAN: Nanos = 3 * SECOND;
 
@@ -610,5 +660,355 @@ fn several_responders(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
             after.len()
         ),
         evidence,
+    ))
+}
+
+/// A test for devices that may be domain 0's grandmaster, whose Announce
+/// and Sync show on the wire.
+fn domain0_grandmaster_capable(pics: &Pics) -> Option<&'static str> {
+    (!pics.gptp.grandmaster_capable())
+        .then_some("the DUT is not grandmaster capable in domain 0 (priority1 255)")
+}
+
+/// Whether a message is the DUT's Announce or Sync in domain 0.
+fn is_duts_domain0(message: &gptp::Message, tester: ClockIdentity) -> bool {
+    is_domain0_time(message)
+        && matches!(
+            message.message_type(),
+            MessageType::Announce | MessageType::Sync
+        )
+        && message.header.source.clock != tester
+}
+
+/// The DUT alone on the link leads domain 0: its Announce and Sync
+/// intervals.
+fn domain0_intervals(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Outcome, HarnessError> {
+    const OBSERVE: Nanos = 16 * SECOND;
+    const LIMITS: [(MessageType, &str, i8, Nanos, Nanos); 2] = [
+        (
+            MessageType::Announce,
+            "Announce",
+            0,
+            900 * MILLISECOND,
+            1500 * MILLISECOND,
+        ),
+        (MessageType::Sync, "Sync", -3, 112_500_000, 187_500_000),
+    ];
+
+    let tester = peer.pdelay.identity().clock;
+    let up = harness.now();
+    let mut messages: Vec<(Nanos, MessageType, i8)> = Vec::new();
+    peer.run_until(harness, up + OBSERVE, &mut |event| {
+        if let TimeEvent::Message { message, time } = event
+            && is_duts_domain0(message, tester)
+        {
+            messages.push((*time, message.message_type(), message.header.log_interval));
+        }
+        Control::Continue
+    })?;
+    evidence.push(note(up, "the link came up, with no other grandmaster"));
+    let mut summary = Vec::new();
+    for (message_type, name, default, minimum, maximum) in LIMITS {
+        let sent: Vec<(Nanos, i8)> = messages
+            .iter()
+            .filter(|(_, kind, _)| *kind == message_type)
+            .map(|(time, _, log)| (*time, *log))
+            .collect();
+        let Some(&(first, log_interval)) = sent.first() else {
+            return Ok(Outcome::fail(
+                format!(
+                    "the DUT, grandmaster capable and alone on the link, sent no domain 0 \
+                     {name} in 16 s"
+                ),
+                std::mem::take(evidence),
+            ));
+        };
+        evidence.push(note(first, format!("the DUT's first domain 0 {name}")));
+        if log_interval != default {
+            return Ok(Outcome::inconclusive(
+                format!(
+                    "the DUT sends {name} at logMessageInterval {log_interval}, not the default \
+                     {default}, and the limits are for the default"
+                ),
+                std::mem::take(evidence),
+            ));
+        }
+        if sent.len() < 3 {
+            return Ok(Outcome::fail(
+                format!("only {} domain 0 {name} in 16 s", sent.len()),
+                std::mem::take(evidence),
+            ));
+        }
+        let gaps: Vec<(Nanos, Nanos)> = sent
+            .windows(2)
+            .map(|pair| (pair[1].0, pair[1].0 - pair[0].0))
+            .collect();
+        if let Some(&(time, gap)) = gaps
+            .iter()
+            .find(|(_, gap)| !(minimum..=maximum).contains(gap))
+        {
+            evidence.push(note(
+                time,
+                format!("{name} interval {:.3} ms", milliseconds(gap)),
+            ));
+            return Ok(Outcome::fail(
+                format!(
+                    "a domain 0 {name} interval of {:.3} ms, outside {:.1} ms to {:.1} ms",
+                    milliseconds(gap),
+                    milliseconds(minimum),
+                    milliseconds(maximum)
+                ),
+                std::mem::take(evidence),
+            ));
+        }
+        let shortest = gaps.iter().map(|(_, gap)| *gap).min().unwrap_or(0);
+        let longest = gaps.iter().map(|(_, gap)| *gap).max().unwrap_or(0);
+        summary.push(format!(
+            "{} {name} intervals from {:.3} ms to {:.3} ms",
+            gaps.len(),
+            milliseconds(shortest),
+            milliseconds(longest)
+        ));
+    }
+    Ok(Outcome::pass(summary.join("; "), Vec::new()))
+}
+
+/// Runs the tester as domain 0's grandmaster until the DUT follows it:
+/// the outcome when it does not.
+fn lead_domain0(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Result<(), Outcome>, HarnessError> {
+    const LEAD: Nanos = 6 * SECOND;
+    const QUIET: Nanos = 2 * SECOND;
+
+    let tester = peer.pdelay.identity().clock;
+    let up = harness.now();
+    evidence.push(note(
+        up,
+        "the tester leads domain 0 as a better grandmaster",
+    ));
+    let mut last_duts = None;
+    peer.run_until(harness, up + LEAD, &mut |event| {
+        if let TimeEvent::Message { message, time } = event
+            && is_duts_domain0(message, tester)
+        {
+            last_duts = Some(*time);
+        }
+        Control::Continue
+    })?;
+    if let Some(last) = last_duts
+        && last > harness.now() - QUIET
+    {
+        evidence.push(note(last, "the DUT's last domain 0 Announce or Sync"));
+        return Ok(Err(Outcome::inconclusive(
+            "the DUT kept sending domain 0 Announce or Sync with a better grandmaster on the \
+             link: it does not follow the tester, so its timeouts cannot be seen",
+            std::mem::take(evidence),
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// Runs until the DUT's first domain 0 Announce or Sync, or `deadline`.
+fn first_domain0(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    deadline: Nanos,
+) -> Result<Option<Nanos>, HarnessError> {
+    let tester = peer.pdelay.identity().clock;
+    let mut first = None;
+    peer.run_until(harness, deadline, &mut |event| {
+        if let TimeEvent::Message { message, time } = event
+            && is_duts_domain0(message, tester)
+        {
+            first = Some(*time);
+            return Control::Stop;
+        }
+        Control::Continue
+    })?;
+    Ok(first)
+}
+
+/// Judges the time from the tester's last message to the DUT's first:
+/// no earlier than `minimum`, and by `latest`.
+fn judge_timeout(
+    name: &str,
+    elapsed: Option<Nanos>,
+    minimum: Nanos,
+    latest: Nanos,
+    waited: Nanos,
+) -> Outcome {
+    let Some(elapsed) = elapsed else {
+        return Outcome::fail(
+            format!(
+                "no domain 0 Announce or Sync from the DUT {:.3} s after the tester's last \
+                 {name}: it did not time out",
+                milliseconds(waited) / 1000.0
+            ),
+            Vec::new(),
+        );
+    };
+    if elapsed < minimum {
+        return Outcome::fail(
+            format!(
+                "the DUT took over {:.3} ms after the last {name}: its {name} receipt timeout \
+                 is shorter than {:.1} ms",
+                milliseconds(elapsed),
+                milliseconds(minimum)
+            ),
+            Vec::new(),
+        );
+    }
+    if elapsed > latest {
+        return Outcome::fail(
+            format!(
+                "the DUT took over only {:.3} ms after the last {name}, past {:.4} ms",
+                milliseconds(elapsed),
+                milliseconds(latest)
+            ),
+            Vec::new(),
+        );
+    }
+    Outcome::pass(
+        format!(
+            "the DUT took over {:.3} ms after the last {name}, within {:.1} ms to {:.4} ms",
+            milliseconds(elapsed),
+            milliseconds(minimum),
+            milliseconds(latest)
+        ),
+        Vec::new(),
+    )
+}
+
+/// The longest Sync interval, which the DUT's first Sync after it takes
+/// over may come within.
+const LONGEST_SYNC_INTERVAL: Nanos = 187_500_000;
+
+fn domain0_timing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+    let mut peer = TimePeer::new(harness, 0);
+    peer.cycle_link(harness, SECOND)?;
+    let mut evidence = Vec::new();
+    let intervals = domain0_intervals(&mut peer, harness, &mut evidence)?;
+    if intervals.verdict != Verdict::Pass {
+        return Ok(intervals);
+    }
+    evidence.push(note(harness.now(), intervals.summary.clone()));
+    peer.domain0 = Some(Domain0Grandmaster::new(harness, 0));
+    if let Err(outcome) = lead_domain0(&mut peer, harness, &mut evidence)? {
+        return Ok(outcome);
+    }
+    let sync = sync_receipt_timeout(&mut peer, harness, &mut evidence)?;
+    if sync.verdict != Verdict::Pass {
+        return Ok(Outcome::new(sync.verdict, sync.summary, evidence));
+    }
+    if let Some(domain0) = peer.domain0.as_mut() {
+        domain0.syncing = true;
+    }
+    if let Err(outcome) = lead_domain0(&mut peer, harness, &mut evidence)? {
+        return Ok(outcome);
+    }
+    let announce = announce_receipt_timeout(&mut peer, harness, &mut evidence)?;
+    if announce.verdict != Verdict::Pass {
+        return Ok(Outcome::new(announce.verdict, announce.summary, evidence));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{}; Sync timeout: {}; Announce timeout: {}",
+            intervals.summary, sync.summary, announce.summary
+        ),
+        evidence,
+    ))
+}
+
+/// The tester leading, it stops Announce and the DUT takes over.
+fn announce_receipt_timeout(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Outcome, HarnessError> {
+    const MINIMUM: Nanos = 3 * SECOND;
+    const MAXIMUM: Nanos = 4_500 * MILLISECOND;
+    const WAIT: Nanos = 6 * SECOND;
+
+    let mut last = None;
+    let deadline = harness.now() + 2 * SECOND;
+    peer.run_until(harness, deadline, &mut |event| {
+        if let TimeEvent::Domain0Sent(Sent::Announce { time, .. }) = event {
+            last = Some(*time);
+            return Control::Stop;
+        }
+        Control::Continue
+    })?;
+    let Some(last) = last else {
+        return Ok(Outcome::inconclusive(
+            "the tester sent no Announce",
+            Vec::new(),
+        ));
+    };
+    if let Some(domain0) = peer.domain0.as_mut() {
+        domain0.announcing = false;
+    }
+    evidence.push(note(last, "the tester's last Announce; its Sync goes on"));
+    let first = first_domain0(peer, harness, last + WAIT)?;
+    if let Some(first) = first {
+        evidence.push(note(first, "the DUT's first domain 0 Announce or Sync"));
+    }
+    Ok(judge_timeout(
+        "Announce",
+        first.map(|first| first - last),
+        MINIMUM,
+        MAXIMUM + LONGEST_SYNC_INTERVAL,
+        WAIT,
+    ))
+}
+
+/// The tester leading, it stops Sync just after an Announce and the DUT
+/// takes over before the next.
+fn sync_receipt_timeout(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Outcome, HarnessError> {
+    const MINIMUM: Nanos = 375 * MILLISECOND;
+    const MAXIMUM: Nanos = 562_500_000;
+    const WAIT: Nanos = 950 * MILLISECOND;
+
+    let mut announced = false;
+    let mut last = None;
+    let deadline = harness.now() + 2 * SECOND;
+    peer.run_until(harness, deadline, &mut |event| {
+        match event {
+            TimeEvent::Domain0Sent(Sent::Announce { .. }) => announced = true,
+            TimeEvent::Domain0Sent(Sent::Sync { time, .. }) if announced => {
+                last = Some(*time);
+                return Control::Stop;
+            }
+            _ => {}
+        }
+        Control::Continue
+    })?;
+    let Some(last) = last else {
+        return Ok(Outcome::inconclusive("the tester sent no Sync", Vec::new()));
+    };
+    if let Some(domain0) = peer.domain0.as_mut() {
+        domain0.syncing = false;
+    }
+    evidence.push(note(last, "the tester's last Sync; its Announce goes on"));
+    let first = first_domain0(peer, harness, last + WAIT)?;
+    if let Some(first) = first {
+        evidence.push(note(first, "the DUT's first domain 0 Announce or Sync"));
+    }
+    Ok(judge_timeout(
+        "Sync",
+        first.map(|first| first - last),
+        MINIMUM,
+        MAXIMUM + LONGEST_SYNC_INTERVAL,
+        WAIT,
     ))
 }

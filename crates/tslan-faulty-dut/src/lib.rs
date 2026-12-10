@@ -1,174 +1,273 @@
 //! A simulated device under test that meets the tsLAN requirements, or
 //! breaks one of them on request, for testing the tests.
 //!
-//! Every test is run against [`FaultyDut`] with no fault, where it must
-//! pass, and with each [`Fault`], where it must fail if the fault breaks
-//! its requirement and pass otherwise. A test that cannot tell a fault
-//! from a good device, or that fails a good one, is caught before it is
-//! run against a real device.
+//! Every test is run against the simulated DUT with no fault, where it
+//! must pass, and with each [`Fault`], where it must fail if the fault
+//! breaks its requirement and pass otherwise. A test that cannot tell a
+//! fault from a good device, or that fails a good one, is caught before
+//! it is run against a real device.
 //!
-//! Its port is a gPTP end station port, the `gptp` crate's link state
-//! machine on a clock with an offset and a rate of its own. It is an
-//! ATDECC entity too, with one AVB_INTERFACE: it answers ENTITY_DISCOVER,
-//! and GET_AVB_INFO from its port's gPTP state, faults included, and
-//! answers every other AEM command NOT_IMPLEMENTED.
+//! [`device`] picks the simulated DUT a PICS describes. [`FaultyDut`] is
+//! an endpoint with one port, built one protocol per module:
+//!
+//! - `gptp`: a gPTP end station port, the `gptp` crate's link state
+//!   machine on a clock with an offset and a rate of its own.
+//! - `atdecc`: an ATDECC entity with one AVB_INTERFACE. It answers
+//!   ENTITY_DISCOVER, and AEM commands in `FaultyDut::aem_response`:
+//!   GET_AVB_INFO from its port's gPTP state, faults included, and every
+//!   other command NOT_IMPLEMENTED.
+//!
+//! A protocol is added with a module of its own, holding its state in a
+//! field of [`FaultyDut`] and its handlers in an `impl FaultyDut` block,
+//! and a line in each of the dispatching methods of the [`SimDevice`]
+//! implementation below. Its faults are a kind of its own, one variant of
+//! [`Fault`], that implements [`FaultKind`]. Every change a module makes
+//! to this file adds lines and changes none.
 
-use core::time::Duration;
+mod atdecc;
+mod bridge;
+mod bridge_atdecc;
+mod bridge_domain1;
+mod bridge_forward;
+mod bridge_gptp;
+mod bridge_mrp;
+mod calling;
+mod domain1;
+mod gptp;
+mod gptp_domain0;
+mod listener;
+mod lite;
+mod media;
+mod robotics;
+mod srp;
+mod srp_acmp;
+mod srp_aem;
+mod streams;
+mod talker;
+mod tscf;
+mod tscf_srp;
+mod voice;
+mod wireless;
 
-use atdecc::aem::AvbInfoFlags;
-use atdecc::{
-    AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
-    DescriptorType, EntityCapabilities, EntityId, EntityModelId,
-};
-use gptp::link::{Config, Link};
-use gptp::message::Body;
-use gptp::{ClockIdentity, ETHERTYPE_GPTP, Message, MessageType, PortIdentity};
-use tslan_cert_engine::atdecc::{ADP_DESTINATION, ETHERTYPE as ETHERTYPE_ATDECC};
+pub use crate::bridge::{BridgeFault, FaultyBridge};
+pub use crate::calling::CallFault;
+pub use crate::domain1::Domain1Fault;
+pub use crate::gptp::GptpFault;
+pub use crate::lite::LiteFault;
+pub use crate::media::MediaFault;
+pub use crate::robotics::RoboticsFault;
+pub use crate::srp::{SrpFault, advertises_when_probed, many_outputs, stream_endpoint};
+pub use crate::streams::{AafPayload, PayloadBuilder, StreamPayload, TalkerFrame};
+pub use crate::tscf::TscfFault;
+pub use crate::voice::VoiceFault;
+pub use crate::wireless::WirelessFault;
+
+use crate::gptp::GptpPort;
+use tslan_cert_engine::pics::Pics;
 use tslan_cert_engine::sim::{Emission, SimDevice};
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND};
+use tslan_cert_engine::{Frame, MacAddress, Nanos, PortIndex, SECOND};
 
-/// How long the DUT takes to answer an ATDECC message.
-const ATDECC_TURNAROUND: Nanos = 300 * MICROSECOND;
-
-/// One requirement broken on purpose.
+/// One requirement broken on purpose. Each protocol module has a kind of
+/// fault of its own, which is one variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fault {
-    /// Sends `Pdelay_Req` every 2 s.
-    SlowPdelay,
-    /// Sets asCapable after its first exchange.
-    EarlyAsCapable,
-    /// Sets asCapable only after its sixth exchange.
-    LateAsCapable,
-    /// Answers `Pdelay_Req` 20 ms after it arrives.
-    LateResponse,
-    /// Drops asCapable when it measures a negative link delay.
-    NegativeDelayIncapable,
-    /// Keeps sending `Pdelay_Req` while several clocks answer each one.
-    IgnoresMultipleResponders,
+    Gptp(GptpFault),
+    Robotics(RoboticsFault),
+    Tscf(TscfFault),
+    Domain1(Domain1Fault),
+    Srp(SrpFault),
+    Wireless(WirelessFault),
+    Media(MediaFault),
+    Voice(VoiceFault),
+    Calling(CallFault),
+    Bridge(BridgeFault),
+    Lite(LiteFault),
+}
+
+/// What a protocol module's faults say about themselves.
+pub trait FaultKind {
+    /// Its name on the command line, in kebab-case, unique among all
+    /// faults.
+    fn name(&self) -> &'static str;
+    /// The requirement it breaks, such as `CORE-03`. Each fault breaks
+    /// exactly one.
+    fn requirement(&self) -> &'static str;
+    /// What the faulty device does, for messages.
+    fn describe(&self) -> &'static str;
+    /// The PICS of the simulated DUT it is tried on.
+    fn pics(&self) -> Pics;
 }
 
 impl Fault {
-    pub const ALL: [Self; 6] = [
-        Self::SlowPdelay,
-        Self::EarlyAsCapable,
-        Self::LateAsCapable,
-        Self::LateResponse,
-        Self::NegativeDelayIncapable,
-        Self::IgnoresMultipleResponders,
-    ];
+    /// Every fault, in the order a run of all of them takes them.
+    pub fn all() -> Vec<Self> {
+        let mut all = Vec::new();
+        all.extend(GptpFault::ALL.iter().copied().map(Self::Gptp));
+        all.extend(RoboticsFault::ALL.iter().copied().map(Self::Robotics));
+        all.extend(TscfFault::ALL.iter().copied().map(Self::Tscf));
+        all.extend(Domain1Fault::ALL.iter().copied().map(Self::Domain1));
+        all.extend(SrpFault::ALL.iter().copied().map(Self::Srp));
+        all.extend(WirelessFault::ALL.iter().copied().map(Self::Wireless));
+        all.extend(MediaFault::ALL.iter().copied().map(Self::Media));
+        all.extend(VoiceFault::ALL.iter().copied().map(Self::Voice));
+        all.extend(CallFault::ALL.iter().copied().map(Self::Calling));
+        all.extend(BridgeFault::ALL.iter().copied().map(Self::Bridge));
+        all.extend(LiteFault::ALL.iter().copied().map(Self::Lite));
+        all
+    }
 
-    /// Its name on the command line.
-    pub fn name(self) -> &'static str {
+    /// The module's own fault, which says what it is.
+    fn kind(&self) -> &dyn FaultKind {
         match self {
-            Self::SlowPdelay => "slow-pdelay",
-            Self::EarlyAsCapable => "early-ascapable",
-            Self::LateAsCapable => "late-ascapable",
-            Self::LateResponse => "late-response",
-            Self::NegativeDelayIncapable => "negative-delay-incapable",
-            Self::IgnoresMultipleResponders => "ignores-multiple-responders",
+            Self::Gptp(fault) => fault,
+            Self::Robotics(fault) => fault,
+            Self::Tscf(fault) => fault,
+            Self::Domain1(fault) => fault,
+            Self::Srp(fault) => fault,
+            Self::Wireless(fault) => fault,
+            Self::Media(fault) => fault,
+            Self::Voice(fault) => fault,
+            Self::Calling(fault) => fault,
+            Self::Bridge(fault) => fault,
+            Self::Lite(fault) => fault,
         }
     }
 
+    /// Its name on the command line.
+    pub fn name(self) -> &'static str {
+        self.kind().name()
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|fault| fault.name() == name)
+        Self::all().into_iter().find(|fault| fault.name() == name)
     }
 
     /// The requirement it breaks.
     pub fn requirement(self) -> &'static str {
-        match self {
-            Self::SlowPdelay => "CORE-01",
-            Self::EarlyAsCapable | Self::LateAsCapable => "CORE-03",
-            Self::LateResponse => "CORE-04",
-            Self::NegativeDelayIncapable => "CORE-05",
-            Self::IgnoresMultipleResponders => "CORE-06",
-        }
+        self.kind().requirement()
     }
 
     pub fn describe(self) -> &'static str {
-        match self {
-            Self::SlowPdelay => "sends Pdelay_Req every 2 s",
-            Self::EarlyAsCapable => "sets asCapable after its first exchange",
-            Self::LateAsCapable => "sets asCapable only after its sixth exchange",
-            Self::LateResponse => "answers Pdelay_Req after 20 ms",
-            Self::NegativeDelayIncapable => {
-                "drops asCapable when the link delay it measures is negative"
-            }
-            Self::IgnoresMultipleResponders => {
-                "keeps sending Pdelay_Req while several clocks answer"
-            }
-        }
+        self.kind().describe()
+    }
+
+    /// The PICS of the simulated DUT the fault is tried on.
+    pub fn pics(self) -> Pics {
+        self.kind().pics()
     }
 }
 
-/// The simulated DUT.
+/// The PICS of every kind of simulated DUT, each of which every test that
+/// applies to it must pass with no fault. A module that adds a kind of
+/// device adds a line here.
+pub fn sample_pics() -> Vec<Pics> {
+    let mut samples = Vec::new();
+    samples.extend(gptp::sample_pics());
+    samples.extend(robotics::sample_pics());
+    samples.extend(tscf::sample_pics());
+    samples.extend(domain1::sample_pics());
+    samples.extend(srp::sample_pics());
+    samples.extend(wireless::sample_pics());
+    samples.extend(media::sample_pics());
+    samples.extend(voice::sample_pics());
+    samples.extend(calling::sample_pics());
+    samples.extend(bridge::sample_pics());
+    samples.extend(lite::sample_pics());
+    samples
+}
+
+/// The stream payload builders of every module, tried in order before
+/// AAF, the default. A module that adds a stream format, or a faulty
+/// payload, adds a line here.
+pub(crate) fn payload_builders() -> Vec<PayloadBuilder> {
+    let mut builders: Vec<PayloadBuilder> = Vec::new();
+    builders.extend(srp::PAYLOADS.iter().copied());
+    builders.extend(media::PAYLOADS.iter().copied());
+    builders.extend(voice::PAYLOADS.iter().copied());
+    builders.extend(calling::PAYLOADS.iter().copied());
+    builders.extend(tscf_srp::PAYLOADS.iter().copied());
+    builders
+}
+
+/// The simulated DUT that a PICS describes, with a fault or none. On
+/// software time, as on a virtual link, it takes a link delay of up to
+/// 10 ms, and delay measurements that scatter by up to 1 ms, as a
+/// cable's.
+///
+/// A kind of device that is not an endpoint, such as a bridge, adds a line
+/// here that returns it when the PICS says the DUT is one.
+pub fn device(pics: &Pics, fault: Option<Fault>, software_time: bool) -> Box<dyn SimDevice> {
+    if let Some(device) = wireless::device(pics, fault, software_time) {
+        return device;
+    }
+    if pics.has_role(tslan_cert_engine::pics::Role::Bridge) {
+        return Box::new(FaultyBridge::for_pics(pics, fault, software_time));
+    }
+    Box::new(FaultyDut::for_pics(pics, fault, software_time))
+}
+
+/// The simulated endpoint. What it does beyond gPTP and its ATDECC
+/// entity follows its PICS: the roles, profiles and features it claims.
 pub struct FaultyDut {
+    /// What it claims to be and do.
+    pics: Pics,
     fault: Option<Fault>,
     mac: MacAddress,
-    own: PortIdentity,
-    link: Link,
     /// Its clock's offset from simulated time, and its rate's, in parts
     /// per million.
     clock_offset: Nanos,
     clock_ppm: f64,
-    /// Time from a request's arrival to its response leaving.
-    turnaround: Nanos,
-    /// Exchanges of its own requests completed since the link came up.
-    exchanges: u32,
-}
-
-/// The tokens of frames whose time the DUT wants back.
-fn token(message_type: MessageType, sequence: u16) -> u64 {
-    (message_type as u64) << 16 | u64::from(sequence)
-}
-
-fn duration(time: Nanos) -> Duration {
-    Duration::from_nanos(u64::try_from(time.max(0)).unwrap_or(u64::MAX))
+    gptp: GptpPort,
+    robotics: robotics::RoboticsNode,
+    tscf: tscf::SensorTalker,
+    tscf_reserved: tscf_srp::ReservedOutputs,
+    domain0: gptp_domain0::Domain0,
+    domain1: domain1::Domain1,
+    srp: srp::SrpState,
+    voice: Option<voice::VoiceUnit>,
+    assistant: Option<voice::Assistant>,
+    calling: Option<calling::CallSide>,
+    lite: lite::LiteEndpoint,
 }
 
 impl FaultyDut {
+    /// An AVB Core talker and listener, with a fault or none.
     pub fn new(fault: Option<Fault>) -> Self {
-        Self::with_timing(fault, false)
+        Self::for_pics(&Pics::endpoint(), fault, false)
     }
 
     /// The device as it runs on a port that times frames in software, such
-    /// as a virtual link: it takes a link delay of up to 10 ms, and delay
-    /// measurements that scatter by up to 1 ms, as a cable's.
+    /// as a virtual link (see [`device`]).
     pub fn on_software_time(fault: Option<Fault>) -> Self {
-        Self::with_timing(fault, true)
+        Self::for_pics(&Pics::endpoint(), fault, true)
     }
 
-    fn with_timing(fault: Option<Fault>, software_time: bool) -> Self {
+    /// The device a PICS describes.
+    pub fn for_pics(pics: &Pics, fault: Option<Fault>, software_time: bool) -> Self {
         let mac = MacAddress([0x02, 0x00, 0x5e, 0x10, 0x00, 0x01]);
-        let [a, b, c, d, e, f] = mac.0;
-        let own = PortIdentity {
-            clock: ClockIdentity(u64::from_be_bytes([a, b, c, 0xff, 0xfe, d, e, f])),
-            port: 1,
-        };
-        let mut config = Config::default();
-        if software_time {
-            config.neighbor_prop_delay_thresh = 10_000_000.0;
-            config.delay_outlier = 1_000_000.0;
-        }
-        match fault {
-            Some(Fault::SlowPdelay) => config.log_interval = 1,
-            Some(Fault::IgnoresMultipleResponders) => config.cease_after_multiple = u8::MAX,
-            _ => {}
-        }
-        let turnaround = if fault == Some(Fault::LateResponse) {
-            20 * MILLISECOND
-        } else {
-            200 * MICROSECOND
-        };
         Self {
+            pics: pics.clone(),
             fault,
             mac,
-            own,
-            link: Link::new(own, config),
             clock_offset: 37 * SECOND + 123_456,
             clock_ppm: 12.5,
-            turnaround,
-            exchanges: 0,
+            gptp: GptpPort::new(mac, gptp::fault(fault), software_time),
+            robotics: robotics::RoboticsNode::for_pics(pics, fault, mac),
+            tscf: tscf::SensorTalker::for_pics(pics, fault),
+            tscf_reserved: tscf_srp::ReservedOutputs::for_pics(pics),
+            domain0: gptp_domain0::Domain0::new(pics, gptp::fault(fault)),
+            domain1: domain1::Domain1::new(pics, mac, domain1::fault(fault), software_time),
+            srp: srp::SrpState::new(pics, fault),
+            voice: voice::VoiceUnit::for_pics(pics, fault),
+            assistant: voice::Assistant::for_pics(pics, fault),
+            calling: calling::CallSide::for_pics(pics, fault),
+            lite: lite::LiteEndpoint::new(pics, mac, lite::fault(fault)),
         }
+    }
+
+    /// What it claims to be and do.
+    pub fn pics(&self) -> &Pics {
+        &self.pics
     }
 
     /// Its own clock's time at simulated time `now`.
@@ -176,193 +275,132 @@ impl FaultyDut {
         now + self.clock_offset + (now as f64 * self.clock_ppm * 1e-6) as Nanos
     }
 
-    fn entity_id(&self) -> EntityId {
-        EntityId::from_mac(atdecc::MacAddress(self.mac.0))
-    }
-
-    /// Whether its port is asCapable, as it reports it, faults included.
-    fn as_capable(&self) -> bool {
-        let as_capable = self.link.as_capable();
-        match self.fault {
-            Some(Fault::EarlyAsCapable) => as_capable || self.exchanges >= 1,
-            Some(Fault::LateAsCapable) => as_capable && self.exchanges >= 6,
-            Some(Fault::NegativeDelayIncapable) => {
-                as_capable
-                    && self
-                        .link
-                        .measurement()
-                        .is_some_and(|measurement| measurement.mean_link_delay >= 0.0)
-            }
-            _ => as_capable,
-        }
-    }
-
-    /// GET_AVB_INFO's response payload for its one AVB_INTERFACE. A
-    /// negative link delay goes in two's complement.
-    fn avb_info(&self) -> Vec<u8> {
-        let delay = self
-            .link
-            .measurement()
-            .map_or(0, |measurement| measurement.mean_link_delay.round() as i32);
-        let mut flags = AvbInfoFlags::GPTP_ENABLED;
-        if self.as_capable() {
-            flags |= AvbInfoFlags::AS_CAPABLE;
-        }
-        let mut payload = vec![0; 20];
-        payload[0..2].copy_from_slice(&DescriptorType::AVB_INTERFACE.0.to_be_bytes());
-        payload[4..12].copy_from_slice(&self.own.clock.0.to_be_bytes());
-        payload[12..16].copy_from_slice(&(delay as u32).to_be_bytes());
-        payload[17] = flags.0;
-        payload
-    }
-
-    fn emit_atdecc(&self, destination: MacAddress, payload: Vec<u8>, out: &mut Vec<Emission>) {
+    /// Sends a frame from its port, `delay` after now.
+    fn emit(
+        &self,
+        destination: MacAddress,
+        ethertype: u16,
+        payload: Vec<u8>,
+        delay: Nanos,
+        token: Option<u64>,
+        out: &mut Vec<Emission>,
+    ) {
         out.push(Emission {
+            port: 0,
             frame: Frame {
                 destination,
                 source: self.mac,
-                ethertype: ETHERTYPE_ATDECC,
-                payload,
-            },
-            delay: ATDECC_TURNAROUND,
-            token: None,
-        });
-    }
-
-    /// Answers ENTITY_DISCOVER and AEM commands.
-    fn handle_atdecc(&self, frame: &Frame, out: &mut Vec<Emission>) {
-        if let Ok(adpdu) = Adpdu::decode(&frame.payload) {
-            let for_it = adpdu.entity_id == EntityId(0) || adpdu.entity_id == self.entity_id();
-            if adpdu.message_type == AdpMessageType::ENTITY_DISCOVER && for_it {
-                let available = Adpdu {
-                    message_type: AdpMessageType::ENTITY_AVAILABLE,
-                    valid_time: 31,
-                    entity_id: self.entity_id(),
-                    entity_model_id: EntityModelId(0x0200_5e10_0000_0001),
-                    entity_capabilities: EntityCapabilities::AEM_SUPPORTED
-                        | EntityCapabilities::GPTP_SUPPORTED
-                        | EntityCapabilities::AEM_INTERFACE_INDEX_VALID,
-                    gptp_grandmaster_id: atdecc::ClockIdentity(self.own.clock.0),
-                    ..Adpdu::default()
-                };
-                if let Ok(bytes) = available.to_bytes() {
-                    self.emit_atdecc(ADP_DESTINATION, bytes.to_vec(), out);
-                }
-            }
-            return;
-        }
-        let Ok(command) = AemPdu::decode(&frame.payload) else {
-            return;
-        };
-        if command.header.message_type != AecpMessageType::AEM_COMMAND
-            || command.header.target_entity_id != self.entity_id()
-        {
-            return;
-        }
-        let our_interface = command.payload.get(..4).is_some_and(|target| {
-            target[..2] == DescriptorType::AVB_INTERFACE.0.to_be_bytes() && target[2..] == [0, 0]
-        });
-        let (status, payload) = match command.command_type {
-            AemCommandType::GET_AVB_INFO if our_interface => (AemStatus::SUCCESS, self.avb_info()),
-            AemCommandType::GET_AVB_INFO => {
-                (AemStatus::NO_SUCH_DESCRIPTOR, command.payload.to_vec())
-            }
-            _ => (AemStatus::NOT_IMPLEMENTED, command.payload.to_vec()),
-        };
-        let response = AemPdu {
-            header: AecpHeader {
-                message_type: AecpMessageType::AEM_RESPONSE,
-                status: status.0,
-                ..command.header
-            },
-            unsolicited: false,
-            controller_request: false,
-            command_type: command.command_type,
-            payload: &payload,
-        };
-        let mut bytes = vec![0; AecpHeader::LEN + 2 + payload.len()];
-        if let Ok(length) = response.encode(&mut bytes) {
-            bytes.truncate(length);
-            self.emit_atdecc(frame.source, bytes, out);
-        }
-    }
-
-    fn emit(&self, message: &Message, delay: Nanos, stamp: bool, out: &mut Vec<Emission>) {
-        let mut payload = vec![0; message.encoded_len()];
-        let Ok(length) = message.encode(&mut payload) else {
-            return;
-        };
-        payload.truncate(length);
-        out.push(Emission {
-            frame: Frame {
-                destination: MacAddress(gptp::DESTINATION),
-                source: self.mac,
-                ethertype: ETHERTYPE_GPTP,
+                ethertype,
                 payload,
             },
             delay,
-            token: stamp.then(|| token(message.message_type(), message.header.sequence_id)),
+            token,
         });
     }
 }
 
+/// The earlier of two deadlines, either of which may be none.
+fn earliest(first: Option<Nanos>, second: Option<Nanos>) -> Option<Nanos> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, None) => first,
+        (None, second) => second,
+    }
+}
+
+/// IEEE 1722's ethertype, which ATDECC and the media streams share.
+const AVTP_ETHERTYPE: u16 = atdecc::ETHERTYPE;
+
+/// AVTP subtypes, the first octet of each AVTPDU (IEEE 1722-2016, 4.4.3.2).
+/// A module that takes another subtype adds it here.
+pub mod subtype {
+    pub const ADP: u8 = 0xfa;
+    pub const AECP: u8 = 0xfb;
+    pub const ACMP: u8 = 0xfc;
+    pub const TSCF: u8 = 0x05;
+    pub const AAF: u8 = 0x02;
+}
+
+impl FaultyDut {
+    /// Hands an AVTPDU to the module for its subtype. A module that takes
+    /// a subtype adds an arm here.
+    fn handle_avtp(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>) {
+        let Some(&first) = frame.payload.first() else {
+            return;
+        };
+        match first {
+            subtype::ADP => self.handle_adp(now, frame, out),
+            subtype::AECP => self.handle_aecp(now, frame, out),
+            subtype::TSCF => self.handle_robotics_frame(now, frame, out),
+            subtype::ACMP => self.handle_acmp(now, frame, out),
+            subtype::AAF => self.handle_stream_pdu(now, frame, out),
+            _ => {}
+        }
+    }
+}
+
 impl SimDevice for FaultyDut {
-    fn mac(&self) -> MacAddress {
+    fn mac(&self, _port: PortIndex) -> MacAddress {
         self.mac
     }
 
     fn poll_timeout(&self) -> Option<Nanos> {
-        self.link
-            .poll_timeout()
-            .map(|due| i128::try_from(due.as_nanos()).unwrap_or(Nanos::MAX))
+        let mut due = None;
+        due = earliest(due, self.gptp_poll_timeout());
+        due = earliest(due, self.robotics_poll_timeout());
+        due = earliest(due, self.tscf_poll_timeout());
+        due = earliest(due, self.reserved_poll_timeout());
+        due = earliest(due, self.domain0_poll_timeout());
+        due = earliest(due, self.domain1_poll_timeout());
+        due = earliest(due, self.srp_poll_timeout());
+        due = earliest(due, self.calling_poll_timeout());
+        due = earliest(due, self.assistant_poll_timeout());
+        due = earliest(due, self.lite_poll_timeout());
+        due
     }
 
     fn handle_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {
-        if let Some(transmit) = self.link.handle_timeout(duration(now)) {
-            self.emit(&transmit.message, 10 * MICROSECOND, transmit.stamp, out);
-        }
+        self.handle_gptp_timeout(now, out);
+        self.handle_robotics_timeout(now, out);
+        self.handle_tscf_timeout(now, out);
+        self.handle_reserved_timeout(now);
+        self.handle_domain0_timeout(now, out);
+        self.handle_domain1_timeout(now, out);
+        self.handle_srp_timeout(now, out);
+        self.handle_calling_timeout(now, out);
+        self.handle_assistant_timeout(now, out);
+        self.handle_lite_timeout(now, out);
     }
 
-    fn handle_frame(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>) {
-        if frame.ethertype == ETHERTYPE_ATDECC {
-            self.handle_atdecc(frame, out);
-            return;
+    fn handle_frame(
+        &mut self,
+        now: Nanos,
+        _port: PortIndex,
+        frame: &Frame,
+        out: &mut Vec<Emission>,
+    ) {
+        self.handle_lite_frame(now, frame, out);
+        match frame.ethertype {
+            AVTP_ETHERTYPE => self.handle_avtp(now, frame, out),
+            gptp::ETHERTYPE => self.handle_gptp_frame(now, frame, out),
+            srp::ETHERTYPE_MSRP | srp::ETHERTYPE_MVRP => self.handle_mrp(now, frame, out),
+            srp::VLAN_ETHERTYPE => self.handle_tagged(now, frame, out),
+            _ => {}
         }
-        if frame.ethertype != ETHERTYPE_GPTP {
-            return;
-        }
-        let Ok(message) = Message::decode(&frame.payload) else {
-            return;
-        };
-        let completes_exchange = matches!(
-            message.body,
-            Body::PdelayRespFollowUp { requesting, .. } if requesting == self.own
-        );
-        if let Some(transmit) = self.link.handle_message(&message, self.local(now)) {
-            self.emit(&transmit.message, self.turnaround, transmit.stamp, out);
-        }
-        if completes_exchange {
-            self.exchanges = self.exchanges.saturating_add(1);
-        }
+        self.handle_voice_frame(now, frame, out);
+        self.handle_calling_frame(now, frame, out);
     }
 
     fn handle_transmitted(&mut self, now: Nanos, token: u64, out: &mut Vec<Emission>) {
-        let message_type = match token >> 16 {
-            value if value == MessageType::PdelayReq as u64 => MessageType::PdelayReq,
-            value if value == MessageType::PdelayResp as u64 => MessageType::PdelayResp,
-            _ => return,
-        };
-        let sequence = (token & 0xffff) as u16;
-        if let Some(transmit) =
-            self.link
-                .handle_transmit_time(message_type, sequence, self.local(now))
-        {
-            self.emit(&transmit.message, 50 * MICROSECOND, transmit.stamp, out);
-        }
+        self.handle_gptp_transmitted(now, token, out);
+        self.handle_lite_transmitted(now, token, out);
     }
 
-    fn set_link(&mut self, now: Nanos, up: bool) {
-        self.link.set_enabled(duration(now), up);
-        self.exchanges = 0;
+    fn set_link(&mut self, now: Nanos, _port: PortIndex, up: bool) {
+        self.set_gptp_link(now, up);
+        self.set_domain0_link(now, _port, up);
+        self.set_domain1_link(now, _port, up);
+        self.set_srp_link(now, up);
+        self.set_lite_link(now, up);
     }
 }

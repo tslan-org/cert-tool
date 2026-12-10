@@ -1,6 +1,6 @@
 [package]
 name = "tslan-cert-report"
-description = "Results of a tslan-cert run, as JSON and as text"
+description = "Results of a tslan-cert run: results.json, report.html, junit.xml, captures, and the bundle for certification and its checks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,4 +13,10 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tslan-cert-catalog.workspace = true
 tslan-cert-engine.workspace = true
+tslan-cert-suites.workspace = true
+
+[dev-dependencies]
+tslan-faulty-dut.workspace = true

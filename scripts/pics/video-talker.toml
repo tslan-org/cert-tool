@@ -1,0 +1,32 @@
+# A Basic Video talker at 30 frames a second: MJPEG of type 1 at 720p from
+# its first stream output, H.264 from its second, both Class B. The
+# simulated DUT's video talker sample, for trying the video tests on a
+# virtual link:
+#
+#   DUT=sim PICS=scripts/pics/video-talker.toml scripts/try-on-veth.sh -- BV-07.1 BV-14.1
+#
+# 0x030200800001a05a is CVF MJPEG, progressive, type 1, 1280 × 720 (160
+# and 90 blocks of 8); 0x0302010000000000 is CVF H.264.
+profiles = [
+    { key = "avb_core", version = "0.9-draft" },
+    { key = "video_basic", version = "1.0-draft" },
+]
+roles = ["talker"]
+sr_classes = ["b"]
+
+[device]
+name = "video talker"
+
+[video]
+mjpeg_sizes = ["720p", "1080p"]
+h264 = true
+mjpeg_restart_markers = true
+frame_rate = 30
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001a05a"
+
+[[streams.outputs]]
+class = "b"
+format = "0x0302010000000000"

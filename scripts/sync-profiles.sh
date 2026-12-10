@@ -14,7 +14,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 source_dir=$(cd "${1:-$repo/../profiles}" && pwd)
 target=$repo/crates/tslan-cert-catalog/profiles
-profiles=(avb_core.md audio_basic.md audio_extended.md video_basic.md)
+profiles=(avb_core.md audio_basic.md audio_extended.md video_basic.md avb_lite.md avb_wireless.md voice_assistant.md av_calling.md robotics.md robotics_tscf.md)
 
 # Prints the title, the Version line and the Conformance section of the
 # profile in $1, the section ending at the next level-2 heading.

@@ -1,0 +1,38 @@
+# A Robotics Profile actuator that takes the tester's clock as its
+# Working Clock, for trying the actuator tests on a virtual link. The
+# tester acts as its controller and safety supervisor:
+#
+#   DUT=sim PICS=scripts/pics/robotics-actuator.toml scripts/try-on-veth.sh -- \
+#       ROBO-13.1 ROBO-14.1 ROBO-15.1 ROBO-16.1 ROBO-17.1 ROBO-18.1
+roles = ["actuator"]
+working_clock = true
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[[profiles]]
+key = "robotics"
+version = "1.0-draft"
+
+[robotics]
+cycle_period_us = 4000
+group_id = 2
+slot_index = 1
+slot_count = 3
+heartbeat_period_us = 5000
+
+[robotics.command_stream]
+stream_id = "02005e1000010001"
+destination = "03:00:5e:52:00:01"
+descriptor_index = 0
+
+[robotics.state_stream]
+stream_id = "02005e1000010002"
+destination = "03:00:5e:52:00:02"
+descriptor_index = 0
+
+[robotics.heartbeat_stream]
+stream_id = "02005e1000010003"
+destination = "03:00:5e:52:00:03"
+descriptor_index = 1

@@ -12,5 +12,9 @@ workspace = true
 
 [dependencies]
 atdecc.workspace = true
+atdecc-lite.workspace = true
+avb-lite.workspace = true
+avb-mrp = { workspace = true, features = ["bridge"] }
+avb-stream.workspace = true
 gptp.workspace = true
 tslan-cert-engine.workspace = true
