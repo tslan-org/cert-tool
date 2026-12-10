@@ -15,7 +15,9 @@ cargo run -p tslan-cert -- coverage
 
 `run --sim` runs every test against a simulated device on simulated time, in well under a second. `--fault` makes that device break one requirement (`tslan-cert faults` lists them), and the tests for that requirement must then fail and every other test pass. Results go to `tslan-cert-results/results.json`.
 
-On Linux, `tslan-cert run --port INTERFACE` runs the tests on the device cabled to that port, as root, timed by the port's PTP hardware clock. `sudo scripts/try-on-veth.sh` runs them on a virtual link, on software time stamps, against ptp4l or, with `DUT=sim`, the simulated device played on the far end. tslan-cert reads the device's own state, such as asCapable, through ATDECC with GET_AVB_INFO.
+On Linux, `tslan-cert run --port INTERFACE` runs the tests on the device cabled to that port, as root, timed by the port's PTP hardware clock. `scripts/try-on-veth.sh` runs them on a virtual link, as any user, on software time stamps, against ptp4l or, with `DUT=sim`, the simulated device played on the far end. tslan-cert reads the device's own state, such as asCapable, through ATDECC with GET_AVB_INFO.
+
+Before a run on a port, `tslan-cert doctor --port INTERFACE` checks that the port is ready, and `tslan-cert discover --port INTERFACE` watches the device and proposes its PICS, `pics.toml`: what it is and does, which decides the tests that apply. A run takes it with `--pics`.
 
 ## Layout
 

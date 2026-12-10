@@ -465,6 +465,26 @@ go.
 Each milestone ships as a release usable on its own: after the first, a
 vendor can already check gPTP.
 
+Where it stands on 2026-12-09: every requirement of the ten profiles has
+a test, a capture check, or an UNTESTED entry that says why the network
+cannot show it (DECLARED or NOT TESTABLE). Each test is checked against
+the simulated device, where each of its faults must fail it and pass
+every other test, and on virtual links; the AVB Wireless air checks are
+checked against synthetic captures. None has run against a real device
+on hardware time stamps yet, which is what remains of each milestone,
+with these gaps:
+
+- Bridges run on several ports through an example program, not yet
+  through `tslan-cert run`.
+- LITE-04.1 cannot play several listeners on a real port yet.
+- No device implements GET_WORKING_CLOCK_STATUS, the provisional
+  status query, yet, so the four Working Clock tests that need it end
+  INCONCLUSIVE on real devices. The AVB Lite tests read GET_LITE_STATUS,
+  which the profile defines.
+- The image, the web page and the media probe (milestone 8) are not
+  started; the bundles, `verify`, the certifications repository and the
+  release workflow are written but have not run on GitHub.
+
 ## Decisions
 
 Taken 2026-12-07:

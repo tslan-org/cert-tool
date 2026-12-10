@@ -6,9 +6,9 @@ tslan-cert is early work. Each section says what works today and marks what is s
 
 | | Today | Planned |
 |---|---|---|
-| Tests | AVB Core: CORE-01, CORE-03, CORE-04, CORE-05 and CORE-06, the gPTP link rules | Every profile's requirements, profile by profile ([Milestones](plan.md#milestones)) |
-| Where tests run | Against a built-in simulated device, or on one network port cabled to your device | Finding the device by itself, and several ports for bridges |
-| Results | Lines on the terminal and `results.json` | Also `report.html`, `junit.xml`, captures, and a bundle for certification |
+| Tests | Every requirement of the ten profiles has a test, a capture check or a stated reason it cannot be seen from the network | Checking the tests against real devices, profile by profile ([Milestones](plan.md#milestones)) |
+| Where tests run | Against a built-in simulated device, or on one network port cabled to your device; bridges on several ports through an example program; AVB Wireless air checks from a capture | Several ports in `tslan-cert run` itself |
+| Results | Lines on the terminal, and a bundle: `report.html`, `results.json`, `junit.xml`, the PICS, a capture of each test and a manifest, which `tslan-cert verify` checks | |
 | Certification | Not open yet | Submitted, checked and listed on GitHub |
 
 ## 1. What you need
@@ -28,7 +28,7 @@ A computer with Rust 1.95 or later. Nothing else: the simulated device runs insi
 
 Today tslan-cert runs on one port, on Linux, as root: it opens raw sockets, turns on the port's hardware time stamps, and takes the link down and up with `ip`. More ports, for bridges, and Wi-Fi are planned. [Connect the device](#4-connect-the-device) walks you through hooking it up.
 
-The ports must time-stamp frames in hardware. Today a port without a hardware clock, such as a virtual link, runs every test on software time stamps and says so: good for trying tslan-cert, not for certifying. Planned: there, and on macOS and Windows, tslan-cert will run the protocol tests and report the timing tests as INCONCLUSIVE.
+The ports must time-stamp frames in hardware. Today a port without a hardware clock, such as a virtual link, runs every test on software time stamps and says so: good for trying tslan-cert, not for certifying. There, the tests that judge time to microseconds end INCONCLUSIVE and say why: CORE-05.1, the Working Clock checks CORE-26.1, CORE-26.2, CORE-30.1 and CORE-32.1, which find the link delay over 800 ns, and CORE-16.1 and BV-14.1, which cannot see how a stream is shaped. The interval, timeout, role and protocol tests still run. Planned: macOS and Windows, on the same terms.
 
 You do not need a switch, network taps, a second computer or reference devices. tslan-cert plays every other device the tests need: the gPTP neighbor, the grandmaster, the bridge, the talker or listener, the controller, and a misbehaving version of each.
 
@@ -48,6 +48,8 @@ cd cert-tool
 cargo build --release -p tslan-cert
 ```
 
+Building needs the ALSA headers, which a crate it uses for audio streams asks for: `libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora, `alsa-lib` on Arch. The program does not use ALSA when it runs.
+
 The program is `target/release/tslan-cert`. To put it on your path instead:
 
 ```sh
@@ -56,9 +58,44 @@ cargo install --path crates/tslan-cert
 
 The examples in this guide assume `tslan-cert` is on your path.
 
+### From the first release
+
+Nothing is released yet. From the first release, each release on [GitHub Releases](https://github.com/tslan-org/cert-tool/releases) has packages and tarballs for x86-64 and 64-bit Arm Linux. The x86-64 files are:
+
+| File | For |
+|---|---|
+| `tslan-cert_VERSION-1_amd64.deb` | Debian and Ubuntu |
+| `tslan-cert-VERSION-1.x86_64.rpm` | Fedora |
+| `tslan-cert-VERSION-x86_64-unknown-linux-gnu.tar.gz` | Any Linux with glibc 2.34 or later: the program, the README, this guide, `try-on-veth.sh` and the sample PICS |
+| `PKGBUILD` | Arch Linux: it builds the package from the release's source |
+| `SHA256SUMS` | The checksum of every file |
+
+The Arm files have `arm64` or `aarch64` where these have `amd64` or `x86_64`; `PKGBUILD` and `SHA256SUMS` serve both. Install the package for your system:
+
+```sh
+sudo apt install ./tslan-cert_0.1.0-1_amd64.deb    # Debian, Ubuntu
+sudo dnf install ./tslan-cert-0.1.0-1.x86_64.rpm   # Fedora
+makepkg -si                                        # Arch Linux, in a folder with the PKGBUILD
+```
+
+The packages put `tslan-cert` in `/usr/bin`, the README and this guide in `/usr/share/doc/tslan-cert`, and `try-on-veth.sh` and the sample PICS (`pics/`) in `/usr/share/tslan-cert`. They bring in `ip`, from iproute2, and suggest linuxptp, the device `try-on-veth.sh` runs at the far end by default. Give the script the installed program: `/usr/share/tslan-cert/try-on-veth.sh /usr/bin/tslan-cert`.
+
+Check what you download before you install it. Its checksum must match its line in `SHA256SUMS`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+And its build provenance attestation must show that the release workflow built it from the tagged source of tslan-org/cert-tool:
+
+```sh
+gh attestation verify tslan-cert_0.1.0-1_amd64.deb --repo tslan-org/cert-tool
+```
+
+The attestation covers the program inside the packages and tarballs too, so `gh attestation verify` checks an installed `tslan-cert` as well (see [Certify a device](#8-certify-a-device)). A program built from the `PKGBUILD` is built on your computer, so it has no attestation.
+
 ### Planned
 
-- Packages for Debian and Ubuntu (`.deb`), Fedora (`.rpm`) and Arch Linux (`PKGBUILD`).
 - A bootable image that turns any x86-64 computer with I226 ports into a tester computer, with tslan-cert's web page at `http://tslan-cert.local`, and a reference computer listed by part number for labs and vendors who want one ready to boot.
 
 ## 3. Try it without a device
@@ -74,13 +111,17 @@ tslan-cert list
 ```text
 TEST       REQ      TITLE                                      SEES                               TIME
 CORE-01.1  CORE-01  Pdelay_Req intervals                       the wire                            32s
+CORE-02.1  CORE-02  Domain 0 intervals and timeouts            the wire                            38s
 CORE-03.1  CORE-03  asCapable after 2 to 5 exchanges           the wire and the DUT's state        10s
 CORE-04.1  CORE-04  Pdelay_Resp within 15 ms                   the wire                            11s
 CORE-05.1  CORE-05  asCapable with a negative link delay       the wire and the DUT's state        50s
 CORE-06.1  CORE-06  Pdelay_Req stops with several responders   the wire                            22s
+CORE-07.1  CORE-07  MRP periodic, LeaveAll and join timers     the wire                            45s
+...
+TSCF-21.1  TSCF-21  Classes A, B and C within 75%              the wire                            21s
 ```
 
-The output calls the device being tested the DUT, the device under test: the device cabled to the test port, or the simulated one. `SEES` says how a test sees its result: from the frames the device sends alone, or also from the device's own state. `TIME` is about how long the test takes on a cable; in simulation every test takes a fraction of a second.
+The tests go profile by profile, AVB Core first. The output calls the device being tested the DUT, the device under test: the device cabled to the test port, or the simulated one. `SEES` says how a test sees its result: from the frames the device sends alone, or also from the device's own state. `TIME` is about how long the test takes on a cable; in simulation every test takes a fraction of a second.
 
 Run them all:
 
@@ -90,16 +131,28 @@ tslan-cert run --sim
 
 ```text
 simulated DUT, no fault
-5 tests, about 125 s on a cable
+152 tests, 10 that apply to the DUT, about 246 s on a cable
 
 CORE-01.1  PASS          Pdelay_Req intervals                       29 intervals at 1 s, 1000.0 to 1000.0 ms
+CORE-02.1  PASS          Domain 0 intervals and timeouts            11 Announce intervals from 1000.000 ms to 1000.000 ms; ...
 CORE-03.1  PASS          asCapable after 2 to 5 exchanges           asCapable TRUE after 2 exchanges
 CORE-04.1  PASS          Pdelay_Resp within 15 ms                   answered 10 Pdelay_Req, the slowest in 0.201 ms
 CORE-05.1  PASS          asCapable with a negative link delay       asCapable stayed TRUE with the link delay made -40 ns and -70 ns
 CORE-06.1  PASS          Pdelay_Req stops with several responders   stopped after Pdelay_Req 3, and sent none in the 18.0 s that followed
+CORE-07.1  PASS          MRP periodic, LeaveAll and join timers     periodic transmissions every 1022 ms, LeaveAll every 11.8 to 11.8 s, ...
+CORE-08.1  PASS          EndMark before padding                     2 MRPDUs with padding each had an EndMark of 0x0000 before it
+CORE-09.1  NOT APPLICABLE Declarations split into MRPDUs             the PICS lists no stream output
+...
 
-5 tests: 5 PASS
+152 tests: 10 PASS, 142 NOT APPLICABLE
 results in tslan-cert-results/results.json
+report in tslan-cert-results/report.html, with junit.xml, pics.toml, manifest.json and 10 captures
+```
+
+With no PICS, tslan-cert takes the DUT for the plainest device, an AVB Core endpoint with no streams, so most tests do not apply: each NOT APPLICABLE line says why. Give the simulated device a sample PICS to try another kind of device. The samples are in `scripts/pics` in the source, and in `/usr/share/tslan-cert/pics` once a package is installed:
+
+```sh
+tslan-cert run --sim --pics scripts/pics/audio-basic.toml
 ```
 
 Now give the simulated device a fault, and see what a failure looks like:
@@ -115,21 +168,22 @@ simulated DUT, fault early-ascapable: sets asCapable after its first exchange
 
 CORE-03.1  FAIL          asCapable after 2 to 5 exchanges           asCapable TRUE after 1 exchange, fewer than 2
            CORE-03 (§2.2): Sets `asCapable` to TRUE after 2 to 5 successful Pdelay exchanges
-               2.000 s  link up
-               2.005 s  after exchange 1: asCapable TRUE
+               0.201 s  reads the DUT's state from ATDECC entity 02005efffe100001 from 02:00:5e:10:00:01, AVB_INTERFACE 0
+               2.201 s  link up
+               2.206 s  after exchange 1: asCapable TRUE
 
 1 test: 1 FAIL
 ```
 
-Under a test that did not pass, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes.
+Under a test that failed or could not decide, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes. `tslan-cert faults` lists 217 of them.
 
-To see which requirements of a profile have tests so far:
+To see how each requirement of a profile is covered, by a test or by a stated reason:
 
 ```sh
 tslan-cert coverage --profile avb_core
 ```
 
-The tool carries AVB Core, Basic Audio, Extended Audio and Basic Video so far; `tslan-cert coverage` with no profile lists them all.
+The tool carries all ten profiles: AVB Core, Basic Audio, Extended Audio, Basic Video, AVB Lite, AVB Wireless, Voice Assistant, AV Calling, Robotics and Robotics TSCF Streams. `tslan-cert coverage` with no profile lists them all.
 
 ## 4. Connect the device
 
@@ -179,7 +233,7 @@ Turn off Energy Efficient Ethernet on the port, which can add a varying delay to
 sudo ethtool --set-eee enp5s0 eee off
 ```
 
-These changes last until the computer restarts. Planned: `tslan-cert doctor` checks all of this, and offers to stop other gPTP and MRP software for the run.
+These changes last until the computer restarts. `tslan-cert doctor`, in step 4, checks both: it finds gPTP and MRP software that is running, and Energy Efficient Ethernet left on.
 
 ### Step 3: Prepare the device
 
@@ -204,6 +258,25 @@ ethtool enp5s0 | grep -E 'Speed|Duplex|Link detected'
 ```
 
 Full duplex, at 1000 or 100 Mb/s, is what you want.
+
+`tslan-cert doctor` checks the rest of the setup at once: the link, the port's PTP hardware clock, the privileges tslan-cert runs with, the `ip` program, and other programs that run gPTP:
+
+```sh
+sudo tslan-cert doctor --port enp5s0
+```
+
+```text
+ok    enp5s0 interface  Ethernet, MAC address 00:00:5e:00:53:10
+ok    enp5s0 link       up, 1000 Mb/s, full duplex
+ok    enp5s0 clock      PTP hardware clock /dev/ptp0: hardware time stamps
+ok    privileges        it can open raw sockets and turn on time stamping
+ok    ip                /usr/sbin/ip, for taking links down and up
+FIX   other programs    ptp4l (pid 1234) runs on enp5s0: stop it for the run
+
+1 thing to fix before testing
+```
+
+Each `FIX` line says what to do. It reads the system and changes nothing.
 
 ### Step 5: Check that tslan-cert sees the device
 
@@ -254,21 +327,211 @@ When you are done, start again what you stopped in step 2, and turn Energy Effic
 sudo ethtool --set-eee enp5s0 eee on
 ```
 
-## 5. Describe the device: the PICS (planned)
+## 5. Describe the device: the PICS
 
-The PICS (protocol implementation conformance statement) says what the device is and does: its profiles and their versions, its roles, its SR classes, stream formats and channel counts, optional features such as the Working Clock or AVB Lite, how to restart it, and its addresses. It decides which tests apply.
+The PICS (protocol implementation conformance statement) says what the device is and does: its profiles and their versions, its roles, its SR classes, its stream formats and channel counts, optional features such as the Working Clock or AVB Lite, and how to restart it. It decides which tests apply: a test that does not apply to the device ends NOT APPLICABLE, with the reason.
 
-You do not write it from scratch. On its first run, the tool discovers the device and proposes a PICS, for example:
+It is a TOML file, `pics.toml`, and a run takes it with `--pics`. Without one, tslan-cert takes the device to be an AVB Core talker and listener of Classes A and B, which it cannot restart.
 
-```text
-studio-mic: talker of AAF 48 kHz, 2 and 8 channels, Classes A and B; answers GET_LITE_STATUS.
-Profiles: AVB Core 0.9, Basic Audio 1.1, AVB Lite 1.0. Restart: ATDECC REBOOT.
-Accept, or edit?
+### Let tslan-cert propose it
+
+You do not write it from scratch. With the device cabled as in [Connect the device](#4-connect-the-device), let tslan-cert watch it for ten seconds:
+
+```sh
+sudo tslan-cert discover --port enp5s0
 ```
 
-You accept it or correct it, and it is saved as `pics.toml` for the next run. Its gPTP items are those of the IEEE 802.1AS-2020 PICS proforma, so a device's gPTP is described in the standard's own terms.
+```text
+watching the DUT cabled to enp5s0 for 10 s
+  seen     ATDECC entity 00005efffe005301 from 00:00:5e:00:53:01, entity model 00005e0000530001
+  seen     talker: 2 stream sources (ADP)
+  seen     named "studio-mic", firmware "2.4.1" (ENTITY descriptor)
+  seen     SR classes {A, B} (its MSRP Domain declarations)
+  seen     gPTP in domain(s) {0}: 10 PdelayReq, 10 PdelayResp, 10 PdelayRespFollowUp
+  assumed  claims the AVB Core Profile: every tsLAN device does; add the other profiles it claims
+  assumed  restart = "none": say "atdecc-reboot" if it restarts on ATDECC REBOOT, ...
 
-Today, the one PICS item the tool takes is `--avb-lite`, for a device that implements the AVB Lite Profile.
+wrote the proposed PICS to pics.toml: check it, then run with --pics pics.toml
+```
+
+It answers the device's gPTP as a neighbor would, asks for its ATDECC entity and reads its ENTITY descriptor, and notes the SR classes, streams and VLANs it declares. What it saw goes into `pics.toml`; what it could not see is left as a run without a PICS would take it. Each item says which, in a comment at the top of the file. It does not replace a `pics.toml` that is already there unless you add `--force`.
+
+Read the file, correct what is wrong, and add what discovery cannot see, such as the profiles the device claims beyond AVB Core, and how to restart it. `tslan-cert discover --sim` shows the same for the simulated device.
+
+### What it holds
+
+```toml
+roles = ["talker", "listener"]    # also bridge, controller, and the roles of the profiles
+sr_classes = ["a", "b"]
+restart = "atdecc-reboot"         # or "operator", to be asked to power-cycle it, or "none"
+avb_lite = false                  # it implements the AVB Lite Profile
+working_clock = false             # it runs the Working Clock, gPTP domain 1
+
+[device]
+name = "studio-mic"
+firmware = "2.4.1"
+entity_id = "00005efffe005301"
+
+[[profiles]]
+key = "avb_core"
+version = "0.9-draft"
+
+[audio]
+sample_rates = [48000, 96000]
+channel_counts = [2, 8]
+talker_channels = 1               # the channels of audio its talker has to send, 1 for a mono microphone
+```
+
+Each profile's own items are a table of their own. An item tslan-cert does not know is refused, so a misspelled one cannot pass unnoticed. `--avb-lite` on the command line is the same as `avb_lite = true`. The roles are `talker`, `listener`, `bridge` and `controller`, and those the profiles add: `access-point`, `station`, `voice-endpoint`, `assistant`, `call-endpoint`, `call-entity`, `motion-controller`, `safety-supervisor`, `actuator` and `sensor-talker`.
+
+`scripts/pics/` holds sample PICS for the simulated device, one for each kind of device the tests know. Each says in its first comment how to try it on a virtual link, such as:
+
+```sh
+DUT=sim PICS=scripts/pics/video-talker.toml scripts/try-on-veth.sh -- BV-07.1 BV-14.1
+```
+
+#### Streams (AVB Core)
+
+One entry for each STREAM_OUTPUT and STREAM_INPUT, in descriptor order:
+
+```toml
+[streams]
+statically_provisioned = false    # true: it runs no MRP, and the stream reservation tests do not apply
+advertise = "always"              # or "when-probed", for a talker that advertises once probed
+probes = true                     # its listener probes a talker it does not see advertised
+
+[[streams.outputs]]
+class = "a"                       # a, b or c; a when left out
+format = "0x0205022002006000"     # optional: AAF in 32-bit integers at [audio]'s first rate and channel count
+
+[[streams.inputs]]
+class = "a"
+```
+
+Two tests restart the device, CORE-17.1 to check that its stream IDs stay the same, and CORE-22.1 to check that its listener keeps its bindings. They need `restart = "atdecc-reboot"`; without it they are NOT APPLICABLE, and the report says why.
+
+#### The Working Clock (AVB Core)
+
+A device that runs the Working Clock says so with `working_clock = true`, and gives its gPTP settings:
+
+```toml
+[gptp]
+priority1 = 248                           # 255: it is never grandmaster
+working_clock_grandmaster = false         # true: it can be the Working Clock grandmaster
+working_clock_log_sync_interval = -7      # or -6
+working_clock_sync_receipt_timeout = 3
+max_clock_holdover_ns = 50000000
+```
+
+#### Video (Basic Video)
+
+```toml
+[video]
+mjpeg_sizes = ["720p", "1080p"]   # the picture sizes it sends or takes MJPEG in
+h264 = true                       # it offers or accepts H.264
+mjpeg_restart_markers = false     # it offers or accepts MJPEG with restart markers
+frame_rate = 30                   # the frames per second its talker sends
+```
+
+#### Voice (Voice Assistant)
+
+A voice endpoint has the role `voice-endpoint`, an assistant `assistant`:
+
+```toml
+[voice]
+capture_output = 0                # the STREAM_OUTPUT of its first voice unit's capture stream
+playout_delay_control = 6         # its playout delay CONTROL, if it has one
+```
+
+#### Calls (AV Calling)
+
+A call endpoint has the roles `call-endpoint` and `call-entity`:
+
+```toml
+[calling]
+protocol_version = 3
+pictures = true                   # it sends or shows pictures in calls
+auto_answer = true                # it answers tslan-cert's calls without a person
+class_a = true                    # it can send and receive its call streams in Class A
+preview = true                    # it supports call preview
+previews_tester = true            # it previews tslan-cert's calls that permit it, and rings for them
+```
+
+#### AVB Lite
+
+`avb_lite = true`, a claim of the `avb_lite` profile, and:
+
+```toml
+[lite]
+grandmaster_capable = false       # its priority1 is below 255
+tags_ptp = true                   # it can send PTP priority-tagged, VLAN 0 priority 7
+```
+
+LITE-04.2 needs at least one `[[streams.inputs]]`.
+
+#### AVB Wireless
+
+An access point has the role `access-point`, a station `station`:
+
+```toml
+[wireless]
+mode = "mode-b"                   # mode-a-ftm, mode-a-tm or mode-b
+ap_entity = true                  # the access point runs an ATDECC entity for its wireless port
+class_a = true                    # it delivers at least 12000 frames a second, so it can carry Class A
+interface = 1                     # the wireless AVB_INTERFACE, if known
+mac = "30:ed:a0:11:22:33"         # the BSSID, or the station's own address, for capture analysis
+long_leaveall = false             # it uses a leavealltimer of 30 s to 60 s on its wireless port
+```
+
+#### Bridges
+
+A bridge has the role `bridge`:
+
+```toml
+[bridge]
+class_c_priority = 6              # class C's priority
+class_c_interval_us = 500         # class C's interval
+link_speed_mbps = 1000            # the speed of the test ports; TSCF-18.1 and TSCF-21.1 size streams by it
+safety_frame_size = 128           # the largest priority 7 frame it lets in
+safety_rate_hz = 100              # the priority 7 rate it lets in
+safety_burst_frames = 2           # the priority 7 burst it lets in
+working_clock_ports = [0, 1]      # the ports that relay the Working Clock; the first takes time
+```
+
+`crates/tslan-faulty-dut/pics/` holds sample bridge PICS.
+
+#### Robotics and Robotics TSCF Streams
+
+A robot's device has the role `actuator`, `motion-controller`, `safety-supervisor` or `sensor-talker`, and gives its settings and its provisioned streams:
+
+```toml
+working_clock = true
+restart = "atdecc-reboot"         # a supervisor: ROBO-11.1 restarts it
+
+[robotics]
+cycle_period_us = 4000            # the control cycle; 0 means 1 ms
+group_id = 2                      # the actuator's safety group, 0 to 15
+slot_index = 1                    # its slot in the JointCommandArray
+slot_count = 3
+heartbeat_period_us = 5000        # the SafetyHeartbeat period; 0 means 10 ms
+
+[robotics.command_stream]         # JointCommandArray
+stream_id = "02005e1000010001"
+destination = "03:00:5e:52:00:01"
+descriptor_index = 0
+
+[robotics.state_stream]           # JointStateArray
+stream_id = "02005e1000010002"
+destination = "03:00:5e:52:00:02"
+descriptor_index = 0
+
+[robotics.heartbeat_stream]       # SafetyHeartbeat
+stream_id = "02005e1000010003"
+destination = "03:00:5e:52:00:03"
+descriptor_index = 1
+```
+
+A sensor talker lists its static sensor streams in `[[robotics.sensor_streams]]`, each with a stream ID, destination and the index of the STREAM_OUTPUT that describes it. For the TSCF reservation tests, list the outputs MSRP reserves in `[[streams.outputs]]`, with `class = "c"` for a stream that feeds a control loop, and put `"c"` in `sr_classes`.
 
 ## 6. Run the tests
 
@@ -279,10 +542,10 @@ Today, the one PICS item the tool takes is `--avb-lite`, for a device that imple
 | `sudo tslan-cert run --port enp5s0` | Every test, on the device cabled to `enp5s0` | Today |
 | `sudo tslan-cert run --port enp5s0 CORE-04.1` | One test on the device | Today |
 | `tslan-cert run` | Finds the device on the ports that have a link, proposes the PICS, and runs every test that applies, with a live checklist | Planned |
-| `tslan-cert run --quick` | One short test for each requirement area, about five minutes, for a first look | Planned |
+| `tslan-cert run --sim --quick` | Only the tests that take under 15 s on a cable, for a first look | Today |
 | `tslan-cert run CORE-04.1` | One test on the device, with its frames shown as they pass, while you fix one thing | Planned |
 | `tslan-cert run --pics pics.toml --non-interactive` | For a CI pipeline: no questions, the restart method taken from the PICS | Planned |
-| `tslan-cert run --certify` | The full run for certification (see [Certify a device](#8-certify-a-device)) | Planned |
+| `sudo tslan-cert run --certify --port enp5s0 --pics pics.toml` | The full run for certification (see [Certify a device](#8-certify-a-device)) | Today |
 
 A full run on a device takes the tests' times added up: under an hour for an endpoint's wired profiles is the target.
 
@@ -290,7 +553,55 @@ During a run, tslan-cert asks you something only when it cannot do it itself. It
 
 Today `--port` runs the tests on the device as it is. It takes the port down and up itself, and reads the device's state through ATDECC (see [Tests that need the device's state](#tests-that-need-the-devices-state)); at the start it prints the device's ATDECC entity, or why it found none.
 
-To try a run on a port without a device, `sudo scripts/try-on-veth.sh` runs the tests on a virtual link, in two network namespaces it makes and then removes. The device at the other end is ptp4l, from linuxptp, which has no ATDECC; or, with `DUT=sim`, tslan-cert's own simulated device, which `tslan-cert sim-dut --port INTERFACE` plays on any port, with `--fault` to break a requirement. Both ends run on software time stamps there, too coarse for CORE-05.1, which then ends INCONCLUSIVE.
+To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests on a virtual link, in network namespaces it makes and then removes. It needs no root: run as another user, it makes its own user namespace with `unshare`, and the virtual link lives only there. Give it `PICS=FILE` to run with a PICS. The device at the other end is ptp4l, from linuxptp, which has no ATDECC; or, with `DUT=sim`, tslan-cert's own simulated device, which `tslan-cert sim-dut --port INTERFACE` plays on any port, with `--fault` to break a requirement. Both ends run on software time stamps there, too coarse for CORE-05.1, which then ends INCONCLUSIVE.
+
+### What the tests do, profile by profile
+
+**Stream reservation (AVB Core).** tslan-cert takes the place of the device's bridge port: it runs MSRP and MVRP, declares the SR class Domains, advertises its own streams to the device's listener and declares Listener Ready for its talker's streams. It also answers gPTP, so the device stays asCapable. It uses the device's ATDECC as a controller would: CONNECT_TX to its talker, CONNECT_RX to bind its listener to a stream tslan-cert sends, GET_STREAM_FORMAT to send in its input's format, and GET_COUNTERS to see what its listener drops. These tests take about 4 minutes on a cable, and the two restart tests up to 3 minutes more.
+
+**Audio and video.** The tests send CONNECT_TX to each output, which also probes it, then join its stream as an MSRP listener, so the device's talker must stream once it sees Listener Ready. During BA-07.1, feed signal into the talker's inputs: if every channel is silent, the test ends INCONCLUSIVE. A video listener's picture requirements, BV-18, BV-19 and BV-21 to BV-26, are DECLARED: you confirm them from the pictures. BV-15 cannot be seen from the wire.
+
+**Voice Assistant.** The voice stream tests, VA-07.1, VA-08.1 and VA-11.1, have the device stream its capture output to tslan-cert, set its capture format with SET_STREAM_FORMAT, and put it back after. During VA-07.1, speak near the device: in silence the voice activity byte is zero, and the test ends INCONCLUSIVE. VA-11.1 closes the gates, restarts the device with REBOOT, checks that they are open after, and leaves them as it found them. To test an assistant, tslan-cert plays a voice endpoint and watches how the assistant registers and polls.
+
+**AV Calling.** tslan-cert calls a call endpoint as "tslan-cert". Set the device to answer those calls without a person (`auto_answer`): the call stream tests learn its call outputs from one call and listen to them in the next. For CALL-31.1, set it to preview calls that permit it and ring for them (`previews_tester`); tslan-cert cancels each previewed call itself, so no one needs to answer. Each test ends the calls it makes and withdraws what it declares.
+
+**AVB Lite.** Each test makes the device fall back by itself: it cycles the link and sends the beacon with the device's first frame, then every 3 s. The device needs no setup, but it must be cabled straight to the test port, with no AVB bridge between. LITE-03.1 and the correction step of LITE-01.1 need hardware time stamps. LITE-04.1 plays several listeners from their own addresses, which a port cannot do yet, so on a port it ends INCONCLUSIVE. A device that never falls back fails LITE-05.1, and the other Lite tests end INCONCLUSIVE and point to it. LITE-06 (autonegotiation) and LITE-08 (presentation time at the media output) are not tested.
+
+**AVB Wireless, from the wired port.** Cable the test port to the access point's wired port, or to a wired port of the station. These tests read GET_WIRELESS_STATUS, change CLASS_A_ALLOWED and put it back, and read asCapable of the wireless port. Restart the access point before a run: CLASS_A_ALLOWED must be clear at the start.
+
+**AVB Wireless, from a capture.** The rest is checked from what crosses the air, with `tslan-cert analyze-wireless`:
+
+1. On a second Linux computer a few metres from the access point, put a radio that supports monitor mode, such as an Intel AX210, on the network's channel at its full width, and capture with radiotap headers:
+
+   ```sh
+   iw phy phy0 interface add mon0 type monitor
+   ip link set mon0 up
+   iw dev mon0 set freq 5180 80 5210
+   dumpcap -i mon0 -w air.pcapng
+   ```
+
+   Use an open network for the test: over WPA2 or WPA3 the data frames are encrypted, and only the time checks and WL-16 can run.
+2. For WL-17, WL-19 and WL-28, capture the access point's wired port at the same time, through a tap or a mirror port.
+3. Capture for at least 3 minutes. Meanwhile keep every station associated and streaming both ways for at least 20 s, have a controller connect and disconnect a stream, for Mode A let the stations range, and make sure a listener declares Ready.
+4. Run the checks:
+
+   ```sh
+   tslan-cert analyze-wireless air.pcapng --pics pics.toml --wired wired.pcapng --out air.json
+   ```
+
+Evidence names frames by their number in the file, as Wireshark numbers them. A check that cannot see enough ends INCONCLUSIVE and says what it needed. Monitor radios can miss MU-MIMO and OFDMA frames, so a missing frame counts against the device only when many are missing.
+
+**Bridges.** A device with the `bridge` role gets the AVB Core tests on port 0, and the bridge tests on two or three ports, tester port `i` cabled to bridge port `i`. `tslan-cert run` takes one port today, so a run on several real ports goes through an example program for now:
+
+```sh
+cargo run -p tslan-cert-suites --example bridge_ports -- run --ports p0,p1,p2,p3 --pics pics.toml
+```
+
+A test that needs more ports than the run has ends INCONCLUSIVE and names them. Each bridge test starts by taking every test port down and up for a second, so its result does not depend on what ran before. `scripts/try-bridge-on-veth.sh` runs them against the simulated bridge, or against avb-bridged with `DUT=avb-bridged`, on four virtual links; there gPTP does not run, and `link_speed_mbps` must be 10000.
+
+**Robotics.** With an actuator, tslan-cert is the robot's motion controller, safety supervisor and Working Clock grandmaster: it sends JointCommandArray and SafetyHeartbeat frames and reads the actuator's JointStateArray. The actuator must take tslan-cert's clock as its Working Clock; if it never reaches Active, the tests end INCONCLUSIVE and say so. With a motion controller, tslan-cert is the Working Clock neighbor when the device is the grandmaster, and the grandmaster otherwise, and judges `t_exec` on the Working Clock. With a safety supervisor, it captures the heartbeats, and restarts the device with REBOOT to see the epoch advance (ROBO-11.1).
+
+**Robotics TSCF Streams.** In the reservation tests tslan-cert is the device's bridge port. TSCF-04.1 and TSCF-10.1 go through three steps: a port without Class C (the stream must be in Class A), a port with Class C (Class C), and a failed Class C reservation (Class A again). TSCF-05.1 and TSCF-11.1 declare Class C on priority 5 and VLAN 3, and the stream must follow. TSCF-09.1 needs the Working Clock.
 
 ## 7. Read the results
 
@@ -315,9 +626,9 @@ A FAIL names the requirement, such as `CORE-03`, its section in the profile, and
 tslan-cert run CORE-03.1
 ```
 
-Today that takes `--port` on the device, or `--sim` against the simulated device.
+Today that takes `--port` on the device, or `--sim` against the simulated device. The test's capture, `captures/CORE-03.1.pcapng` in the results folder, holds every frame it sent and received; Wireshark opens it.
 
-Planned: each failure will also show the usual cause, where one is known, and the place of each frame in the run's capture.
+Planned: each failure will also show the usual cause, where one is known.
 
 ### Tests that need the device's state
 
@@ -325,18 +636,37 @@ Some requirements are about the device's own state, such as when it sets `asCapa
 
 GET_AVB_INFO reports the link delay as an unsigned number, so tslan-cert reads it as a signed one: a negative delay written in two's complement reads back negative.
 
+Four Working Clock tests, CORE-26.2, CORE-29.2, CORE-31.2 and CORE-32.1, need the device's gPTP domain 1 state: whether it is locked to the Working Clock, holding over or has lost it, and the time it recovered. No standard descriptor reports these, so tslan-cert asks with GET_WORKING_CLOCK_STATUS, a tsLAN vendor unique command, provisional until tsLAN publishes it. A device that does not answer it gets INCONCLUSIVE for those tests.
+
 Planned: tsLAN will define a small set of messages, a test agent, that a maker can add to a device to report what the wire and the standard descriptors do not. It is optional. Without it, tslan-cert asks the operator a yes or no question for those few tests, such as "Did the tone play from the left speaker?", and the device can still be certified.
 
 ### Files
 
-Every run writes `results.json` to `tslan-cert-results/`, or to the folder given with `--out`:
+Every run writes its results into a folder, `tslan-cert-results/` or the one given with `--out`:
+
+| File | What it holds |
+|---|---|
+| `report.html` | One page to read or print, with no other files. Each result shows its verdict as a word and a color; under each one that is not PASS, the requirement, what the test saw, and its capture. Coverage of each profile follows, then the DUT and the PICS |
+| `results.json` | Every result, the requirements covered without a test, the DUT and how the run was timed |
+| `junit.xml` | For a CI system: FAIL is a failure, INCONCLUSIVE an error, NOT APPLICABLE skipped with its reason, WARN a pass with a note |
+| `pics.toml` | The PICS the run used |
+| `captures/` | One pcapng file for each test: every frame tslan-cert sent and received, each marked sent or received. Stream frames past the first 100 of a test keep only their headers |
+| `manifest.json` | The tool, the DUT, the profiles claimed, and the SHA-256 of every other file |
+
+Together they are a bundle, which `tslan-cert verify` checks (see [Certify a device](#8-certify-a-device)). Keep other files out of the folder: `verify` refuses a file the manifest does not list, and `run` warns when it finds one.
+
+`results.json` looks like this:
 
 ```json
 {
+  "format": 1,
   "tool": "tslan-cert",
   "tool_version": "0.1.0",
+  "created": "2026-12-09T09:02:34Z",
+  "certify": false,
   "dut": "simulated DUT, fault early-ascapable: sets asCapable after its first exchange",
-  "profiles_source": "tslan-org/profiles 4fff09e6466b",
+  "time_stamps": "simulated",
+  "profiles_source": "tslan-org/profiles ce07c345c0da",
   "results": [
     {
       "test": "CORE-03.1",
@@ -347,9 +677,10 @@ Every run writes `results.json` to `tslan-cert-results/`, or to the folder given
       "verdict": "FAIL",
       "summary": "asCapable TRUE after 1 exchange, fewer than 2",
       "evidence": [
-        { "seconds": 2.0, "note": "link up" },
-        { "seconds": 2.0050105, "note": "after exchange 1: asCapable TRUE" }
-      ]
+        { "seconds": 2.200602, "note": "link up" },
+        { "seconds": 2.206204, "note": "after exchange 1: asCapable TRUE" }
+      ],
+      "capture": "captures/CORE-03.1.pcapng"
     }
   ]
 }
@@ -357,15 +688,13 @@ Every run writes `results.json` to `tslan-cert-results/`, or to the folder given
 
 `profiles_source` says which version of the profiles the run checked against. Evidence times are seconds from the start of each test.
 
-Planned: `report.html`, one file readable offline; `junit.xml` for CI; the run's captures; and, with `--certify`, the bundle you submit for certification ([Certify a device](#8-certify-a-device)).
-
 The command exits with status 0 when no test failed, 1 when at least one did, and 2 when it could not run.
 
 ## 8. Certify a device
 
 tsLAN certification is self-run, and it happens on GitHub. You run the tests yourself with a released version of tslan-cert and submit the result as a pull request to the certifications repository, [tslan-org/cert](https://github.com/tslan-org/cert). A workflow checks it, a tsLAN maintainer reviews it, and merging it lists your device. Because the profiles and the tool are both open, anyone can check your result and repeat the run.
 
-All of this is planned: the tool cannot make a certification run yet, and the certifications repository opens for submissions when the tool is complete.
+The tool can make a certification run and check its bundle today. The certifications repository opens for submissions when the tool covers the profiles, with its first release.
 
 ### Before you start
 
@@ -383,43 +712,53 @@ All of this is planned: the tool cannot make a certification run yet, and the ce
 2. **Run the full suite.**
 
    ```sh
-   tslan-cert run --certify --pics pics.toml
+   sudo tslan-cert run --certify --port enp5s0 --pics pics.toml --out tslan-cert-results/bundle
    ```
 
+   It needs a port with hardware time stamps, and a PICS that claims at least one profile, at the version this tool carries (`tslan-cert coverage` lists them). It runs every test that applies, so it takes no test names, `--quick`, `--sim`, `--fault` or `--avb-lite` (say AVB Lite in the PICS). It reads the device's entity ID, name and firmware version over ATDECC for the manifest, and warns when the firmware differs from the PICS. Without `--certify`, a run is a trial: its bundle is the same, but `verify` does not pass it.
+
    The run passes when no test ends FAIL, and no test of a "shall" requirement ends INCONCLUSIVE. WARN does not block certification.
-3. **Check the bundle.** The run writes a bundle, a folder in `tslan-cert-results/bundle`: the report, `results.json`, the PICS, the captures, `manifest.json` with the tool's version, the firmware version read from the device and a hash of each file, and `submission.toml`. Check it the way the certifications repository will:
+3. **Check the bundle.** The run writes a bundle, a folder in `tslan-cert-results/bundle`: the report, `results.json`, the PICS, the captures, and `manifest.json` with the tool's version, the firmware version read from the device and a hash of each file. Check it the way the certifications repository will:
 
    ```sh
    tslan-cert verify tslan-cert-results/bundle
    ```
 
-   `verify` checks that the tool is a release and every file matches its hash; that the evidence each result cites is in the captures, and the values a result rests on (intervals, turnaround times, link delays) come out the same when computed again from them; that the results cover every test of the profiles and roles the PICS claims; and that nothing blocks certification. It also refuses a bundle over 50 MB. Fix what it reports, and run again.
-4. **Fill in `submission.toml`.** The run fills it from the PICS and the device; check it, and add a contact:
+   `verify` runs seven checks and prints a line for each, then the verdict of each requirement:
+
+   - `manifest`: `manifest.json` reads.
+   - `hashes`: every file the manifest lists matches its hash, and no other file is there.
+   - `release`: the tool was a release, and the run was a `--certify` run on hardware time stamps.
+   - `coverage`: every test that applies to the PICS has a result, and every requirement of each claimed profile has a test or a stated reason why not.
+   - `verdicts`: no FAIL, and no INCONCLUSIVE for a "shall" requirement.
+   - `evidence`: each test's capture is there and fits the test's time, and where tslan-cert knows how, the values a result rests on (intervals, turnaround times) come out the same when computed again from the capture.
+   - `size`: the bundle is under 50 MB.
+
+   It exits with status 0 when every check passes, 1 when one fails, and 2 when the folder is not a bundle. `--json` prints the result as JSON, `--markdown` as a Markdown summary, and `--allow-unreleased` skips `release`, for trying a build of your own. Fix what it reports, and run again.
+4. **Write `submission.toml`.** It goes beside the bundle's files in the listing, and says who submits it and what it claims. The profiles and roles must be the ones the bundle's PICS claims, and the vendor, device and firmware name the listing's folders:
 
    ```toml
    vendor = "Example Audio"
-   device = "studio-mic"
+   device = "Studio Mic"
    firmware = "2.4.1"
-   tool = "tslan-cert 1.0.0"
    contact = "certification@example.com"
-
-   [[claims]]
-   profile = "avb_core"
-   version = "0.1"
+   profiles = [ { key = "avb_core", version = "0.9-draft" } ]
    roles = ["talker"]
+   lab = ""   # the lab that ran the tests, if one did
    ```
 
-5. **Open a pull request** that adds the bundle under `listings/<vendor>/<device>/<firmware>/`:
+5. **Open a pull request** that adds the bundle and `submission.toml` under `listings/<vendor>/<device>/<firmware>/`. The folder names are the vendor, the device and the firmware version from `submission.toml`, in lowercase, with each run of characters other than letters and digits made one hyphen: "Example Audio", "Studio Mic" and "2.4.1" give `listings/example-audio/studio-mic/2-4-1/`.
 
    ```sh
    gh repo fork tslan-org/cert --clone
    cd cert
-   git switch -c studio-mic-2.4.1
-   mkdir -p listings/example-audio/studio-mic/2.4.1
-   cp -r ../tslan-cert-results/bundle/. listings/example-audio/studio-mic/2.4.1/
-   git add listings/example-audio/studio-mic/2.4.1
+   git switch -c studio-mic-2-4-1
+   mkdir -p listings/example-audio/studio-mic/2-4-1
+   cp -r ../tslan-cert-results/bundle/. listings/example-audio/studio-mic/2-4-1/
+   cp ../submission.toml listings/example-audio/studio-mic/2-4-1/
+   git add listings/example-audio/studio-mic/2-4-1
    git commit -S -m "Add studio-mic 2.4.1"
-   git push -u origin studio-mic-2.4.1
+   git push -u origin studio-mic-2-4-1
    gh pr create --fill
    ```
 
@@ -441,7 +780,7 @@ All of this is planned: the tool cannot make a certification run yet, and the ce
 - **A new firmware version.** A listing covers one firmware version. List a new one with a new pull request and its own bundle; the older listing is then marked superseded. Whether a new version needs a full run, or only the tests its changes touch, is still to be set.
 - **A failure report.** Anyone who has your device can open an issue in the certifications repository with the "Report a failure" form and their own bundle, and the issue mentions you. When a maintainer reproduces the failure, or you agree with it, the listing is withdrawn until a fixed firmware is listed. A withdrawn listing stays on the site, marked, with the reason.
 - **Plugfests.** Re-tests at plugfests are added to the listing as re-test records.
-- **Withdrawing a listing yourself.** Open a pull request that sets `status = "withdrawn"` and a reason in the `status.toml` beside the bundle.
+- **Withdrawing a listing yourself.** Open a pull request that sets `state = "withdrawn"` and a reason in the `status.toml` beside the bundle. A maintainer adds `status.toml` when the listing is merged.
 
 ### Using a lab
 
@@ -449,7 +788,7 @@ A third-party lab may run the tests for you and open the pull request on your be
 
 ### Checking a listing
 
-Anyone can check any listing: clone the certifications repository and run `tslan-cert verify` on the listing's folder, or run the tests on a unit of the device you own.
+Anyone can check any listing: clone the certifications repository and run `tslan-cert verify` on the listing's folder, which checks the bundle and passes over `submission.toml` and `status.toml`, or run the tests on a unit of the device you own.
 
 ## 9. Command reference
 
@@ -461,14 +800,19 @@ Anyone can check any listing: clone the certifications repository and run `tslan
 | `tslan-cert run [TESTS]...` | `--port INTERFACE`: run on the device cabled to that port | Today |
 | | `--sim`: run against the simulated device | Today |
 | | `--fault NAME`: the fault the simulated device has (with `--sim`) | Today |
+| | `--pics FILE`: what the device is and does (see [the PICS](#5-describe-the-device-the-pics)) | Today |
 | | `--avb-lite`: the device implements the AVB Lite Profile | Today |
 | | `--out DIR`: where results go (default `tslan-cert-results`) | Today |
-| | `--quick`, `--pics FILE`, `--non-interactive`, `--certify` | Planned |
-| `tslan-cert sim-dut` | `--port INTERFACE`: plays the simulated device on that port, a device for trying tslan-cert; `--fault NAME` | Today |
-| `tslan-cert doctor` | | Planned |
-| `tslan-cert verify BUNDLE` | | Planned |
+| | `--quick`: only the tests that take under 15 s on a cable | Today |
+| | `--certify`: a certification run, on a port with hardware time stamps, with `--pics` | Today |
+| | `--non-interactive` | Planned |
+| `tslan-cert sim-dut` | `--port INTERFACE`: plays the simulated device on that port, a device for trying tslan-cert; `--pics FILE`; `--fault NAME` | Today |
+| `tslan-cert doctor` | `--port INTERFACE`, once for each port: checks the ports are ready for a run | Today |
+| `tslan-cert discover` | `--port INTERFACE` or `--sim`: watches the device and proposes its PICS; `--seconds N` (default 10); `--out FILE` (default `pics.toml`); `--force` | Today |
+| `tslan-cert verify BUNDLE` | `--json`, `--markdown`: the result as JSON or Markdown; `--allow-unreleased`: skips the release check | Today |
+| `tslan-cert analyze-wireless CAPTURE` | `--pics FILE` (required): an AVB Wireless device's PICS; `--wired FILE`: a capture of the access point's wired port, taken at the same time; `--out FILE`: the results as JSON | Today |
 
-`TESTS` are test IDs, such as `CORE-04.1`, or requirement IDs, such as `CORE-04`; with none, every test runs. `tslan-cert --help` and `tslan-cert run --help` list the options of the version you have.
+`TESTS` are test IDs, such as `CORE-04.1`, or requirement IDs, such as `CORE-04`; with none, every test runs. Until `run` takes several ports, a bridge's tests run with `cargo run -p tslan-cert-suites --example bridge_ports -- run --ports P0,P1,P2,P3 --pics FILE [TESTS]...` (see [Bridges](#what-the-tests-do-profile-by-profile)). `tslan-cert --help` and `tslan-cert run --help` list the options of the version you have.
 
 ## 10. Questions
 
