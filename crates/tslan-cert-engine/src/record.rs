@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 
-use crate::{Frame, Harness, HarnessError, MacAddress, Nanos, PortIndex, Received};
+use crate::{Frame, Harness, HarnessError, MacAddress, Nanos, OperatorTask, PortIndex, Received};
 
 /// Whether the tester sent a frame or received it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +137,10 @@ impl Harness for RecordingHarness<'_> {
 
     fn precise_time_stamps(&self) -> bool {
         self.inner.precise_time_stamps()
+    }
+
+    fn ask_operator(&mut self, task: OperatorTask) -> bool {
+        self.inner.ask_operator(task)
     }
 }
 

@@ -390,6 +390,7 @@ impl Shared {
                 restore_links_when_stopped()?;
                 let mut harness = tslan_cert_engine::port::PortHarness::open(&[interface])
                     .map_err(|error| format!("cannot test on {interface}: {error}"))?;
+                harness.set_operator(show_operator);
                 say!("the DUT cabled to {interface}");
                 say!("{}", harness.timing().describe());
                 let mut atdecc = tslan_cert_engine::atdecc::Atdecc::new(&harness);
@@ -420,6 +421,15 @@ impl Shared {
             }
             #[cfg(not(target_os = "linux"))]
             Target::Port(_) => Err("network ports need Linux for now".to_owned()),
+        }
+    }
+
+    /// Who answers what the tests ask of the operator.
+    fn operator(&self) -> &'static str {
+        match self {
+            Self::Sim(_) => "the simulated DUT plays the operator",
+            #[cfg(target_os = "linux")]
+            Self::Port(_) => "stay by the DUT, and answer each call from tslan-cert when asked",
         }
     }
 
@@ -554,7 +564,7 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
         format!(", {} that apply to the DUT", applying.len())
     };
     say!(
-        "{}{apply}, about {cable_seconds} s on a cable{}\n",
+        "{}{apply}, about {cable_seconds} s on a cable{}",
         plural(cases.len(), "test", "tests"),
         if options.certify {
             ", for certification"
@@ -562,6 +572,25 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
             ""
         }
     );
+    let operator: Vec<&str> = applying
+        .iter()
+        .filter(|case| tslan_cert_suites::operator_task(case, pics).is_some())
+        .map(|case| case.id)
+        .collect();
+    if !operator.is_empty() {
+        say!(
+            "warning: {} an operator at the DUT ({}), as the DUT does not answer tslan-cert's \
+             calls without a person: {}",
+            if operator.len() == 1 {
+                "1 test needs"
+            } else {
+                "these tests need"
+            },
+            operator.join(", "),
+            shared.operator()
+        );
+    }
+    say!();
 
     let mut report = RunReport::new(dut.description, time_stamps, options.certify);
     report.dut_identity = dut.identity;
@@ -646,6 +675,19 @@ fn verify(
     };
     say!("{}", text.trim_end());
     Ok(ExitCode::from(verification.exit_code()))
+}
+
+/// Shows the operator what a test asks of them, ringing the terminal's
+/// bell when the output is one.
+#[cfg(target_os = "linux")]
+fn show_operator(task: tslan_cert_engine::OperatorTask) {
+    use std::io::IsTerminal as _;
+    let bell = if std::io::stdout().is_terminal() {
+        "\x07"
+    } else {
+        ""
+    };
+    say!("{bell}operator: {}, now", task.instruction());
 }
 
 fn fault(name: Option<&str>) -> Result<Option<Fault>, String> {

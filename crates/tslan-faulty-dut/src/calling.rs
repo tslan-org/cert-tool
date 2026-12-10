@@ -8,8 +8,9 @@
 //! application sends CALL_RINGING, then CALL_ALIVE every 2 s; it previews
 //! a call whose ring permits it when its PICS says it previews the
 //! tester's calls, and otherwise answers without a person when its PICS
-//! says it does so. It keeps the timers of §4.1 and the limits on ringing
-//! of §4.3.
+//! says it does so. When it does not, it plays the operator too: asked to
+//! answer, it answers the call that rings, as a person would. It keeps
+//! the timers of §4.1 and the limits on ringing of §4.3.
 
 use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, Acmpdu};
 use ::atdecc::call::{CallMessageType, CallStatus, CallStream, CallStreams};
@@ -26,7 +27,7 @@ use tslan_cert_engine::calling_streams::{CVF_HEADER_LEN, mjpeg_pdu};
 use tslan_cert_engine::pics::{CallingPics, Pics, ProfileClaim, Role, SrClass, StreamPortPics};
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::srp::{AAF_HEADER_LEN, AafLayout, aaf_pdu};
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND};
+use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, OperatorTask, SECOND};
 
 use crate::atdecc::ETHERTYPE;
 use crate::streams::{Binding, PayloadBuilder, StreamPayload, TalkerFrame};
@@ -289,9 +290,18 @@ fn hex(format: StreamFormat) -> String {
     format!("{:#018x}", format.0)
 }
 
+/// The same call endpoint, but one whose calls a person answers: the
+/// operator answers tslan-cert's.
+pub fn person_answered_pics() -> Pics {
+    let mut pics = call_endpoint_pics();
+    pics.device.name = "simulated call endpoint a person answers".to_owned();
+    pics.calling.auto_answer = false;
+    pics
+}
+
 /// The kinds of simulated DUT the call tests run on.
 pub(crate) fn sample_pics() -> Vec<Pics> {
-    vec![call_endpoint_pics()]
+    vec![call_endpoint_pics(), person_answered_pics()]
 }
 
 /// The call sound and picture outputs it states, apart from its other
@@ -314,6 +324,9 @@ const SLOW_RING_ANSWER: Nanos = 700 * MILLISECOND;
 /// without a person once it has the caller's streams.
 const SHOW_RING: Nanos = 200 * MILLISECOND;
 const AUTO_ANSWER_AFTER: Nanos = 500 * MILLISECOND;
+
+/// How long the operator takes to answer a call that rings, once asked.
+const PERSON_ANSWERS_AFTER: Nanos = 2 * SECOND;
 
 /// Where a call stands, as the callee sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,8 +359,23 @@ struct Call {
     last_heard: Nanos,
     next_alive: Option<Nanos>,
     accept_at: Option<Nanos>,
+    /// When the operator was asked to answer it.
+    operator_asked: Option<Nanos>,
     /// The caller took its CALL_PREVIEW: it sees and hears the caller.
     previewing: bool,
+}
+
+impl Call {
+    /// Has the operator answer the call once it rings, if they were
+    /// asked to.
+    fn person_answers(&mut self, now: Nanos) {
+        if let Some(asked) = self.operator_asked
+            && self.phase == Phase::Rung
+            && self.accept_at.is_none()
+        {
+            self.accept_at = Some((asked + PERSON_ANSWERS_AFTER).max(now));
+        }
+    }
 }
 
 /// A command of the DUT's own, waiting for its response.
@@ -852,6 +880,7 @@ impl FaultyDut {
                 last_heard: now,
                 next_alive: None,
                 accept_at: None,
+                operator_asked: None,
                 previewing: false,
             });
         }
@@ -920,6 +949,7 @@ impl FaultyDut {
                     if auto_answer {
                         call.accept_at = Some(now + AUTO_ANSWER_AFTER);
                     }
+                    call.person_answers(now);
                 }
             }
             PREVIEW => {
@@ -930,6 +960,7 @@ impl FaultyDut {
                 if auto_answer && call.ring_flags & ring_flags::PREVIEW_OK == 0 {
                     call.accept_at = Some(now + AUTO_ANSWER_AFTER);
                 }
+                call.person_answers(now);
             }
             CallMessageType::ACCEPT if refused => self.end_call(call_id),
             CallMessageType::ACCEPT => call.phase = Phase::InCall,
@@ -940,6 +971,27 @@ impl FaultyDut {
 
     /// Sees every frame the DUT receives, for the responses to the
     /// application's own commands.
+    /// The operator was asked to answer the call that rings: the latest
+    /// one not yet answered. Whether there is a call side to ask.
+    pub(crate) fn ask_calling_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
+        let Some(side) = self.calling.as_mut() else {
+            return false;
+        };
+        match task {
+            OperatorTask::AnswerCall => {
+                let waiting = side.calls.iter_mut().rev().find(|call| {
+                    !matches!(call.phase, Phase::Accepting | Phase::InCall)
+                        && call.operator_asked.is_none()
+                });
+                if let Some(call) = waiting {
+                    call.operator_asked = Some(now);
+                    call.person_answers(now);
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn handle_calling_frame(
         &mut self,
         now: Nanos,

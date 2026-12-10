@@ -651,6 +651,12 @@ impl CallPeer {
         });
     }
 
+    /// Stops sending CALL_ALIVE, and goes on with its own commands still
+    /// waiting for their responses.
+    pub fn stop_keep_alive(&mut self) {
+        self.alive = None;
+    }
+
     /// Stops sending CALL_ALIVE, and drops its own commands still waiting
     /// to be sent again.
     pub fn fall_silent(&mut self) {

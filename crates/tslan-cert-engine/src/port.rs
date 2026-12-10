@@ -30,7 +30,9 @@ use raw_ether::stamped::{self, StampedSocket};
 
 use crate::atdecc;
 use crate::sim::{Emission, SimDevice};
-use crate::{Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, PortIndex, Received};
+use crate::{
+    Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, OperatorTask, PortIndex, Received,
+};
 
 /// The ethertypes a port receives, and the multicast groups the port
 /// joins for each.
@@ -112,6 +114,9 @@ pub struct PortHarness {
     unstamped: u64,
     buffer: Vec<u8>,
     given_back: VecDeque<(PortIndex, Received)>,
+    /// Shows the operator what a test asks of them, when someone is there
+    /// to ask.
+    operator: Option<Box<dyn FnMut(OperatorTask) + Send>>,
 }
 
 fn io_error(context: impl std::fmt::Display, error: io::Error) -> HarnessError {
@@ -299,6 +304,7 @@ impl PortHarness {
             unstamped: 0,
             buffer: vec![0; SNAP as usize],
             given_back: VecDeque::new(),
+            operator: None,
         };
         harness.system_offset = harness.read_system_offset();
         Ok(harness)
@@ -447,6 +453,12 @@ impl PortHarness {
                 device.handle_frame(received.time, port, &received.frame, &mut out);
             }
         }
+    }
+
+    /// Has `operator` show the operator what a test asks of them at the
+    /// DUT. Without one, a test that needs the operator finds no one.
+    pub fn set_operator(&mut self, operator: impl FnMut(OperatorTask) + Send + 'static) {
+        self.operator = Some(Box::new(operator));
     }
 
     /// How the tester times frames.
@@ -605,6 +617,16 @@ impl Harness for PortHarness {
 
     fn precise_time_stamps(&self) -> bool {
         matches!(self.timing, Timing::Hardware { .. })
+    }
+
+    fn ask_operator(&mut self, task: OperatorTask) -> bool {
+        match self.operator.as_mut() {
+            Some(operator) => {
+                operator(task);
+                true
+            }
+            None => false,
+        }
     }
 
     fn port_count(&self) -> usize {

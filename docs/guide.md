@@ -451,7 +451,7 @@ A call endpoint has the roles `call-endpoint` and `call-entity`:
 [calling]
 protocol_version = 3
 pictures = true                   # it sends or shows pictures in calls
-auto_answer = true                # it answers tslan-cert's calls without a person
+auto_answer = true                # it answers tslan-cert's calls without a person; if not, you answer them
 class_a = true                    # it can send and receive its call streams in Class A
 preview = true                    # it supports call preview
 previews_tester = true            # it previews tslan-cert's calls that permit it, and rings for them
@@ -563,7 +563,7 @@ To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests
 
 **Voice Assistant.** The voice stream tests, VA-07.1, VA-08.1 and VA-11.1, have the device stream its capture output to tslan-cert, set its capture format with SET_STREAM_FORMAT, and put it back after. During VA-07.1, speak near the device: in silence the voice activity byte is zero, and the test ends INCONCLUSIVE. VA-11.1 closes the gates, restarts the device with REBOOT, checks that they are open after, and leaves them as it found them. To test an assistant, tslan-cert plays a voice endpoint and watches how the assistant registers and polls.
 
-**AV Calling.** tslan-cert calls a call endpoint as "tslan-cert". Set the device to answer those calls without a person (`auto_answer`): the call stream tests learn its call outputs from one call and listen to them in the next. For CALL-31.1, set it to preview calls that permit it and ring for them (`previews_tester`); tslan-cert cancels each previewed call itself, so no one needs to answer. Each test ends the calls it makes and withdraws what it declares.
+**AV Calling.** tslan-cert calls a call endpoint as "tslan-cert". A device set to answer those calls without a person (`auto_answer`) runs the tests alone. Otherwise up to ten tests need you at the device, and `run` warns which before the first test starts. When a call rings, tslan-cert prints `operator: answer the call from tslan-cert that rings on the DUT, now`: answer it on the device within 30 s, or the test ends INCONCLUSIVE. Answer only when asked, since some tests let a call ring on purpose. The call stream tests learn the call outputs from one call and listen to them in the next, so they ask twice. CALL-19.1, which checks AUTO_ANSWERED, runs only on a device that answers alone. For CALL-31.1, set the device to preview calls that permit it and ring for them (`previews_tester`); tslan-cert cancels each previewed call itself. Each test ends the calls it makes and withdraws what it declares.
 
 **AVB Lite.** Each test makes the device fall back by itself: it cycles the link and sends the beacon with the device's first frame, then every 3 s. The device needs no setup, but it must be cabled straight to the test port, with no AVB bridge between. LITE-03.1 and the correction step of LITE-01.1 need hardware time stamps. LITE-04.1 plays several listeners from their own addresses, which a port cannot do yet, so on a port it ends INCONCLUSIVE. A device that never falls back fails LITE-05.1, and the other Lite tests end INCONCLUSIVE and point to it. LITE-06 (autonegotiation) and LITE-08 (presentation time at the media output) are not tested.
 

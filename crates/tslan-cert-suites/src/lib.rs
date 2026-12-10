@@ -209,6 +209,12 @@ pub fn all() -> Vec<&'static TestCase> {
     all
 }
 
+/// What a test asks the operator to do at the DUT, if anything. A
+/// profile's module whose tests need the operator answers here.
+pub fn operator_task(case: &TestCase, pics: &Pics) -> Option<tslan_cert_engine::OperatorTask> {
+    calling::operator_task(case.id, pics)
+}
+
 /// Every requirement covered without a test. A profile's module adds its
 /// `UNTESTED` here.
 pub fn untested() -> Vec<&'static UntestedRequirement> {

@@ -9,6 +9,11 @@
 //! the caller states, listens to the outputs the DUT states, and sees
 //! the DUT's Listener declarations. What the DUT does as a caller is not
 //! tested here: tslan-cert has no way to make the DUT call it.
+//!
+//! A DUT that answers tslan-cert's calls without a person answers them
+//! alone. For one that does not, the tests that need an answered call ask
+//! the operator to answer it ([`OPERATOR_TESTS`]), and wait as long as a
+//! call may ring.
 
 use atdecc::acmp::AcmpMessageType;
 use atdecc::call::{CallMessageType, CallStatus, CallStream, CallStreams};
@@ -19,8 +24,8 @@ use tslan_cert_engine::calling::StreamSide;
 use tslan_cert_engine::calling::{
     ALIVE_EVERY, CALLER, CallEvent, CallFrame, CallPeer, Command, MJPEG_720P, PREVIEW, RETRY_AFTER,
     RING_GAP_PER_CONTROLLER, SECOND_CALLER, SILENCE, SOUND_CLASS_A, SOUND_CLASS_B, SideStreams,
-    TESTER_ENTITY, TESTER_VERSION, TRIES, UNREACHABLE, accept_flags, advertise_entity, call_id,
-    discover, message_name, probe_flags, read_name, ring_data, ring_flags, status_name,
+    TESTER_ENTITY, TESTER_VERSION, TRIES, UNANSWERED, UNREACHABLE, accept_flags, advertise_entity,
+    call_id, discover, message_name, probe_flags, read_name, ring_data, ring_flags, status_name,
     stream_classes,
 };
 use tslan_cert_engine::calling_streams::{add_call_streams, carries_picture};
@@ -32,7 +37,8 @@ use tslan_cert_engine::srp::{
 use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::voice_streams::{carries_sound, listen_to_output, stop_listening};
 use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, milliseconds,
+    Evidence, Harness, HarnessError, MILLISECOND, Nanos, OperatorTask, Outcome, SECOND,
+    milliseconds,
 };
 
 use crate::voice::{Stop, find_entity, finish, note};
@@ -101,7 +107,7 @@ pub static TESTS: [TestCase; 24] = [
             a DUT that sends or shows pictures, that a STREAM_INPUT takes MJPEG.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
-        applies: auto_answering_callees,
+        applies: callees,
         ports: 1,
         run: call_streams_exist,
     },
@@ -163,11 +169,11 @@ pub static TESTS: [TestCase; 24] = [
         id: "CALL-11.1",
         requirement: "CALL-11",
         title: "Streams stated in CALL_ACCEPT",
-        purpose: "Rings the DUT, which answers tslan-cert's calls without a person, and checks \
-            that its CALL_ACCEPT states its streams: an entity, and its sound output.",
+        purpose: "Rings the DUT and, once it answers, checks that its CALL_ACCEPT states its \
+            streams: an entity, and its sound output.",
         observes: Observes::Wire,
         duration_seconds: 4,
-        applies: auto_answering,
+        applies: version_3_callees,
         ports: 1,
         run: accept_streams,
     },
@@ -201,10 +207,9 @@ pub static TESTS: [TestCase; 24] = [
         id: "CALL-14.1",
         requirement: "CALL-14",
         title: "A refused call ends",
-        purpose: "Rings the DUT twice: refuses its CALL_RINGING in the first call and its \
-            CALL_ALIVE in the second, and, if it answers without a person, rings it a third \
-            time and refuses its CALL_ACCEPT; checks that the DUT sends nothing more in a call \
-            after the refusal.",
+        purpose: "Rings the DUT three times: refuses its CALL_RINGING in the first call, its \
+            CALL_ALIVE in the second and, once it answers, its CALL_ACCEPT in the third; checks \
+            that the DUT sends nothing more in a call after the refusal.",
         observes: Observes::Wire,
         duration_seconds: 22,
         applies: callees,
@@ -260,7 +265,7 @@ pub static TESTS: [TestCase; 24] = [
             picture output.",
         observes: Observes::Wire,
         duration_seconds: 4,
-        applies: auto_answering_with_pictures,
+        applies: version_3_picture_callees,
         ports: 1,
         run: sound_alone,
     },
@@ -285,7 +290,7 @@ pub static TESTS: [TestCase; 24] = [
             format and class, or falls back to the shared Class B format.",
         observes: Observes::Wire,
         duration_seconds: 12,
-        applies: auto_answering,
+        applies: version_3_callees,
         ports: 1,
         run: matching_formats,
     },
@@ -438,24 +443,15 @@ pub fn auto_answering(pics: &Pics) -> Option<&'static str> {
     })
 }
 
-/// The same, for those that send or show pictures.
-pub fn auto_answering_with_pictures(pics: &Pics) -> Option<&'static str> {
-    auto_answering(pics)
+/// A test for callees of protocol version 3 that send or show pictures.
+pub fn version_3_picture_callees(pics: &Pics) -> Option<&'static str> {
+    version_3_callees(pics)
         .or_else(|| (!pics.calling.pictures).then_some("the DUT takes calls with sound alone"))
 }
 
-/// A test for callees that answer tslan-cert's calls without a person,
-/// in any protocol version.
-pub fn auto_answering_callees(pics: &Pics) -> Option<&'static str> {
-    callees(pics).or_else(|| {
-        (!pics.calling.auto_answer)
-            .then_some("the DUT does not answer tslan-cert's calls without a person")
-    })
-}
-
-/// The same, for those whose streams the tester can have it send.
+/// A test for callees whose streams the tester can have them send.
 pub fn call_stream_callees(pics: &Pics) -> Option<&'static str> {
-    auto_answering_callees(pics).or_else(|| {
+    callees(pics).or_else(|| {
         pics.streams.statically_provisioned.then_some(
             "the DUT's streams are statically provisioned, so the tester cannot listen to its \
              call outputs",
@@ -493,6 +489,28 @@ const CALLER_NAME: &str = "tslan-cert";
 /// How long a callee that answers without a person has to answer.
 const ACCEPT_WAIT: Nanos = 10 * SECOND;
 
+/// The tests that need an answered call, for which the operator answers
+/// on a DUT that does not answer tslan-cert's calls alone.
+pub const OPERATOR_TESTS: &[&str] = &[
+    "CALL-01.1",
+    "CALL-02.1",
+    "CALL-03.1",
+    "CALL-11.1",
+    "CALL-14.1",
+    "CALL-15.1",
+    "CALL-17.1",
+    "CALL-18.1",
+    "CALL-20.1",
+    "CALL-31.1",
+];
+
+/// What the operator is asked to do in test `test` on the DUT, if
+/// anything.
+pub fn operator_task(test: &str, pics: &Pics) -> Option<OperatorTask> {
+    (!pics.calling.auto_answer && OPERATOR_TESTS.contains(&test))
+        .then_some(OperatorTask::AnswerCall)
+}
+
 /// A call the DUT took, and its first CALL_RINGING.
 struct Rung {
     call_id: u64,
@@ -520,15 +538,18 @@ struct Caller {
     entity: Entity,
     peer: CallPeer,
     evidence: Vec<Evidence>,
+    /// A person answers the DUT's calls, so the operator is asked to.
+    person_answers: bool,
 }
 
 impl Caller {
-    fn find(harness: &mut dyn Harness) -> Result<Self, Stop> {
+    fn find(harness: &mut dyn Harness, pics: &Pics) -> Result<Self, Stop> {
         let entity = find_entity(harness)?;
         Ok(Self {
             entity,
             peer: CallPeer::new(0, CALLER),
             evidence: vec![note(harness.now(), format!("call entity: {entity}"))],
+            person_answers: !pics.calling.auto_answer,
         })
     }
 
@@ -638,21 +659,47 @@ impl Caller {
         Ok(Rung { call_id, ringing })
     }
 
-    /// The DUT's CALL_ACCEPT for the call, and the streams it states.
+    /// The DUT's CALL_ACCEPT for the call, and the streams it states. A
+    /// DUT that answers alone has [`ACCEPT_WAIT`]; for one that does not,
+    /// the operator is asked to answer, and the caller keeps the call
+    /// alive while it may ring.
     fn accept(
         &mut self,
         harness: &mut dyn Harness,
         rung: &Rung,
     ) -> Result<(CallFrame, Option<SideStreams>), Stop> {
-        let deadline = harness.now() + ACCEPT_WAIT;
-        let Some(accept) =
-            self.wait_for(harness, deadline, CallMessageType::ACCEPT, rung.call_id)?
-        else {
-            return Err(self.inconclusive(format!(
-                "the DUT did not answer the call within {} s, though its PICS says it answers \
-                 tslan-cert's calls without a person",
-                ACCEPT_WAIT / SECOND
-            )));
+        let wait = if self.person_answers {
+            if !harness.ask_operator(OperatorTask::AnswerCall) {
+                return Err(self.inconclusive(
+                    "a person answers the DUT's calls, as its PICS says, and there is no \
+                     operator to answer this one",
+                ));
+            }
+            self.evidence
+                .push(note(harness.now(), "asks the operator to answer the call"));
+            let target = rung.ringing.header.controller_entity_id;
+            self.peer
+                .keep_alive(harness, rung.call_id, target, rung.ringing.source);
+            UNANSWERED
+        } else {
+            ACCEPT_WAIT
+        };
+        let deadline = harness.now() + wait;
+        let accept = self.wait_for(harness, deadline, CallMessageType::ACCEPT, rung.call_id);
+        self.peer.stop_keep_alive();
+        let Some(accept) = accept? else {
+            return Err(self.inconclusive(if self.person_answers {
+                format!(
+                    "the call was not answered within {} s of asking the operator",
+                    wait / SECOND
+                )
+            } else {
+                format!(
+                    "the DUT did not answer the call within {} s, though its PICS says it \
+                     answers tslan-cert's calls without a person",
+                    wait / SECOND
+                )
+            }));
         };
         self.evidence.push(note(accept.time, accept.describe()));
         let streams = SideStreams::decode(&accept.data);
@@ -699,9 +746,9 @@ pub fn common_problem(
     None
 }
 
-fn versions(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn versions(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let unknown = [0xa5; 6];
         let checks: [(u16, &[u8], &str); 3] = [
             (1, &[], "version 1"),
@@ -774,10 +821,10 @@ pub fn retry_problem(times: &[Nanos]) -> Option<String> {
     })
 }
 
-fn retries(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn retries(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const WATCH: Nanos = 4 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         caller.peer.policy.answer = false;
         let rung = caller.call(harness, 0x0010, 0)?;
         let deadline = rung.ringing.time + WATCH;
@@ -819,9 +866,9 @@ pub fn accept_streams_problem(streams: Option<&SideStreams>) -> Option<String> {
     None
 }
 
-fn accept_streams(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn accept_streams(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let rung = caller.call(harness, 0x0011, 0)?;
         let (_, streams) = caller.accept(harness, &rung)?;
         caller.end(harness, &rung, CallMessageType::HANG_UP)?;
@@ -843,10 +890,10 @@ fn accept_streams(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Ha
     })())
 }
 
-fn addressing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn addressing(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const WATCH: Nanos = 3 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let rung = caller.call(harness, 0x0012, 0)?;
         let deadline = rung.ringing.time + WATCH;
         caller.run(harness, deadline)?;
@@ -925,15 +972,12 @@ pub fn alive_problem(ringing: Nanos, alives: &[Nanos]) -> Option<String> {
     })
 }
 
-fn keep_alive_and_silence(
-    harness: &mut dyn Harness,
-    _pics: &Pics,
-) -> Result<Outcome, HarnessError> {
+fn keep_alive_and_silence(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const ALIVE_WATCH: Nanos = 7 * SECOND;
     const GRACE: Nanos = 2 * SECOND;
     const AFTER: Nanos = 4 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let rung = caller.call(harness, 0x0013, 0)?;
         let (target, destination) = (
             rung.ringing.header.controller_entity_id,
@@ -1010,7 +1054,7 @@ fn refusals(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessEr
     const WATCH: Nanos = 4 * SECOND;
     let refusal = CallStatus::NOT_IMPLEMENTED.0;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         // The first call: CALL_RINGING refused.
         caller.peer.policy.ringing = refusal;
         let first = caller.call(harness, 0x0014, 0)?;
@@ -1057,12 +1101,7 @@ fn refusals(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessEr
                 message_name(frame.message)
             )));
         }
-        if !pics.calling.auto_answer {
-            return caller.pass(
-                "ended the call when its CALL_RINGING was refused, and when its CALL_ALIVE was",
-            );
-        }
-        // The third call, for a DUT that answers alone: CALL_ACCEPT refused.
+        // The third call: CALL_ACCEPT refused.
         caller.peer.policy.alive = CallStatus::SUCCESS.0;
         caller.peer.policy.accept = refusal;
         let third = caller.call(harness, 0x0017, 0)?;
@@ -1088,10 +1127,10 @@ fn refusals(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessEr
     })())
 }
 
-fn unknown_calls(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn unknown_calls(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const CANCEL_WAIT: Nanos = 2 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         // A call first, to learn the call application's controller.
         let rung = caller.call(harness, 0x0016, 0)?;
         caller.end(harness, &rung, CallMessageType::CANCEL)?;
@@ -1144,9 +1183,9 @@ fn unknown_calls(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Har
     })())
 }
 
-fn sound_alone(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn sound_alone(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         caller.peer.policy.streams.streams.video = None;
         let rung = caller.call(harness, 0x0018, ring_flags::AUDIO_ONLY)?;
         let (_, streams) = caller.accept(harness, &rung)?;
@@ -1164,9 +1203,9 @@ fn sound_alone(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harne
     })())
 }
 
-fn auto_answered(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn auto_answered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let rung = caller.call(harness, 0x0019, 0)?;
         let (_, streams) = caller.accept(harness, &rung)?;
         caller.end(harness, &rung, CallMessageType::HANG_UP)?;
@@ -1256,7 +1295,7 @@ pub fn matching_problem(
 
 fn matching_formats(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let class_a = match caller.probe(harness, TESTER_VERSION, &[])? {
             Some(response) if response.status() == CallStatus::SUCCESS.0 => response
                 .data
@@ -1321,12 +1360,12 @@ pub const UNPROBED_ENTITY: EntityId = EntityId(0x0274_736c_ca11_00b0);
 
 fn probes_vendor_unique_only(
     harness: &mut dyn Harness,
-    _pics: &Pics,
+    pics: &Pics,
 ) -> Result<Outcome, HarnessError> {
     const WATCH: Nanos = 12 * SECOND;
     const ADVERTISE_EVERY: Nanos = 2 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let end = harness.now() + WATCH;
         let mut index = 0;
         while harness.now() < end {
@@ -1376,11 +1415,11 @@ fn probes_vendor_unique_only(
 
 fn vendor_unique_capability(
     harness: &mut dyn Harness,
-    _pics: &Pics,
+    pics: &Pics,
 ) -> Result<Outcome, HarnessError> {
     const WAIT: Nanos = 2 * SECOND;
     finish((|| {
-        let caller = Caller::find(harness)?;
+        let caller = Caller::find(harness, pics)?;
         let advertisements = discover(harness, 0, WAIT)?;
         let Some(advertisement) = advertisements
             .iter()
@@ -1456,7 +1495,7 @@ pub fn probe_problem(version: u16, data: &[u8], pics: &Pics) -> Option<String> {
 
 fn probe(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let Some(response) = caller.probe(harness, TESTER_VERSION, &[])? else {
             return Err(caller.fail("the DUT did not answer CALL_PROBE"));
         };
@@ -1478,10 +1517,10 @@ fn probe(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError
     })())
 }
 
-fn ring_answered(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn ring_answered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const ANSWER_WITHIN: Nanos = RETRY_AFTER;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let mut call = call_id(harness.now(), 0x0024);
         let mut answered = None;
         for attempt in 0..2 {
@@ -1555,11 +1594,11 @@ fn ring_answered(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Har
     })())
 }
 
-fn repeated_ring(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn repeated_ring(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const AGAIN_AFTER: Nanos = SECOND;
     const WATCH: Nanos = 3 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let rung = caller.call(harness, 0x0025, 0)?;
         caller.run(harness, rung.ringing.time + AGAIN_AFTER)?;
         let again_at = harness.now();
@@ -1644,11 +1683,11 @@ fn limited_rings() -> [LimitedRing; 6] {
     ]
 }
 
-fn ring_limits(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn ring_limits(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const SETTLE: Nanos = 2_500 * MILLISECOND;
     const ANSWER_WAIT: Nanos = 2 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let settled = harness.now() + SETTLE;
         caller.run(harness, settled)?;
         let start = harness.now();
@@ -1724,9 +1763,9 @@ fn ring_limits(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harne
     })())
 }
 
-fn preview_flag(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn preview_flag(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let Some(response) = caller.probe(harness, TESTER_VERSION, &[])? else {
             return Err(caller.inconclusive("the DUT did not answer CALL_PROBE"));
         };
@@ -1756,7 +1795,7 @@ fn preview_flag(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harn
 fn preview_permission(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     const WATCH: Nanos = 4 * SECOND;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         // A call that permits a preview: one may come, in its place.
         let permitted = caller.call(harness, 0x0028, ring_flags::PREVIEW_OK)?;
         caller.run(harness, permitted.ringing.time + WATCH)?;
@@ -1901,7 +1940,7 @@ impl Caller {
     /// A caller with a stream neighbor beside it on its port: the stream
     /// ID of the sound it states.
     fn with_streams(harness: &mut dyn Harness, pics: &Pics) -> Result<(Self, u64), Stop> {
-        let mut caller = Self::find(harness)?;
+        let mut caller = Self::find(harness, pics)?;
         let stream_id = add_call_streams(&mut caller.peer, harness, pics);
         Ok((caller, stream_id))
     }
@@ -2103,7 +2142,7 @@ fn call_streams_exist(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
     /// The most STREAM_INPUTs the test reads.
     const MOST_INPUTS: u16 = 32;
     finish((|| {
-        let mut caller = Caller::find(harness)?;
+        let mut caller = Caller::find(harness, pics)?;
         let outputs = caller.stated_outputs(harness, 0x0101)?;
         let mut atdecc = Atdecc::new(harness);
         let stated = [

@@ -36,6 +36,22 @@ impl fmt::Display for HarnessError {
 
 impl std::error::Error for HarnessError {}
 
+/// Something a test asks the operator to do at the DUT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorTask {
+    /// Answer the call from tslan-cert that rings on the DUT.
+    AnswerCall,
+}
+
+impl OperatorTask {
+    /// What the operator is asked to do, as tslan-cert prints it.
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Self::AnswerCall => "answer the call from tslan-cert that rings on the DUT",
+        }
+    }
+}
+
 /// The tester's ports and what can be read of the DUT.
 ///
 /// Times are on the tester's clock, which runs at a steady rate for the
@@ -78,5 +94,13 @@ pub trait Harness {
     /// on software time stamps, such as a veth, says no.
     fn precise_time_stamps(&self) -> bool {
         true
+    }
+
+    /// Asks the operator to do `task` at the DUT, and goes on at once:
+    /// the test sees on the wire whether it was done. `false` when there
+    /// is no one to ask.
+    fn ask_operator(&mut self, task: OperatorTask) -> bool {
+        let _ = task;
+        false
     }
 }

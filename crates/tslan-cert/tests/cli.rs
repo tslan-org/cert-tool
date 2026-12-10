@@ -88,6 +88,67 @@ fn verify_exits_2_for_what_is_not_a_bundle() {
 }
 
 #[test]
+fn run_warns_first_of_the_tests_that_need_an_operator() {
+    let directory = folder("operator");
+    std::fs::create_dir_all(&directory).unwrap();
+    let pics = directory.join("person-answers.toml");
+    std::fs::write(
+        &pics,
+        tslan_faulty_dut::person_answered_pics().to_toml().unwrap(),
+    )
+    .unwrap();
+    let out = directory.join("bundle");
+    let run = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&out),
+        "CALL-11.1",
+        "CALL-24.1",
+        "CALL-14.1",
+    ]);
+    let output = text(&run);
+    assert_eq!(run.status.code(), Some(0), "{output}");
+    let lines: Vec<&str> = output.lines().collect();
+    let plan = lines
+        .iter()
+        .position(|line| line.starts_with("3 tests"))
+        .unwrap();
+    assert_eq!(
+        lines[plan + 1],
+        "warning: these tests need an operator at the DUT (CALL-11.1, CALL-14.1), as the DUT \
+         does not answer tslan-cert's calls without a person: the simulated DUT plays the \
+         operator"
+    );
+    assert_eq!(lines[plan + 2], "");
+    assert!(lines[plan + 3].starts_with("CALL-11.1 "), "{output}");
+
+    let one = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&out),
+        "CALL-18.1",
+    ]);
+    assert!(
+        text(&one).contains("warning: 1 test needs an operator at the DUT (CALL-18.1)"),
+        "{}",
+        text(&one)
+    );
+
+    let alone = tslan_cert(&["run", "--sim", "--out", path(&out), "CALL-11.1"]);
+    assert!(
+        !text(&alone).contains("an operator at the DUT"),
+        "{}",
+        text(&alone)
+    );
+}
+
+#[test]
 fn quick_runs_only_the_short_tests() {
     let directory = folder("quick");
     let run = tslan_cert(&["run", "--sim", "--quick", "--out", path(&directory)]);

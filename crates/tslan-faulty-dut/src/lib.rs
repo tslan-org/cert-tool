@@ -50,7 +50,7 @@ mod voice;
 mod wireless;
 
 pub use crate::bridge::{BridgeFault, FaultyBridge};
-pub use crate::calling::CallFault;
+pub use crate::calling::{CallFault, person_answered_pics};
 pub use crate::domain1::Domain1Fault;
 pub use crate::gptp::GptpFault;
 pub use crate::lite::LiteFault;
@@ -65,7 +65,7 @@ pub use crate::wireless::WirelessFault;
 use crate::gptp::GptpPort;
 use tslan_cert_engine::pics::Pics;
 use tslan_cert_engine::sim::{Emission, SimDevice};
-use tslan_cert_engine::{Frame, MacAddress, Nanos, PortIndex, SECOND};
+use tslan_cert_engine::{Frame, MacAddress, Nanos, OperatorTask, PortIndex, SECOND};
 
 /// One requirement broken on purpose. Each protocol module has a kind of
 /// fault of its own, which is one variant here.
@@ -402,5 +402,9 @@ impl SimDevice for FaultyDut {
         self.set_domain1_link(now, _port, up);
         self.set_srp_link(now, up);
         self.set_lite_link(now, up);
+    }
+
+    fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
+        self.ask_calling_operator(now, task)
     }
 }

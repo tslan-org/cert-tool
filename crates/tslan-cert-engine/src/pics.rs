@@ -191,8 +191,9 @@ pub struct CallingPics {
     pub protocol_version: u16,
     /// It sends or shows pictures in calls.
     pub pictures: bool,
-    /// It answers tslan-cert's calls without a person (AUTO_ANSWER), so
-    /// the tests that need an answered call can run.
+    /// It answers tslan-cert's calls without a person (AUTO_ANSWER).
+    /// Without it, the tests that need an answered call ask the operator
+    /// to answer.
     pub auto_answer: bool,
     /// It can send and receive its call streams in Class A.
     pub class_a: bool,

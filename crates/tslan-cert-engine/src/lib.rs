@@ -62,7 +62,7 @@ pub mod wireless_air_wired;
 pub mod wireless_capture;
 
 pub use frame::{Frame, MacAddress, Received};
-pub use harness::{Harness, HarnessError, PortIndex};
+pub use harness::{Harness, HarnessError, OperatorTask, PortIndex};
 pub use pics::{Pics, Role, SrClass};
 pub use verdict::{Evidence, Outcome, Verdict};
 

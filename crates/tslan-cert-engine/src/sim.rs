@@ -12,7 +12,8 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
 use crate::{
-    Frame, Harness, HarnessError, MICROSECOND, MacAddress, Nanos, PortIndex, Received, SECOND,
+    Frame, Harness, HarnessError, MICROSECOND, MacAddress, Nanos, OperatorTask, PortIndex,
+    Received, SECOND,
 };
 
 /// A frame a simulated device sends from one of its ports, `delay` after
@@ -57,6 +58,14 @@ pub trait SimDevice {
 
     /// The link on `port` came up (`true`) or went down at `now`.
     fn set_link(&mut self, now: Nanos, port: PortIndex, up: bool);
+
+    /// The operator was asked at `now` to do `task`: a device that plays
+    /// the operator's part as well does it in its own time, and says so
+    /// with `true`.
+    fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
+        let _ = (now, task);
+        false
+    }
 }
 
 /// How the simulated cable and tester behave.
@@ -303,5 +312,9 @@ impl Harness for SimHarness {
         for frame in frames.into_iter().rev() {
             self.given_back.push_front(frame);
         }
+    }
+
+    fn ask_operator(&mut self, task: OperatorTask) -> bool {
+        self.device.ask_operator(self.now, task)
     }
 }
