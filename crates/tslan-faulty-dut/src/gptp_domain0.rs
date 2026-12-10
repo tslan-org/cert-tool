@@ -92,7 +92,7 @@ impl Domain0 {
                 _ => 3,
             },
             sync_receipt_timeout: match fault {
-                Some(GptpFault::LateSyncTimeout) => 6,
+                Some(GptpFault::LateSyncTimeout) => 7,
                 _ => 3,
             },
             heard: None,

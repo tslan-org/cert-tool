@@ -96,8 +96,10 @@ pub static DOMAIN0_TESTS: [TestCase; 1] = [TestCase {
             Announce: the DUT's first Announce or Sync must arrive between 375 ms and 750 ms \
             after the last Sync (the timeout's default, and its maximum of 562.5 ms with the \
             longest Sync interval). Last it stops its Announce, Sync going on: the DUT's first \
-            must arrive between 3 s and 4.6875 s after the last Announce. The Follow_Up receipt \
-            timeout changes nothing on the wire, so it is not checked.",
+            must arrive between 3 s and 4.6875 s after the last Announce. Both timeouts are \
+            timed on the tester's clock, so each window widens by the 100 ppm a gPTP clock may \
+            be off. The Follow_Up receipt timeout changes nothing on the wire, so it is not \
+            checked.",
     observes: Observes::Wire,
     duration_seconds: 38,
     applies: domain0_grandmaster_capable,
@@ -835,8 +837,20 @@ fn first_domain0(
     Ok(first)
 }
 
+/// How far the DUT's clock may run from the tester's, in parts per
+/// million, when a timeout of the DUT's is timed on the tester's clock:
+/// the 100 ppm a gPTP clock may be off nominal.
+const CLOCK_TOLERANCE_PPM: Nanos = 100;
+
+/// `length` shortened (`sign` -1) or lengthened (`sign` 1) by
+/// [`CLOCK_TOLERANCE_PPM`].
+fn with_clock_tolerance(length: Nanos, sign: Nanos) -> Nanos {
+    length + sign * length * CLOCK_TOLERANCE_PPM / 1_000_000
+}
+
 /// Judges the time from the tester's last message to the DUT's first:
-/// no earlier than `minimum`, and by `latest`.
+/// no earlier than `minimum`, and by `latest`, each widened by
+/// [`CLOCK_TOLERANCE_PPM`].
 fn judge_timeout(
     name: &str,
     elapsed: Option<Nanos>,
@@ -844,6 +858,8 @@ fn judge_timeout(
     latest: Nanos,
     waited: Nanos,
 ) -> Outcome {
+    let earliest = with_clock_tolerance(minimum, -1);
+    let latest_allowed = with_clock_tolerance(latest, 1);
     let Some(elapsed) = elapsed else {
         return Outcome::fail(
             format!(
@@ -854,21 +870,23 @@ fn judge_timeout(
             Vec::new(),
         );
     };
-    if elapsed < minimum {
+    if elapsed < earliest {
         return Outcome::fail(
             format!(
                 "the DUT took over {:.3} ms after the last {name}: its {name} receipt timeout \
-                 is shorter than {:.1} ms",
+                 is shorter than {:.1} ms, even allowing {CLOCK_TOLERANCE_PPM} ppm between the \
+                 clocks",
                 milliseconds(elapsed),
                 milliseconds(minimum)
             ),
             Vec::new(),
         );
     }
-    if elapsed > latest {
+    if elapsed > latest_allowed {
         return Outcome::fail(
             format!(
-                "the DUT took over only {:.3} ms after the last {name}, past {:.4} ms",
+                "the DUT took over only {:.3} ms after the last {name}, past {:.4} ms, even \
+                 allowing {CLOCK_TOLERANCE_PPM} ppm between the clocks",
                 milliseconds(elapsed),
                 milliseconds(latest)
             ),
@@ -877,7 +895,8 @@ fn judge_timeout(
     }
     Outcome::pass(
         format!(
-            "the DUT took over {:.3} ms after the last {name}, within {:.1} ms to {:.4} ms",
+            "the DUT took over {:.3} ms after the last {name}, within {:.1} ms to {:.4} ms, \
+             allowing {CLOCK_TOLERANCE_PPM} ppm between the clocks",
             milliseconds(elapsed),
             milliseconds(minimum),
             milliseconds(latest)
@@ -1011,4 +1030,21 @@ fn sync_receipt_timeout(
         MAXIMUM + LONGEST_SYNC_INTERVAL,
         WAIT,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_window_allows_100_ppm_between_the_clocks() {
+        let minimum = 375 * MILLISECOND;
+        let latest = 750 * MILLISECOND;
+        let judge = |elapsed| judge_timeout("Sync", Some(elapsed), minimum, latest, SECOND).verdict;
+        // 100 ppm of 375 ms is 37.5 us, and of 750 ms 75 us.
+        assert_eq!(judge(minimum - 37_500), Verdict::Pass);
+        assert_eq!(judge(minimum - 37_501), Verdict::Fail);
+        assert_eq!(judge(latest + 75_000), Verdict::Pass);
+        assert_eq!(judge(latest + 75_001), Verdict::Fail);
+    }
 }

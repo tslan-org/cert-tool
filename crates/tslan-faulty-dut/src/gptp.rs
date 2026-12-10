@@ -36,7 +36,7 @@ pub enum GptpFault {
     SlowAnnounce,
     /// Times out Announce after 2 Announce intervals.
     EarlyAnnounceTimeout,
-    /// Times out Sync after 6 Sync intervals.
+    /// Times out Sync after 7 Sync intervals, past the 750 ms allowed.
     LateSyncTimeout,
 }
 
@@ -94,7 +94,7 @@ impl FaultKind for GptpFault {
             }
             Self::SlowAnnounce => "sends Announce every 2 s in domain 0",
             Self::EarlyAnnounceTimeout => "times out Announce after 2 s",
-            Self::LateSyncTimeout => "times out Sync after 750 ms",
+            Self::LateSyncTimeout => "times out Sync after 875 ms",
         }
     }
 
