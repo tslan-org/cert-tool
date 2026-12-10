@@ -1,0 +1,39 @@
+# Maintainer: tsLAN <https://github.com/tslan-org>
+pkgname=tslan-cert
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Conformance tests for the tsLAN profiles, for endpoints and bridges'
+arch=('x86_64' 'aarch64')
+url='https://github.com/tslan-org/cert-tool'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'iproute2')
+makedepends=('cargo' 'alsa-lib')
+optdepends=('linuxptp: the default device at the far end of try-on-veth.sh')
+source=("cert-tool-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "cert-tool-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "cert-tool-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release -p tslan-cert
+}
+
+check() {
+    cd "cert-tool-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen --workspace
+}
+
+package() {
+    cd "cert-tool-$pkgver"
+    scripts/dist-install.sh target/release "$pkgdir" /usr
+    install -D -m 0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

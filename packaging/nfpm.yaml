@@ -1,0 +1,51 @@
+# Debian and RPM packages, made with nfpm (https://nfpm.goreleaser.com)
+# from a tree staged by scripts/dist-install.sh:
+#
+#   scripts/dist-install.sh target/release stage /usr
+#   VERSION=0.1.0 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb
+#   VERSION=0.1.0 ARCH=x86_64 nfpm package -f packaging/nfpm.yaml -p rpm
+#
+# tslan-cert runs as root when it tests a device (raw sockets, hardware
+# time stamps, `ip link`), so the packages add no service and no user.
+name: tslan-cert
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: tsLAN <https://github.com/tslan-org>
+vendor: tsLAN
+homepage: https://github.com/tslan-org/cert-tool
+license: MIT
+description: |-
+  Conformance tests for the tsLAN profiles, for endpoints and bridges
+  tslan-cert checks whether an endpoint or a bridge meets the tsLAN
+  profiles it claims. It runs its tests against a built-in simulated
+  device, or, as root, on a network port cabled to the device, timed by
+  the port's PTP hardware clock. It plays every other device the tests
+  need, so it needs no switch, taps or reference devices.
+
+contents:
+  - src: ./stage/usr/
+    dst: /usr
+    type: tree
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+      - iproute2
+    suggests:
+      - linuxptp
+  rpm:
+    depends:
+      - glibc >= 2.34
+      - iproute
+    suggests:
+      - linuxptp
+
+rpm:
+  group: Applications/System
+  summary: Conformance tests for the tsLAN profiles

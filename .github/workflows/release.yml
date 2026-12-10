@@ -1,0 +1,254 @@
+name: Release
+
+# A tag such as v0.1.0 builds tslan-cert for x86_64 and aarch64 Linux, a
+# Debian package, an RPM package and a tarball for each, tests the
+# packages in fresh containers, attests where every file was built, and
+# publishes a GitHub release with them and their checksums. Running the
+# workflow by hand builds and tests the same files without a release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Each job asks for what it needs.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM_VERSION: 2.43.0
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the tag against the workspace version
+        id: version
+        run: |
+          version=$(awk -F'"' '
+            /^\[/ { section = $0 }
+            section == "[workspace.package]" && /^version *=/ { print $2; exit }' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "Cargo.toml's [workspace.package] has no version" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match the workspace version $version in Cargo.toml" >&2
+            exit 1
+          fi
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          if [ "$pkgver" != "$version" ]; then
+            echo "The PKGBUILD's pkgver $pkgver is not the workspace version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  build:
+    # Built on Ubuntu 24.04, the oldest system the packages are for, so
+    # they run on the newer ones too. Each target builds on its own
+    # architecture. No build cache: a release builds from the tagged
+    # source alone.
+    name: build (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            deb: amd64
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            deb: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # The ALSA headers, for avb-stream's audio crate; tslan-cert does
+      # not load ALSA when it runs, so the packages do not depend on it.
+      - name: Build dependencies
+        run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev
+      - name: Build
+        run: cargo build --release --locked -p tslan-cert --target "$TARGET"
+      # The packages ask for the glibc nfpm.yaml names; the binary must
+      # need no newer. Weak references, which the standard library makes
+      # to newer functions it can do without, do not count.
+      - name: Check that it runs, and the glibc it needs
+        run: |
+          binary=target/$TARGET/release/tslan-cert
+          "$binary" --version
+          needed=$(objdump -T "$binary" | awk '$2 != "w"' | grep -o 'GLIBC_[0-9.]*' |
+            sed 's/GLIBC_//' | sort -V | tail -1)
+          declared=$(sed -n 's/.*libc6 (>= \([0-9.]*\)).*/\1/p' packaging/nfpm.yaml)
+          echo "needs glibc $needed, the packages ask for $declared"
+          if [ "$(printf '%s\n' "$needed" "$declared" | sort -V | tail -1)" != "$declared" ]; then
+            echo "tslan-cert needs glibc $needed, newer than the $declared the packages ask for" >&2
+            exit 1
+          fi
+      - name: Stage
+        run: scripts/dist-install.sh "target/$TARGET/release" stage /usr
+      - name: Debian and RPM packages
+        run: |
+          curl -sSLf -o nfpm.deb \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_$(dpkg --print-architecture).deb"
+          sudo dpkg -i nfpm.deb
+          mkdir -p dist
+          ARCH=$DEB_ARCH nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+          ARCH=$RPM_ARCH nfpm package -f packaging/nfpm.yaml -p rpm -t dist/
+        env:
+          DEB_ARCH: ${{ matrix.deb }}
+          RPM_ARCH: ${{ matrix.arch }}
+      - name: Tarball
+        run: |
+          name=tslan-cert-$VERSION-$TARGET
+          install -d -m 0755 "$name"
+          install -m 0755 "target/$TARGET/release/tslan-cert" scripts/try-on-veth.sh "$name/"
+          install -m 0644 README.md LICENSE docs/guide.md "$name/"
+          install -d -m 0755 "$name/pics"
+          install -m 0644 scripts/pics/*.toml "$name/pics/"
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+      # The program on its own is attested too, so that an installed
+      # tslan-cert can be checked; it is not a release file.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: program-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/tslan-cert
+          if-no-files-found: error
+
+  install:
+    # Fresh containers of the distributions the packages are for.
+    name: install (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ['debian:13', 'ubuntu:24.04', 'ubuntu:26.04', 'fedora:44']
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.arch }}
+          path: packages
+      - name: Install, run and remove
+        run: |
+          case $IMAGE in
+          fedora:*) package=$(ls packages/*.rpm) ;;
+          *) package=$(ls packages/*.deb) ;;
+          esac
+          packaging/tests/run.sh "$IMAGE" "$package"
+        env:
+          IMAGE: ${{ matrix.image }}
+
+  arch:
+    # The PKGBUILD, built from this tree in a fresh Arch container as
+    # someone building it would, and its package tested like the others.
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the package
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          git archive --prefix="cert-tool-$pkgver/" -o "cert-tool-$pkgver.tar.gz" HEAD
+          docker run --rm -v "$PWD:/work" -w /work archlinux:latest \
+            packaging/tests/build-arch.sh "cert-tool-$pkgver.tar.gz" dist-arch
+      - name: Install, run and remove
+        run: packaging/tests/run.sh archlinux:latest dist-arch/tslan-cert-[0-9]*.pkg.tar.zst
+
+  pkgbuild:
+    # The release's PKGBUILD builds from GitHub's source archive of the
+    # tag; its checksum is only known once the tag exists.
+    if: github.ref_type == 'tag'
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: PKGBUILD with the source checksum
+        run: |
+          curl -sSLf -o source.tar.gz \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          sum=$(sha256sum source.tar.gz | cut -d' ' -f1)
+          mkdir -p pkgbuild
+          sed "s/^sha256sums=('SKIP')/sha256sums=('$sum')/" packaging/arch/PKGBUILD >pkgbuild/PKGBUILD
+          grep -q "^sha256sums=('$sum')" pkgbuild/PKGBUILD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkgbuild
+          path: pkgbuild/PKGBUILD
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, build, install, arch, pkgbuild]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # the release and its files
+      id-token: write # the certificate that signs the attestations
+      attestations: write # storing the attestations
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect the files and their checksums
+        run: |
+          mkdir -p upload
+          cp artifacts/build-*/* artifacts/pkgbuild/* upload/
+          (cd upload && sha256sum * >SHA256SUMS)
+          cat upload/SHA256SUMS
+      # One attestation names every release file, SHA256SUMS too, and the
+      # program inside the packages and tarballs; anyone can check one with
+      # `gh attestation verify FILE --repo tslan-org/cert-tool`.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            upload/*
+            artifacts/program-*/tslan-cert
+      - name: Publish the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" upload/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "tslan-cert $VERSION" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
