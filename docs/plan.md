@@ -510,6 +510,34 @@ Taken 2026-12-07:
 - tsLAN defines the test agent's messages, and the agent is optional: a
   device without one certifies with operator answers.
 
+Taken 2026-12-09:
+
+- CORE-02's timeout windows widen by 100 ppm, the most a gPTP clock
+  may be off nominal, since tslan-cert times them on its own clock.
+- `verify` stays strict: a bundle needs a result for every test and
+  capture check that applies, and every requirement of a claimed
+  profile needs a test, a capture check or an UNTESTED entry.
+- The AVB Wireless capture checks and the captures they read go into
+  the bundle, and `verify` computes the checks again from them.
+- The status query, GET_WORKING_CLOCK_STATUS, gets its sub-protocol
+  from a profile: AVB Core §2.5 gives `0x00A`, with a protocol_version
+  and NO_SUCH_DESCRIPTOR, and recommends it as CORE-33.
+- Releases are drafted, and a maintainer publishes each after reading
+  it.
+- TSCF-05 and TSCF-11 keep checking that a talker follows a moved
+  Class C Domain. Their priority 6 and VLAN 2 defaults only matter for
+  statically provisioned streams, and get no test of their own.
+- The AVB Core tests run on a Wi-Fi station's wired port when its PICS
+  claims AVB Core.
+
+Taken 2026-12-10:
+
+- On a call endpoint that does not answer tslan-cert's calls alone, the
+  ten AV Calling tests that need an answered call ask the operator to
+  answer each call, and `run` names them in a warning before the first
+  test. CALL-19.1, on AUTO_ANSWERED, stays for devices that answer
+  alone.
+
 ## Risks
 
 - **Draft profiles move.** Tests are tied to a profile version, and the
