@@ -190,6 +190,8 @@ pub struct SensorFrame {
     pub other_types: Vec<u8>,
     /// The `gpc_msg_id` of each `ACF_GPC` message.
     pub gpc_ids: Vec<[u8; 6]>,
+    /// The length of its AVTPDU, in octets.
+    pub length: usize,
 }
 
 impl SensorFrame {
@@ -221,6 +223,7 @@ impl SensorFrame {
             sensors,
             other_types,
             gpc_ids,
+            length: avtpdu.len(),
         })
     }
 

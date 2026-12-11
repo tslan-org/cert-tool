@@ -22,8 +22,8 @@ use ::gptp::message::Body;
 use ::gptp::relay::{Config, Destination, Relay, Role, Stamp, TimeBase};
 use ::gptp::{Message, MessageType};
 use tslan_cert_engine::domain1_status::{
-    NO_SUCH_DESCRIPTOR, PROTOCOL_VERSION, StatusFlags, WorkingClockStatus, decode_command,
-    encode_response,
+    NO_SUCH_DESCRIPTOR, NOT_IMPLEMENTED, PROTOCOL_VERSION, StatusFlags, WorkingClockStatus,
+    decode_command, encode_response,
 };
 use tslan_cert_engine::gptp_grandmaster::interval;
 use tslan_cert_engine::pics::{Pics, Role as PicsRole, SrClass};
@@ -93,6 +93,12 @@ pub enum Domain1Fault {
     /// Answers the status query in the provisional layout from before
     /// §2.5, with protocol_version 0.
     ProvisionalStatusLayout,
+    /// As grandmaster, sets LOCKED in its Working Clock status.
+    StatusLockedAsGrandmaster,
+    /// Answers the status query with its status for any AVB_INTERFACE.
+    StatusForAnyInterface,
+    /// Without the Working Clock, answers the status query with SUCCESS.
+    StatusWithoutWorkingClock,
 }
 
 impl Domain1Fault {
@@ -115,6 +121,9 @@ impl Domain1Fault {
         Self::HoldoverFromHoldoverStart,
         Self::NoHoldoverIndication,
         Self::ProvisionalStatusLayout,
+        Self::StatusLockedAsGrandmaster,
+        Self::StatusForAnyInterface,
+        Self::StatusWithoutWorkingClock,
     ];
 
     /// Whether the fault is a grandmaster's, tried on a Working Clock
@@ -129,6 +138,7 @@ impl Domain1Fault {
                 | Self::GrandmasterRateSwing
                 | Self::GrandmasterOffNominal
                 | Self::LateDomain1AsCapable
+                | Self::StatusLockedAsGrandmaster
         )
     }
 }
@@ -153,6 +163,9 @@ impl FaultKind for Domain1Fault {
             Self::HoldoverFromHoldoverStart => "holdover-from-holdover-start",
             Self::NoHoldoverIndication => "no-holdover-indication",
             Self::ProvisionalStatusLayout => "provisional-status-layout",
+            Self::StatusLockedAsGrandmaster => "status-locked-as-grandmaster",
+            Self::StatusForAnyInterface => "status-success-for-any-interface",
+            Self::StatusWithoutWorkingClock => "status-without-working-clock",
         }
     }
 
@@ -171,6 +184,9 @@ impl FaultKind for Domain1Fault {
             | Self::HoldoverFromHoldoverStart
             | Self::NoHoldoverIndication => "CORE-32",
             Self::ProvisionalStatusLayout => "CORE-33",
+            Self::StatusLockedAsGrandmaster
+            | Self::StatusForAnyInterface
+            | Self::StatusWithoutWorkingClock => "CORE-43",
         }
     }
 
@@ -207,11 +223,20 @@ impl FaultKind for Domain1Fault {
             Self::ProvisionalStatusLayout => {
                 "answers the Working Clock status query with protocol_version 0"
             }
+            Self::StatusLockedAsGrandmaster => {
+                "as Working Clock grandmaster, sets LOCKED in its status"
+            }
+            Self::StatusForAnyInterface => "answers the status query for any AVB_INTERFACE",
+            Self::StatusWithoutWorkingClock => {
+                "without the Working Clock, answers the status query with SUCCESS"
+            }
         }
     }
 
     fn pics(&self) -> Pics {
-        if self.of_grandmaster() {
+        if *self == Self::StatusWithoutWorkingClock {
+            Pics::endpoint()
+        } else if self.of_grandmaster() {
             grandmaster_pics()
         } else {
             endpoint_pics()
@@ -767,6 +792,9 @@ impl FaultyDut {
         let local = self.local(now);
         let (time, grandmaster) = if domain1.grandmaster {
             flags |= StatusFlags::GRANDMASTER;
+            if domain1.fault == Some(Domain1Fault::StatusLockedAsGrandmaster) {
+                flags |= StatusFlags::LOCKED;
+            }
             (
                 domain1.time_base.map(|base| base.at(local)),
                 domain1.own.clock,
@@ -822,11 +850,15 @@ impl FaultyDut {
             return;
         };
         let status = self.working_clock_status(now);
-        let response = if interface == 0 {
-            encode_response(&pdu, Ok(&status))
-        } else {
-            encode_response(&pdu, Err(NO_SUCH_DESCRIPTOR))
-        };
+        let fault = self.domain1.fault;
+        let response =
+            if !self.domain1.running && fault != Some(Domain1Fault::StatusWithoutWorkingClock) {
+                encode_response(&pdu, Err(NOT_IMPLEMENTED))
+            } else if interface == 0 || fault == Some(Domain1Fault::StatusForAnyInterface) {
+                encode_response(&pdu, Ok(&status))
+            } else {
+                encode_response(&pdu, Err(NO_SUCH_DESCRIPTOR))
+            };
         self.emit(
             frame.source,
             crate::atdecc::ETHERTYPE,

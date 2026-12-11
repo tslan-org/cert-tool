@@ -16,3 +16,4 @@ Version: 1.1-draft
 | BA-05 | If it supports a larger stream size, supports every smaller stream size of the table | §3 |
 | BA-06 | Keeps each frame of a stream within one Ethernet frame, with an AVTPDU of at most 1500 octets | §3 |
 | BA-07 | Assigns channels from the lowest channel number up, and leaves unused channels empty | §3 |
+| BA-08 | As a talker, does not send a Class B stream at Class A's frame rate, two 6-sample frames every 250 µs (recommended) | §2 |

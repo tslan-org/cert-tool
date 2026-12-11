@@ -708,7 +708,34 @@ pub struct Sps {
     /// The VUI's colour_primaries, transfer_characteristics and
     /// matrix_coefficients, where it gives them.
     pub colour: Option<(u8, u8, u8)>,
+    /// The VUI's sample aspect ratio, width to height, where it gives one
+    /// (H.264, Table E-1): `(0, 0)` for a reserved aspect_ratio_idc.
+    pub sample_aspect: Option<(u16, u16)>,
 }
+
+/// The sample aspect ratios of aspect_ratio_idc 1 to 16 (H.264, Table
+/// E-1).
+const SAMPLE_ASPECTS: [(u16, u16); 16] = [
+    (1, 1),
+    (12, 11),
+    (10, 11),
+    (16, 11),
+    (40, 33),
+    (24, 11),
+    (20, 11),
+    (32, 11),
+    (80, 33),
+    (18, 11),
+    (15, 11),
+    (64, 33),
+    (160, 99),
+    (4, 3),
+    (3, 2),
+    (2, 1),
+];
+
+/// aspect_ratio_idc of Extended_SAR, its ratio given in full.
+const EXTENDED_SAR: u8 = 255;
 
 impl Sps {
     /// Constrained Baseline (H.264, A.2.1.1): profile_idc 66 with
@@ -741,6 +768,12 @@ impl Sps {
         self.colour.is_some()
     }
 
+    /// Square pixels: a sample aspect ratio of 1:1, or none given.
+    pub fn square_pixels(&self) -> bool {
+        self.sample_aspect
+            .is_none_or(|(width, height)| width == height && width != 0)
+    }
+
     /// Reads a sequence parameter set NAL unit, its header included.
     pub fn parse(nal_unit: &[u8]) -> Option<Self> {
         if nal_unit.first()? & 0x1f != nal::SPS {
@@ -764,6 +797,7 @@ impl Sps {
             height: 0,
             full_range: None,
             colour: None,
+            sample_aspect: None,
         };
         if matches!(
             profile_idc,
@@ -825,8 +859,22 @@ impl Sps {
         sps.height = (field_factor * height_in_map_units * 16).saturating_sub(crop_y);
         if bits.bit()? {
             // vui_parameters
-            if bits.bit()? && bits.byte()? == 255 {
-                bits.skip(32)?; // sar_width, sar_height
+            if bits.bit()? {
+                sps.sample_aspect = match bits.byte()? {
+                    0 => None,
+                    EXTENDED_SAR => {
+                        let width = u16::try_from(bits.bits(16)?).ok()?;
+                        let height = u16::try_from(bits.bits(16)?).ok()?;
+                        // Either at 0 leaves the ratio unspecified (E.2.1).
+                        (width != 0 && height != 0).then_some((width, height))
+                    }
+                    idc => Some(
+                        SAMPLE_ASPECTS
+                            .get(usize::from(idc) - 1)
+                            .copied()
+                            .unwrap_or((0, 0)),
+                    ),
+                };
             }
             if bits.bit()? {
                 bits.bit()?; // overscan_appropriate_flag
@@ -1195,6 +1243,9 @@ pub struct SpsShape {
     /// `colour` is false.
     pub full_range: bool,
     pub progressive: bool,
+    /// The sample aspect ratio given in the VUI, width to height; none
+    /// without.
+    pub sample_aspect: Option<(u16, u16)>,
 }
 
 impl SpsShape {
@@ -1208,6 +1259,7 @@ impl SpsShape {
             colour: true,
             full_range: false,
             progressive: true,
+            sample_aspect: None,
         }
     }
 }
@@ -1259,18 +1311,33 @@ pub fn sps_nal(shape: &SpsShape) -> Vec<u8> {
         bits.ue(crop_bottom);
     }
     let signal = shape.colour || shape.full_range;
-    bits.bit(signal); // vui_parameters_present_flag
-    if signal {
-        bits.bit(false); // aspect_ratio_info_present_flag
+    bits.bit(signal || shape.sample_aspect.is_some()); // vui_parameters_present_flag
+    if signal || shape.sample_aspect.is_some() {
+        bits.bit(shape.sample_aspect.is_some()); // aspect_ratio_info_present_flag
+        if let Some((width, height)) = shape.sample_aspect {
+            match SAMPLE_ASPECTS
+                .iter()
+                .position(|ratio| *ratio == (width, height))
+            {
+                Some(place) => bits.bits(place as u32 + 1, 8),
+                None => {
+                    bits.bits(u32::from(EXTENDED_SAR), 8);
+                    bits.bits(u32::from(width), 16);
+                    bits.bits(u32::from(height), 16);
+                }
+            }
+        }
         bits.bit(false); // overscan_info_present_flag
-        bits.bit(true); // video_signal_type_present_flag
-        bits.bits(5, 3); // video_format: unspecified
-        bits.bit(!shape.colour && shape.full_range); // video_full_range_flag
-        bits.bit(shape.colour); // colour_description_present_flag
-        if shape.colour {
-            bits.bits(1, 8);
-            bits.bits(1, 8);
-            bits.bits(1, 8);
+        bits.bit(signal); // video_signal_type_present_flag
+        if signal {
+            bits.bits(5, 3); // video_format: unspecified
+            bits.bit(!shape.colour && shape.full_range); // video_full_range_flag
+            bits.bit(shape.colour); // colour_description_present_flag
+            if shape.colour {
+                bits.bits(1, 8);
+                bits.bits(1, 8);
+                bits.bits(1, 8);
+            }
         }
         bits.bit(false); // chroma_loc_info_present_flag
         bits.bit(false); // timing_info_present_flag
@@ -1807,6 +1874,7 @@ mod tests {
             colour: false,
             full_range: true,
             progressive: false,
+            sample_aspect: None,
         };
         let sps = Sps::parse(&sps_nal(&high)).unwrap();
         assert!(!sps.is_constrained_baseline());
@@ -1838,7 +1906,30 @@ mod tests {
         assert!(sps.is_constrained_baseline());
         assert_eq!((sps.profile_idc, sps.level_idc), (66, 31));
         assert_eq!(sps.size(), (1280, 720));
+        assert!(sps.square_pixels());
         assert!(Sps::parse(&[0x68, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn the_sample_aspect_ratio_reads_back() {
+        let read = |sample_aspect, colour| {
+            Sps::parse(&sps_nal(&SpsShape {
+                sample_aspect,
+                colour,
+                ..SpsShape::new()
+            }))
+            .unwrap()
+        };
+        assert_eq!(read(None, true).sample_aspect, None);
+        assert_eq!(read(Some((1, 1)), true).sample_aspect, Some((1, 1)));
+        assert!(read(Some((1, 1)), false).square_pixels());
+        let anamorphic = read(Some((4, 3)), true);
+        assert_eq!(anamorphic.sample_aspect, Some((4, 3)));
+        assert!(!anamorphic.square_pixels());
+        assert_eq!(anamorphic.colour, Some((1, 1, 1)));
+        let extended = read(Some((5, 7)), false);
+        assert_eq!(extended.sample_aspect, Some((5, 7)));
+        assert_eq!(extended.colour, None);
     }
 
     #[test]

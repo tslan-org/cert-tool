@@ -66,7 +66,7 @@ use crate::gptp::GptpPort;
 use tslan_cert_engine::pics::Pics;
 use tslan_cert_engine::playback::AudioRecording;
 use tslan_cert_engine::sim::{Emission, SimDevice};
-use tslan_cert_engine::{Frame, MacAddress, Nanos, OperatorTask, PortIndex, SECOND};
+use tslan_cert_engine::{Frame, MacAddress, Nanos, OperatorTask, PortIndex, SECOND, Verdict};
 
 /// One requirement broken on purpose. Each protocol module has a kind of
 /// fault of its own, which is one variant here.
@@ -97,6 +97,11 @@ pub trait FaultKind {
     fn describe(&self) -> &'static str;
     /// The PICS of the simulated DUT it is tried on.
     fn pics(&self) -> Pics;
+    /// The verdict the tests of its requirement give: FAIL, or WARN for a
+    /// fault that leaves out what the requirement only recommends.
+    fn verdict(&self) -> Verdict {
+        Verdict::Fail
+    }
 }
 
 impl Fault {
@@ -155,6 +160,12 @@ impl Fault {
     /// The PICS of the simulated DUT the fault is tried on.
     pub fn pics(self) -> Pics {
         self.kind().pics()
+    }
+
+    /// The verdict the tests of its requirement give: FAIL, or WARN when
+    /// it leaves out a recommendation.
+    pub fn verdict(self) -> Verdict {
+        self.kind().verdict()
     }
 }
 
@@ -323,6 +334,7 @@ pub mod subtype {
     pub const ACMP: u8 = 0xfc;
     pub const TSCF: u8 = 0x05;
     pub const AAF: u8 = 0x02;
+    pub const MAAP: u8 = 0xfe;
 }
 
 impl FaultyDut {
@@ -338,10 +350,26 @@ impl FaultyDut {
             subtype::TSCF => self.handle_robotics_frame(now, frame, out),
             subtype::ACMP => self.handle_acmp(now, frame, out),
             subtype::AAF => self.handle_stream_pdu(now, frame, out),
+            subtype::MAAP => self.handle_robotics_maap(now, frame, out),
             _ => {}
         }
     }
+
+    /// The operator was asked to restart it: a moment later, it restarts as
+    /// it does on REBOOT.
+    fn power_cycle(&mut self, now: Nanos) -> bool {
+        let reboot = ::atdecc::AemCommandType::REBOOT;
+        if self.robotics_answers(reboot) {
+            self.robotics_aem_response(now + OPERATOR_RESTARTS, reboot, &[]);
+        } else {
+            self.schedule_restart(now + OPERATOR_RESTARTS);
+        }
+        true
+    }
 }
+
+/// How long the simulated operator takes to power-cycle the DUT.
+const OPERATOR_RESTARTS: Nanos = 2 * SECOND;
 
 impl SimDevice for FaultyDut {
     fn mac(&self, _port: PortIndex) -> MacAddress {
@@ -406,17 +434,29 @@ impl SimDevice for FaultyDut {
         self.set_domain1_link(now, _port, up);
         self.set_srp_link(now, up);
         self.set_lite_link(now, up);
+        self.set_robotics_link(now, up);
     }
 
     fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
         match task {
-            OperatorTask::AnswerCall => self.ask_calling_operator(now, task),
+            OperatorTask::AnswerCall
+            | OperatorTask::PlaceCall { .. }
+            | OperatorTask::EndCall
+            | OperatorTask::DeclineCall => self.ask_calling_operator(now, task),
             OperatorTask::ConfirmTone { output } => self.ask_listening_operator(now, output),
+            OperatorTask::RestartDut => self.power_cycle(now),
+            OperatorTask::SetMediaVlan { .. } => self.ask_lite_operator(now, task),
+            OperatorTask::ReassociateStation => false,
+            OperatorTask::CauseVoiceEvent
+            | OperatorTask::PlayLocalSound
+            | OperatorTask::ConfirmLocalSound { .. }
+            | OperatorTask::ConfirmIndicator { .. } => self.ask_voice_operator(now, task),
         }
     }
 
     fn operator_answer(&mut self, now: Nanos) -> Option<bool> {
         self.listening_answer(now)
+            .or_else(|| self.voice_operator_answer(now))
     }
 
     fn audio_outputs(&mut self, from: Nanos, to: Nanos) -> Option<AudioRecording> {

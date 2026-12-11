@@ -65,12 +65,38 @@ pub fn robotics_bridges(pics: &Pics) -> Option<&'static str> {
     })
 }
 
-/// A test for bridges that claim the Robotics TSCF Streams Profile.
-pub fn tscf_bridges(pics: &Pics) -> Option<&'static str> {
-    bridges(pics).or_else(|| {
-        (!pics.claims("robotics_tscf"))
-            .then_some("the DUT does not claim the Robotics TSCF Streams Profile")
+/// Why a test of a bridge's MSRP does not apply to a bridge that runs
+/// none, as a Robotics bridge whose streams are all statically
+/// provisioned may (Robotics, §3.1).
+fn no_msrp(pics: &Pics) -> Option<&'static str> {
+    (!pics.bridge.msrp).then_some("the bridge runs no MSRP (bridge.msrp)")
+}
+
+/// A test for bridges that claim the Robotics Profile and run MSRP.
+fn msrp_robotics_bridges(pics: &Pics) -> Option<&'static str> {
+    robotics_bridges(pics).or_else(|| no_msrp(pics))
+}
+
+/// A test for bridges that claim the Robotics Profile and name the
+/// ports that face an external service, tether or docking port.
+fn external_port_bridges(pics: &Pics) -> Option<&'static str> {
+    robotics_bridges(pics).or_else(|| {
+        pics.bridge.external_ports.is_empty().then_some(
+            "the PICS names no port that faces an external service, tether or docking port \
+             (bridge.external_ports)",
+        )
     })
+}
+
+/// A test for bridges that claim the Robotics TSCF Streams Profile and
+/// run MSRP.
+pub fn tscf_bridges(pics: &Pics) -> Option<&'static str> {
+    bridges(pics)
+        .or_else(|| {
+            (!pics.claims("robotics_tscf"))
+                .then_some("the DUT does not claim the Robotics TSCF Streams Profile")
+        })
+        .or_else(|| no_msrp(pics))
 }
 
 /// A test for bridges that claim the Robotics TSCF Streams Profile and SR
@@ -82,7 +108,7 @@ pub fn tscf_class_c_bridges(pics: &Pics) -> Option<&'static str> {
 }
 
 /// The bridge tests of the Robotics and Robotics TSCF profiles.
-pub static TESTS: [TestCase; 12] = [
+pub static TESTS: [TestCase; 13] = [
     TestCase {
         id: "ROBO-01.1",
         requirement: "ROBO-01",
@@ -134,9 +160,25 @@ pub static TESTS: [TestCase; 12] = [
             port 2 at the priority it came in with.",
         observes: Observes::Wire,
         duration_seconds: 13,
-        applies: robotics_bridges,
+        applies: msrp_robotics_bridges,
         ports: 3,
         run: priorities_kept,
+    },
+    TestCase {
+        id: "ROBO-20.1",
+        requirement: "ROBO-20",
+        title: "Working Clock kept from outside ports",
+        purpose: "Plays the Working Clock grandmaster on the first port the PICS names for it and \
+            a neighbor on the second, then offers a better domain 1 grandmaster, priority1 10, \
+            on the first port that faces an external service, tether or docking port \
+            (bridge.external_ports). The bridge must never take it: its domain 1 Announce \
+            towards the neighbor must keep naming the robot's grandmaster, whose time the \
+            neighbor must keep.",
+        observes: Observes::Wire,
+        duration_seconds: 14,
+        applies: external_port_bridges,
+        ports: 3,
+        run: external_port_kept_out,
     },
     TestCase {
         id: "ROBO-07.1",
@@ -553,6 +595,8 @@ struct WorkingClockSeen {
     syncs: Vec<(Nanos, i8)>,
     /// The grandmaster the last domain 1 Announce named, and when.
     announced: Option<(Nanos, gptp::ClockIdentity)>,
+    /// Each domain 1 Announce: when, and the grandmaster it named.
+    announces: Vec<(Nanos, gptp::ClockIdentity)>,
 }
 
 /// Runs the neighbors until `deadline`, and gives what each port saw of
@@ -584,6 +628,7 @@ fn watch_working_clock(
                 }
                 Body::Announce(announce) if header.domain == WORKING_CLOCK_DOMAIN => {
                     port_seen.announced = Some((*time, announce.grandmaster));
+                    port_seen.announces.push((*time, announce.grandmaster));
                 }
                 _ => {}
             }
@@ -832,6 +877,148 @@ fn working_clock_relayed(harness: &mut dyn Harness, pics: &Pics) -> Result<Outco
     Ok(Outcome::pass(
         format!(
             "relays the Working Clock from port {receiver} to port {transmitter} at logMessageInterval {log_interval}, Pdelay from log -5, roles fixed"
+        ),
+        evidence,
+    ))
+}
+
+fn external_port_kept_out(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const SETTLE: Nanos = 4 * SECOND;
+    const OBSERVE: Nanos = 8 * SECOND;
+
+    let ports = &pics.bridge.working_clock_ports;
+    let (Some(&internal), Some(&transmitter), Some(&external)) = (
+        ports.first(),
+        ports.get(1),
+        pics.bridge.external_ports.first(),
+    ) else {
+        return Ok(Outcome::inconclusive(
+            "the PICS names fewer than two Working Clock ports (bridge.working_clock_ports) or \
+             no external port (bridge.external_ports)",
+            Vec::new(),
+        ));
+    };
+    let (internal, transmitter, external) = (
+        usize::from(internal),
+        usize::from(transmitter),
+        usize::from(external),
+    );
+    if [internal, transmitter].contains(&external) {
+        return Ok(Outcome::inconclusive(
+            format!("port {external} is named both a Working Clock port and an external one"),
+            Vec::new(),
+        ));
+    }
+    let needed = internal.max(transmitter).max(external) + 1;
+    if needed > harness.port_count() {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "ports {internal}, {transmitter} and {external} need {needed} test ports, and \
+                 this run has {}",
+                harness.port_count()
+            ),
+            Vec::new(),
+        ));
+    }
+    let mut neighbors = fresh_neighbors(harness)?;
+    neighbors.add_working_clock(harness, internal, Some(WORKING_CLOCK_PRIORITY1));
+    neighbors.add_working_clock(harness, transmitter, None);
+    let Some(grandmaster) = neighbors.clock(internal) else {
+        return Ok(Outcome::inconclusive(
+            format!("no tester port {internal}"),
+            Vec::new(),
+        ));
+    };
+    let start = harness.now();
+    let mut evidence = vec![note(
+        start,
+        format!(
+            "Working Clock grandmaster {grandmaster} on port {internal}, a neighbor on port \
+             {transmitter}"
+        ),
+    )];
+    watch_working_clock(harness, &mut neighbors, start + SETTLE)?;
+    neighbors.add_working_clock(harness, external, Some(10));
+    let Some(outsider) = neighbors.clock(external) else {
+        return Ok(Outcome::inconclusive(
+            format!("no tester port {external}"),
+            evidence,
+        ));
+    };
+    let offered = harness.now();
+    evidence.push(note(
+        offered,
+        format!("a better grandmaster {outsider}, priority1 10, on external port {external}"),
+    ));
+    let seen = watch_working_clock(harness, &mut neighbors, offered + OBSERVE)?;
+    let Some(on_transmitter) = seen.get(transmitter) else {
+        return Ok(Outcome::inconclusive(
+            format!("no tester port {transmitter}"),
+            evidence,
+        ));
+    };
+    if let Some(&(time, _)) = on_transmitter
+        .announces
+        .iter()
+        .find(|(_, named)| *named == outsider)
+    {
+        evidence.push(note(time, format!("domain 1 Announce names {outsider}")));
+        return Ok(Outcome::fail(
+            format!(
+                "announced the grandmaster on external port {external} on port {transmitter}: \
+                 it let an external port join domain 1 as a TimeReceiverPort"
+            ),
+            evidence,
+        ));
+    }
+    if on_transmitter.syncs.is_empty() {
+        if let Some(stall) = tester_stalled(&neighbors, internal, pics) {
+            return Ok(Outcome::inconclusive(stall, evidence));
+        }
+        return Ok(Outcome::inconclusive(
+            format!(
+                "relayed no Working Clock Sync on port {transmitter} in {} s, so what it follows \
+                 cannot be seen; ROBO-01.1 tests the relay",
+                OBSERVE / SECOND
+            ),
+            evidence,
+        ));
+    }
+    let followed = neighbors
+        .working_clock(transmitter)
+        .and_then(|relay| relay.grandmaster())
+        .map(|identity| identity.clock);
+    if followed != Some(grandmaster) {
+        if followed == Some(outsider) {
+            return Ok(Outcome::fail(
+                format!(
+                    "brought the neighbor on port {transmitter} to the grandmaster on external \
+                     port {external}"
+                ),
+                evidence,
+            ));
+        }
+        if let Some(stall) = tester_stalled(&neighbors, internal, pics) {
+            return Ok(Outcome::inconclusive(stall, evidence));
+        }
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the neighbor on port {transmitter} did not come to the grandmaster {grandmaster}"
+            ),
+            evidence,
+        ));
+    }
+    evidence.push(note(
+        harness.now(),
+        format!(
+            "{} domain 1 Sync on port {transmitter} since the offer",
+            on_transmitter.syncs.len()
+        ),
+    ));
+    Ok(Outcome::pass(
+        format!(
+            "kept the Working Clock of port {internal} with a better grandmaster on external port \
+             {external}"
         ),
         evidence,
     ))

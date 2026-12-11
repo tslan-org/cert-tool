@@ -1,6 +1,9 @@
 //! AVB Wireless checks on the time carriers of a capture: the beacon time
-//! element of Mode B, and the FTM and TM frames of Mode A (AVB Wireless
-//! Profile §2).
+//! element of Mode B, how an access point keeps it and its gPTP messages
+//! when a station asks for other intervals, and the FTM and TM frames of
+//! Mode A (AVB Wireless Profile §2).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use gptp::dot11::ftm::{
     ACTION_FTM, ACTION_FTM_REQUEST, CATEGORY_PUBLIC, FineTimingMeasurement, FtmParameters,
@@ -9,12 +12,12 @@ use gptp::dot11::ftm::{
 use gptp::dot11::{
     ACTION_TIMING_MEASUREMENT, CATEGORY_UNPROTECTED_WNM, ELEMENT_VENDOR_SPECIFIC, TimingMeasurement,
 };
-use gptp::message::{Body, Message, MessageType};
+use gptp::message::{Body, Message, MessageType, Tlv};
 
 use crate::pics::WirelessMode;
 use crate::verdict::{Evidence, Outcome};
-use crate::wireless_air::{Air, milliseconds, push_evidence, residuals, seen, warn};
-use crate::wireless_capture::{AirFrame, Element};
+use crate::wireless_air::{Air, is_group, milliseconds, push_evidence, residuals, seen, warn};
+use crate::wireless_capture::{AirFrame, Element, subtype};
 use crate::{MILLISECOND, MacAddress, Nanos, SECOND, plural};
 
 /// The beacon time element's organization identifier and sub-ID: the
@@ -22,6 +25,7 @@ use crate::{MILLISECOND, MacAddress, Nanos, SECOND, plural};
 pub const BEACON_ELEMENT_IDENTIFIER: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x06];
 /// The OUI of the earlier drafts' elements, followed by type 0x00 or 0x01.
 const EARLIER_OUI: [u8; 3] = [0x8c, 0x1f, 0x64];
+const ETHERTYPE_GPTP: u16 = 0x88f7;
 /// The Follow_Up the element carries.
 const FOLLOW_UP_OCTETS: usize = 76;
 /// The element's length, without and with the capture bracket.
@@ -1303,11 +1307,469 @@ pub fn rephasing(air: &Air) -> Outcome {
     )
 }
 
+/// The element's refreshes in some frames, each new value once, frames
+/// without the element skipped.
+fn element_refreshes<'a>(frames: &[&'a AirFrame]) -> Vec<Refresh<'a>> {
+    let mut refreshes: Vec<Refresh> = Vec::new();
+    for frame in frames.iter().copied() {
+        let Some(time) = frame.beacon().and_then(|beacon| {
+            beacon
+                .elements
+                .iter()
+                .filter_map(beacon_time)
+                .find_map(|form| match form {
+                    ElementForm::Current(time) => Some(time),
+                    _ => None,
+                })
+        }) else {
+            continue;
+        };
+        match refreshes.last_mut() {
+            Some(refresh) if refresh.time == time => refresh.last = frame,
+            _ => refreshes.push(Refresh {
+                first: frame,
+                last: frame,
+                time,
+            }),
+        }
+    }
+    refreshes
+}
+
+/// How long a capture must run on each side of a station's message
+/// interval request to compare rates.
+const AROUND_REQUEST: Nanos = 5 * SECOND;
+/// A rate that falls below this share of what it was has slowed.
+const KEPT_SHARE: f64 = 0.5;
+/// The fewest events before a request that give a rate to compare.
+const FEWEST_BEFORE: usize = 3;
+
+/// How often events came in `[from, to)`, per second.
+fn rate(times: &[Nanos], from: Nanos, to: Nanos) -> (usize, f64) {
+    let count = times
+        .iter()
+        .filter(|time| **time >= from && **time < to)
+        .count();
+    let seconds = (to - from) as f64 / SECOND as f64;
+    (count, count as f64 / seconds.max(f64::MIN_POSITIVE))
+}
+
+/// WL-35.1: after a station asks for another message interval, the
+/// access point keeps refreshing the beacon element and keeps sending
+/// Announce and Signaling to its other stations as before.
+pub fn interval_request_kept(air: &Air) -> Outcome {
+    let Some(bssid) = air.bssid else {
+        return unknown_dut();
+    };
+    let asked = air.msdus.iter().find_map(|item| {
+        if item.downlink || item.msdu.ethertype != ETHERTYPE_GPTP {
+            return None;
+        }
+        let message = Message::decode(&item.msdu.payload).ok()?;
+        let request = message.tlvs().find_map(|tlv| match tlv {
+            Tlv::IntervalRequest(request) => Some(request),
+            _ => None,
+        })?;
+        Some((item.frame, item.frame.transmitter()?, request))
+    });
+    let Some((frame, requester, request)) = asked else {
+        return Outcome::inconclusive(
+            "no station sent a Signaling message with a message interval request: have one ask \
+             the access point for another Sync or Announce interval while capturing",
+            Vec::new(),
+        );
+    };
+    let at = frame.time;
+    let (start, end) = match (air.frames().first(), air.frames().last()) {
+        (Some(first), Some(last)) => (first.time, last.time),
+        _ => return unknown_dut(),
+    };
+    if at - start < AROUND_REQUEST || end - at < AROUND_REQUEST {
+        return Outcome::inconclusive(
+            format!(
+                "the capture runs {:.1} s before the request and {:.1} s after: capture at least \
+                 {} s on each side",
+                (at - start) as f64 / SECOND as f64,
+                (end - at) as f64 / SECOND as f64,
+                AROUND_REQUEST / SECOND
+            ),
+            vec![seen(frame, format!("{requester} asks for other intervals"))],
+        );
+    }
+    let mut evidence = vec![seen(
+        frame,
+        format!(
+            "{requester} asks for log intervals Sync {}, Announce {}",
+            request.time_sync, request.announce
+        ),
+    )];
+    let refreshes: Vec<Nanos> = element_refreshes(&beacons(air, bssid))
+        .iter()
+        .map(|refresh| refresh.first.time)
+        .collect();
+    let (refreshes_before, refresh_rate) = rate(&refreshes, start, at);
+    let (_, refresh_rate_after) = rate(&refreshes, at, end);
+    let mut judged = Vec::new();
+    if refreshes_before >= FEWEST_BEFORE {
+        if refresh_rate_after < KEPT_SHARE * refresh_rate {
+            return Outcome::fail(
+                format!(
+                    "after {requester} asked for other message intervals, the beacon element \
+                     refreshes {refresh_rate_after:.1} times a second, down from \
+                     {refresh_rate:.1}: a station's request applies only to what the access \
+                     point sends that station"
+                ),
+                evidence,
+            );
+        }
+        judged.push(format!(
+            "the beacon element kept refreshing {refresh_rate_after:.1} times a second"
+        ));
+    }
+    let mut sent_to: BTreeMap<MacAddress, Vec<Nanos>> = BTreeMap::new();
+    for item in air.msdus.iter().filter(|item| item.downlink) {
+        let receiver = item.frame.receiver();
+        if receiver == requester || is_group(receiver) || item.msdu.ethertype != ETHERTYPE_GPTP {
+            continue;
+        }
+        let Ok(message) = Message::decode(&item.msdu.payload) else {
+            continue;
+        };
+        if matches!(message.body, Body::Announce(_) | Body::Signaling { .. }) {
+            sent_to.entry(receiver).or_default().push(item.frame.time);
+        }
+    }
+    let mut kept = 0;
+    for (station, times) in &sent_to {
+        let (before, rate_before) = rate(times, start, at);
+        if before < FEWEST_BEFORE {
+            continue;
+        }
+        let (_, rate_after) = rate(times, at, end);
+        if rate_after < KEPT_SHARE * rate_before {
+            if let Some(last) = times.iter().filter(|time| **time < at).max() {
+                push_evidence(
+                    &mut evidence,
+                    Evidence {
+                        time: *last,
+                        note: format!(
+                            "the last Announce or Signaling to {station} before the request"
+                        ),
+                    },
+                );
+            }
+            return Outcome::fail(
+                format!(
+                    "after {requester} asked for other message intervals, {station} gets Announce \
+                     and Signaling {rate_after:.2} times a second, down from {rate_before:.2}: a \
+                     station's request applies only to what the access point sends that station"
+                ),
+                evidence,
+            );
+        }
+        kept += 1;
+    }
+    if kept > 0 {
+        judged.push(format!(
+            "{} kept their Announce and Signaling",
+            plural(kept, "other station", "other stations")
+        ));
+    }
+    if judged.is_empty() {
+        return Outcome::inconclusive(
+            "neither the beacon element nor another station's Announce and Signaling was seen \
+             often enough before the request to compare",
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "after {requester} asked for other message intervals, {}",
+            judged.join(", and ")
+        ),
+        evidence,
+    )
+}
+
+/// The fewest associations whose first FTM session shows whether the
+/// station picks its phase at random.
+const FEWEST_ASSOCIATIONS: usize = 3;
+/// First sessions within this of one phase start at the same point.
+const PHASE_CLUSTER: Nanos = 5 * MILLISECOND;
+
+/// WL-36.1: after each association, the station starts its first FTM
+/// session at a random point of the sync interval, not at the same one.
+/// The point is read on the capture's clock, which keeps the phase of
+/// the grandmaster's intervals over a capture.
+pub fn first_session_phase(air: &Air) -> Outcome {
+    let (Some(station), Some(bssid)) = (air.station, air.bssid) else {
+        return unknown_dut();
+    };
+    let log = air.pics.wireless.log_sync_interval.unwrap_or(-3);
+    let interval = ((SECOND as f64 * 2f64.powi(i32::from(log))) as Nanos).max(1);
+    let associations: Vec<&AirFrame> = air
+        .frames()
+        .iter()
+        .filter(|frame| {
+            (frame.is_management(subtype::ASSOCIATION_RESPONSE)
+                || frame.is_management(subtype::REASSOCIATION_RESPONSE))
+                && frame.transmitter() == Some(bssid)
+                && frame.receiver() == station
+        })
+        .collect();
+    let asked = initial_requests(air, station, bssid);
+    let mut firsts: Vec<(&AirFrame, &AirFrame)> = Vec::new();
+    for (index, association) in associations.iter().enumerate() {
+        let until = associations
+            .get(index + 1)
+            .map_or(Nanos::MAX, |next| next.time);
+        if let Some(first) = asked
+            .iter()
+            .find(|request| request.frame.time > association.time && request.frame.time < until)
+        {
+            firsts.push((association, first.frame));
+        }
+    }
+    if firsts.len() < FEWEST_ASSOCIATIONS {
+        return Outcome::inconclusive(
+            format!(
+                "the capture holds {} followed by an FTM session: have the station re-associate \
+                 at least {FEWEST_ASSOCIATIONS} times while capturing",
+                plural(
+                    firsts.len(),
+                    "association of the station",
+                    "associations of the station"
+                )
+            ),
+            Vec::new(),
+        );
+    }
+    let mut evidence = Vec::new();
+    let phases: Vec<Nanos> = firsts
+        .iter()
+        .map(|(association, request)| {
+            let phase = request.time.rem_euclid(interval);
+            push_evidence(
+                &mut evidence,
+                seen(
+                    request,
+                    format!(
+                        "the first FTM Request {:.1} ms after the association in frame {}, at \
+                         {:.1} ms of the sync interval",
+                        milliseconds(request.time - association.time),
+                        association.number,
+                        milliseconds(phase)
+                    ),
+                ),
+            );
+            phase
+        })
+        .collect();
+    let base = phases[0];
+    let widest = phases
+        .iter()
+        .map(|phase| phase_distance(phase - base, interval))
+        .max()
+        .unwrap_or(0);
+    if widest <= PHASE_CLUSTER {
+        return warn(
+            format!(
+                "after each of {} associations the station started its first FTM session at the \
+                 same point of the {:.0} ms sync interval, within {:.1} ms, rather than at a \
+                 random one",
+                firsts.len(),
+                milliseconds(interval),
+                milliseconds(widest)
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "after {} associations the station's first FTM sessions started up to {:.1} ms apart \
+             in the {:.0} ms sync interval",
+            firsts.len(),
+            milliseconds(widest),
+            milliseconds(interval)
+        ),
+        evidence,
+    )
+}
+
+/// The sync interval whose §12.6 burst parameters an FTM Request asks for,
+/// if it asks for those of an interval: log -5 first, as the profile
+/// recommends that sizing.
+fn interval_asked(parameters: &FtmParameters) -> Option<i8> {
+    let shape = burst_shape(parameters);
+    std::iter::once(RECOMMENDED_LOG)
+        .chain(-7..=0)
+        .find(|log| burst_shape(&FtmParameters::for_sync(*log, 3)) == shape)
+}
+
+/// WL-37.1: the access point grants both the burst parameters of IEEE
+/// 802.1AS-2020 §12.6 for a station's own interval and those for log -5.
+pub fn both_grants(air: &Air) -> Outcome {
+    let Some(bssid) = air.bssid else {
+        return unknown_dut();
+    };
+    let stations: BTreeSet<MacAddress> = requests(air)
+        .iter()
+        .filter(|request| request.to == bssid && request.request.trigger == 1)
+        .map(|request| request.from)
+        .collect();
+    let mut evidence = Vec::new();
+    let mut granted_recommended = 0;
+    let mut granted_own = 0;
+    for station in &stations {
+        for request in initial_requests(air, *station, bssid) {
+            let Some(answer) = request.answer else {
+                continue;
+            };
+            let Some(log) = interval_asked(&request.parameters) else {
+                continue;
+            };
+            let kind = if log == RECOMMENDED_LOG {
+                "those for log -5".to_owned()
+            } else {
+                format!("§12.6's for log {log}")
+            };
+            if answer.status == STATUS_INCAPABLE {
+                return Outcome::fail(
+                    format!(
+                        "the access point refuses {station}'s request for {kind} with Incapable: \
+                         it grants both §12.6's burst parameters and those for log -5"
+                    ),
+                    vec![
+                        seen(request.frame, describe(&request.parameters)),
+                        seen(request.frame, format!("answered {}", describe(&answer))),
+                    ],
+                );
+            }
+            if answer.status != STATUS_SUCCESSFUL {
+                continue;
+            }
+            if log == RECOMMENDED_LOG {
+                granted_recommended += 1;
+            } else {
+                granted_own += 1;
+            }
+            push_evidence(
+                &mut evidence,
+                seen(request.frame, format!("{station} asks for {kind}, granted")),
+            );
+        }
+    }
+    if granted_recommended == 0 || granted_own == 0 {
+        let missing = if granted_recommended == 0 {
+            "those for log -5"
+        } else {
+            "§12.6's for a station's own interval"
+        };
+        return Outcome::inconclusive(
+            format!(
+                "no station's request for {missing} was answered: have stations ask for both \
+                 while capturing"
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "granted {} for log -5 and {} for a station's own interval",
+            plural(granted_recommended, "request", "requests"),
+            granted_own
+        ),
+        evidence,
+    )
+}
+
+/// A spread of the element's offset below this shows no gap to tell the
+/// sampling order by.
+const MEANINGFUL_GAP: f64 = MILLISECOND as f64;
+
+/// WL-38.1: the access point samples the gPTP time before the TSF, so
+/// that a gap between the two only lowers the element's offset: the
+/// offsets spread below their median, not above it.
+pub fn sampling_order(air: &Air) -> Outcome {
+    let Some(bssid) = air.bssid else {
+        return unknown_dut();
+    };
+    let frames = beacons(air, bssid);
+    if frames.is_empty() {
+        return no_beacons(bssid);
+    }
+    let refreshes = element_refreshes(&frames);
+    let segments = segments(&refreshes);
+    let Some(longest) = segments
+        .iter()
+        .max_by_key(|segment| segment.members.len())
+        .filter(|segment| segment.members.len() >= FEWEST_REFRESHES)
+    else {
+        return Outcome::inconclusive(
+            format!(
+                "only {} of the element in one time base: capture at least 60 s of beacons",
+                plural(refreshes.len(), "refresh", "refreshes")
+            ),
+            Vec::new(),
+        );
+    };
+    let base = &refreshes[longest.members[0]].time;
+    let points: Vec<(f64, f64)> = longest
+        .members
+        .iter()
+        .map(|index| {
+            let time = &refreshes[*index].time;
+            (
+                (i128::from(time.tsf) - i128::from(base.tsf)) as f64 * 1_000.0,
+                (time.offset() - base.offset()) as f64,
+            )
+        })
+        .collect();
+    let Some(mut residuals) = residuals(&points) else {
+        return Outcome::inconclusive("the element's TSF does not advance", Vec::new());
+    };
+    residuals.sort_by(f64::total_cmp);
+    let median = residuals[residuals.len() / 2];
+    let above = residuals[residuals.len() - 1] - median;
+    let below = median - residuals[0];
+    let first = &refreshes[longest.members[0]];
+    let evidence = vec![seen(first.first, offset_note(&first.time))];
+    let spread = format!(
+        "{:.2} ms below its median and {:.2} ms above",
+        below / MILLISECOND as f64,
+        above / MILLISECOND as f64
+    );
+    if above.max(below) < MEANINGFUL_GAP {
+        return Outcome::pass(
+            format!(
+                "the element's offset spreads {spread} over {}: no gap between the two samples \
+                 shows",
+                plural(longest.members.len(), "refresh", "refreshes")
+            ),
+            evidence,
+        );
+    }
+    if above > 2.0 * below {
+        return warn(
+            format!(
+                "the element's offset spreads {spread}: one-sided above, as when the TSF is \
+                 sampled before the gPTP time; sampling the gPTP time first keeps any gap below"
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!("the element's offset spreads {spread}, as sampling the gPTP time first gives"),
+        evidence,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use gptp::dot11::FOLLOW_UP_LENGTH;
     use gptp::message::{
-        ClockIdentity, Flags, FollowUpInformation, Header, PortIdentity, Timestamp, Tlv,
+        ClockIdentity, Flags, FollowUpInformation, GptpCapable, Header, IntervalRequest,
+        PortIdentity, Timestamp,
     };
 
     use super::*;
@@ -1800,6 +2262,209 @@ mod tests {
         assert!(summary.contains("wait"), "{summary}");
         let none = station_requests(&[(0, recommended, ok)]);
         let (verdict, _) = none.verdict(&pics, "WL-05.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    /// A gPTP Signaling message with one TLV.
+    fn signaling_with(tlv: Tlv) -> Vec<u8> {
+        let mut tlvs = [0u8; 16];
+        let length = tlv.encode(&mut tlvs).unwrap();
+        let message = Message {
+            header: header(5),
+            body: Body::Signaling {
+                target: PortIdentity {
+                    clock: ClockIdentity(u64::MAX),
+                    port: u16::MAX,
+                },
+            },
+            tlvs: &tlvs[..length],
+        };
+        let mut octets = vec![0; message.encoded_len()];
+        message.encode(&mut octets).unwrap();
+        octets
+    }
+
+    fn gptp_data(direction: Direction, station: MacAddress, payload: &[u8]) -> Vec<u8> {
+        let fields = Data {
+            direction,
+            bssid: BSSID,
+            station,
+            other: if direction == Direction::Uplink {
+                BSSID
+            } else {
+                WIRED
+            },
+            tid: 6,
+            power_management: false,
+            protected: false,
+            sequence: 1,
+        };
+        build::data(&fields, ETHERTYPE_GPTP, None, payload)
+    }
+
+    /// Twelve seconds of Mode B beacons, the element refreshed every
+    /// 125 ms and, with `slows`, only every second after 6 s; gPTP-capable
+    /// Signaling to both stations every 500 ms, to the other one only
+    /// until 6 s with `stops`; and the station's message interval request
+    /// at 6 s.
+    fn interval_request(slows: bool, stops: bool) -> Builder {
+        let mut capture = mode_b(12, |_| (0, 0));
+        if slows {
+            capture = Builder::default();
+            let tsf_start: u64 = 5_000_000_000;
+            let mut at = 0;
+            let mut sequence = 0;
+            while at < 12 * SECOND {
+                let period = if at < 6 * SECOND {
+                    125 * MILLISECOND
+                } else {
+                    SECOND
+                };
+                let sampled_at = at / period * period;
+                let tsf = tsf_start + (sampled_at / 1_000) as u64;
+                let grandmaster = 1_700_000_000 * SECOND + sampled_at;
+                let mut elements = capabilities(true);
+                elements.extend_from_slice(&element(grandmaster, tsf, 0));
+                let beacon_tsf = tsf_start + (at / 1_000) as u64;
+                capture.add(at, build::beacon(BSSID, beacon_tsf, sequence, &elements));
+                at += 102_400_000;
+                sequence += 1;
+            }
+        }
+        let capable = signaling_with(Tlv::GptpCapable(GptpCapable {
+            tlv_type: 0x8000,
+            log_interval: 3,
+            flags: 0,
+        }));
+        let mut at = 0;
+        while at < 12 * SECOND {
+            capture.add(at, gptp_data(Direction::Downlink, STATION, &capable));
+            if !stops || at < 6 * SECOND {
+                capture.add(
+                    at + ms(1),
+                    gptp_data(Direction::Downlink, OTHER_STATION, &capable),
+                );
+            }
+            at += ms(500);
+        }
+        let request = signaling_with(Tlv::IntervalRequest(IntervalRequest {
+            tlv_type: 0x0002,
+            link_delay: 127,
+            time_sync: 127,
+            announce: 127,
+            flags: 0,
+            reserved: [0; 2],
+        }));
+        capture.add(6 * SECOND, gptp_data(Direction::Uplink, STATION, &request));
+        capture
+    }
+
+    #[test]
+    fn a_station_request_changes_only_what_it_gets() {
+        let pics = access_point(WirelessMode::ModeB);
+        let (verdict, summary) = interval_request(false, false).verdict(&pics, "WL-35.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // element-follows-station-request
+        let (verdict, summary) = interval_request(true, false).verdict(&pics, "WL-35.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("beacon element"), "{summary}");
+        let (verdict, summary) = interval_request(false, true).verdict(&pics, "WL-35.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains(&OTHER_STATION.to_string()), "{summary}");
+        let (verdict, _) = mode_b(12, |_| (0, 0)).verdict(&pics, "WL-35.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    /// Three associations, each followed by the station's first FTM
+    /// Request at `phases[i]` into a 125 ms sync interval.
+    fn associations(phases: [Nanos; 3]) -> Builder {
+        let ok = granted(STATUS_SUCCESSFUL, 0);
+        let recommended = FtmParameters::for_sync(-5, 3);
+        let mut asked = Vec::new();
+        let mut joined = Vec::new();
+        for (index, phase) in phases.iter().enumerate() {
+            let associated = index as i128 * 10 * SECOND + index as i128 * ms(37);
+            let interval = 125 * MILLISECOND;
+            let first = ((associated + ms(20)) / interval + 1) * interval + phase;
+            joined.push(associated);
+            asked.push((first, recommended, ok));
+            asked.push((first + interval, recommended, ok));
+        }
+        let mut capture = station_requests(&asked);
+        for (index, at) in joined.iter().enumerate() {
+            capture.add(
+                *at,
+                build::association_response(STATION, BSSID, index > 0, index as u16),
+            );
+        }
+        capture
+    }
+
+    #[test]
+    fn the_first_session_starts_at_a_random_phase() {
+        let pics = station(WirelessMode::ModeAFtm);
+        let (verdict, summary) = associations([ms(7), ms(50), ms(93)]).verdict(&pics, "WL-36.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // fixed-first-session-phase
+        let (verdict, summary) = associations([ms(7), ms(7), ms(8)]).verdict(&pics, "WL-36.1");
+        assert_eq!(verdict, Verdict::Warn);
+        assert!(summary.contains("same point"), "{summary}");
+        let ok = granted(STATUS_SUCCESSFUL, 0);
+        let none = station_requests(&[(0, FtmParameters::for_sync(-5, 3), ok)]);
+        let (verdict, _) = none.verdict(&pics, "WL-36.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn the_access_point_grants_both_burst_sizings() {
+        let mut pics = access_point(WirelessMode::ModeAFtm);
+        pics.wireless.mac = BSSID.to_string();
+        let ok = granted(STATUS_SUCCESSFUL, 0);
+        let incapable = granted(STATUS_INCAPABLE, 0);
+        let recommended = FtmParameters::for_sync(-5, 3);
+        let own = FtmParameters::for_sync(-3, 3);
+        let both = station_requests(&[(0, recommended, ok), (ms(125), own, ok)]);
+        let (verdict, summary) = both.verdict(&pics, "WL-37.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // refuses-log-minus-5-burst
+        let refused = station_requests(&[(0, recommended, incapable), (ms(5), own, ok)]);
+        let (verdict, summary) = refused.verdict(&pics, "WL-37.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("log -5"), "{summary}");
+        let one = station_requests(&[(0, recommended, ok)]);
+        let (verdict, _) = one.verdict(&pics, "WL-37.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    /// Mostly a small gap between the two samples, now and then a long
+    /// one, on the side `sign` gives: -1 below, as sampling the gPTP time
+    /// first does.
+    fn skewed(sign: i128) -> impl Fn(usize) -> (Nanos, u16) {
+        move |refresh| {
+            let index = refresh as i128;
+            let gap = if refresh % 7 == 3 {
+                (10 + index % 20) * MILLISECOND
+            } else {
+                (index % 3) * 100_000
+            };
+            (sign * gap, 0)
+        }
+    }
+
+    #[test]
+    fn the_gptp_time_is_sampled_first() {
+        let pics = access_point(WirelessMode::ModeB);
+        let (verdict, summary) = mode_b(10, skewed(-1)).verdict(&pics, "WL-38.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // tsf-sampled-first
+        let (verdict, summary) = mode_b(10, skewed(1)).verdict(&pics, "WL-38.1");
+        assert_eq!(verdict, Verdict::Warn);
+        assert!(summary.contains("above"), "{summary}");
+        let (verdict, summary) = mode_b(10, |_| (0, 0)).verdict(&pics, "WL-38.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let mut bare = Builder::default();
+        bare.add(0, build::beacon(BSSID, 0, 1, &[]));
+        let (verdict, _) = bare.verdict(&pics, "WL-38.1");
         assert_eq!(verdict, Verdict::Inconclusive);
     }
 }

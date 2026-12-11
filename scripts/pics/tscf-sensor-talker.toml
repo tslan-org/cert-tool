@@ -1,10 +1,11 @@
 # A Robotics TSCF Streams Profile sensor talker with two static sensor
-# streams and two reserved stream outputs: one that feeds a control loop,
-# in Class C, and one in Class B. For trying the sensor talker tests on a
-# virtual link:
+# streams, a static event stream, and two reserved stream outputs: one
+# that feeds a control loop, in Class C, and one in Class B. For trying
+# the sensor talker tests on a virtual link:
 #
 #   DUT=sim PICS=scripts/pics/tscf-sensor-talker.toml scripts/try-on-veth.sh -- \
-#       TSCF-01.1 TSCF-02.1 TSCF-03.1 TSCF-04.1 TSCF-05.1 TSCF-06.1 TSCF-07.1
+#       TSCF-01.1 TSCF-02.1 TSCF-03.1 TSCF-04.1 TSCF-05.1 TSCF-06.1 TSCF-07.1 \
+#       TSCF-23.1 TSCF-24.1 TSCF-25.1 TSCF-26.1
 roles = ["sensor-talker"]
 sr_classes = ["a", "b", "c"]
 
@@ -23,11 +24,19 @@ cycle_period_us = 4000
 stream_id = "02005e1000020001"
 destination = "03:00:5e:53:00:01"
 descriptor_index = 0
+described = true
 
 [[robotics.sensor_streams]]
 stream_id = "02005e1000020002"
 destination = "03:00:5e:53:00:02"
 descriptor_index = 1
+described = true
+
+[[robotics.event_streams]]
+stream_id = "02005e1000020003"
+destination = "03:00:5e:53:00:03"
+descriptor_index = 2
+described = true
 
 [[streams.outputs]]
 class = "c"

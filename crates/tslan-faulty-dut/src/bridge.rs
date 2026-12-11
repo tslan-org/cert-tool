@@ -95,6 +95,9 @@ pub enum BridgeFault {
     LongLeaveTime,
     /// Reads on past an invalid field in an MRPDU.
     ReadsPastInvalid,
+    /// Takes the Working Clock from a port that faces outside the robot
+    /// (`bridge.external_ports`) once a domain 1 Announce comes in on it.
+    ExternalPortTimeReceiver,
 }
 
 impl BridgeFault {
@@ -123,6 +126,7 @@ impl BridgeFault {
         Self::OversizedMrpdu,
         Self::LongLeaveTime,
         Self::ReadsPastInvalid,
+        Self::ExternalPortTimeReceiver,
     ];
 }
 
@@ -152,6 +156,7 @@ impl FaultKind for BridgeFault {
             Self::OversizedMrpdu => "bridge-oversized-mrpdu",
             Self::LongLeaveTime => "bridge-long-leave-time",
             Self::ReadsPastInvalid => "bridge-reads-past-invalid",
+            Self::ExternalPortTimeReceiver => "bridge-external-port-time-receiver",
         }
     }
 
@@ -177,6 +182,7 @@ impl FaultKind for BridgeFault {
             Self::OversizedMrpdu => "CORE-09",
             Self::LongLeaveTime => "CORE-10",
             Self::ReadsPastInvalid => "CORE-11",
+            Self::ExternalPortTimeReceiver => "ROBO-20",
         }
     }
 
@@ -223,6 +229,9 @@ impl FaultKind for BridgeFault {
             }
             Self::LongLeaveTime => "a bridge that keeps a withdrawn registration for 3 s",
             Self::ReadsPastInvalid => "a bridge that reads on past an invalid field in an MRPDU",
+            Self::ExternalPortTimeReceiver => {
+                "a bridge that takes the Working Clock from a port facing outside the robot"
+            }
         }
     }
 
@@ -242,6 +251,7 @@ impl FaultKind for BridgeFault {
             | Self::ClassCNotRegenerated
             | Self::OverReserves => tscf_pics(),
             Self::ClassCUnbounded => tscf_pics_without_class_c(),
+            Self::ExternalPortTimeReceiver => robotics_external_pics(),
             _ => bridge_pics(),
         }
     }
@@ -283,14 +293,21 @@ pub fn bridge_pics() -> Pics {
 /// might not.
 const WORKING_CLOCK_PORTS: [u8; 3] = [1, 2, 3];
 
+/// The port the robotics samples that name one face outside the robot
+/// on: port 0, the uplink.
+const EXTERNAL_PORTS: [u8; 1] = [0];
+
 /// A bridge of the Robotics and Robotics TSCF profiles, with SR classes
-/// A, B and C, relaying the Working Clock.
+/// A, B and C, relaying the Working Clock, its port 0 facing outside the
+/// robot.
 pub fn robotics_tscf_pics() -> Pics {
     let mut pics = bridge_pics();
     pics.profiles.push(claim("robotics", "1.0-draft"));
     pics.profiles.push(claim("robotics_tscf", "1.0-draft"));
     pics.sr_classes.insert(SrClass::C);
     pics.bridge.working_clock_ports = WORKING_CLOCK_PORTS.to_vec();
+    pics.bridge.external_ports = EXTERNAL_PORTS.to_vec();
+    pics.robotics.tier = 1;
     pics
 }
 
@@ -302,6 +319,15 @@ fn robotics_pics() -> Pics {
     pics.profiles.push(claim("robotics", "1.0-draft"));
     pics.sr_classes.insert(SrClass::C);
     pics.bridge.working_clock_ports = WORKING_CLOCK_PORTS.to_vec();
+    pics.robotics.tier = 1;
+    pics
+}
+
+/// A bridge of the Robotics profile alone, its port 0 facing outside the
+/// robot: what the fault on such ports is tried on.
+fn robotics_external_pics() -> Pics {
+    let mut pics = robotics_pics();
+    pics.bridge.external_ports = EXTERNAL_PORTS.to_vec();
     pics
 }
 

@@ -107,7 +107,7 @@ fn run_warns_first_of_the_tests_that_need_an_operator() {
         path(&out),
         "CALL-11.1",
         "CALL-24.1",
-        "CALL-14.1",
+        "CALL-40.1",
     ]);
     let output = text(&run);
     assert_eq!(run.status.code(), Some(0), "{output}");
@@ -118,7 +118,7 @@ fn run_warns_first_of_the_tests_that_need_an_operator() {
         .unwrap();
     assert_eq!(
         lines[plan + 1],
-        "warning: these tests need an operator at the DUT (CALL-11.1, CALL-14.1), as the DUT \
+        "warning: these tests need an operator at the DUT (CALL-11.1, CALL-40.1), as the DUT \
          does not answer tslan-cert's calls without a person: the simulated DUT plays the \
          operator"
     );

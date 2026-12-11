@@ -38,9 +38,9 @@ use tslan_cert_engine::lite::{
 use tslan_cert_engine::lite_ptp::{
     ANNOUNCE_TIMEOUT, LiteGrandmaster, PRIORITY1_CAPABLE, PRIORITY1_INCAPABLE, ptp_tag,
 };
-use tslan_cert_engine::pics::{Pics, ProfileClaim, Role, StreamPortPics};
+use tslan_cert_engine::pics::{Pics, ProfileClaim, Restart, Role, StreamPortPics};
 use tslan_cert_engine::sim::Emission;
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos};
+use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND, Verdict};
 
 use crate::{Fault, FaultKind, FaultyDut, earliest};
 
@@ -119,7 +119,57 @@ pub enum LiteFault {
     /// Reports standard AVB in GET_LITE_STATUS, though it runs AVB Lite.
     StatusNotActive,
     /// Answers SET_LITE_CONFIG as asked, and keeps its configuration.
-    ConfigIgnored,
+    ConfigUnreported,
+    /// Sends its gPTP Pdelay messages without the Endpoint Declaration
+    /// TLV.
+    NoEndpointTlv,
+    /// Takes no Endpoint Declaration TLV of the older type, `0x0003`.
+    IgnoresOldTlvType,
+    /// Falls back after 5 unanswered `Pdelay_Req`, not 9.
+    FallsBackEarly,
+    /// Goes back to gPTP when a gPTP peer asks it for peer delay after
+    /// the fallback.
+    PromotesBack,
+    /// Stays in AVB Lite when the link comes up again.
+    LatchSurvivesLinkUp,
+    /// Weighs the fallback only in the 10 s after the link comes up.
+    EvaluatesAtStartOnly,
+    /// Declares its talker's stream in MSRP after the fallback.
+    MsrpAfterFallback,
+    /// Falls back 30 s after the link comes up, with none of the
+    /// conditions met.
+    FallsBackUnprovoked,
+    /// Numbers its beacons from 0, not on from its `Pdelay_Req`.
+    BeaconSequenceRestarts,
+    /// Sends its beacon every 6 s.
+    BeaconEvery6s,
+    /// Stops its beacon once a `Pdelay_Resp` answers one.
+    BeaconStopsWhenAnswered,
+    /// Sends no unsolicited GET_LITE_STATUS response.
+    NoUnsolicitedStatus,
+    /// Sends no unsolicited GET_LITE_STATUS response when its offset
+    /// crosses 50 us.
+    NoOffsetAlarm,
+    /// Forgets SET_LITE_CONFIG's configuration when it restarts.
+    ConfigForgotten,
+    /// Sends its stream to its first listener alone.
+    OneCopyOnly,
+    /// Keeps its stream multicast once it has escalated.
+    StaysMulticast,
+    /// Moves its stream to the multicast address 300 ms before it declares
+    /// the address.
+    FramesBeforeDeclaration,
+    /// Its listener drops stream frames sent to a multicast address.
+    ListenerDropsMulticast,
+    /// Its listener withdraws and declares again when its talker's
+    /// address changes.
+    ListenerRelocksOnAddressChange,
+    /// Keeps the media VLAN 2 whatever it is set to.
+    MediaVlanFixed,
+    /// Drops the media VLAN's frames until a stream input is bound.
+    VlanFilteredUntilBound,
+    /// Drops untagged CVU SRP and media at media VLAN 0.
+    DropsUntaggedMedia,
 }
 
 impl LiteFault {
@@ -144,7 +194,29 @@ impl LiteFault {
         Self::UntaggedCvu,
         Self::UntaggedPtp,
         Self::StatusNotActive,
-        Self::ConfigIgnored,
+        Self::ConfigUnreported,
+        Self::NoEndpointTlv,
+        Self::IgnoresOldTlvType,
+        Self::FallsBackEarly,
+        Self::PromotesBack,
+        Self::LatchSurvivesLinkUp,
+        Self::EvaluatesAtStartOnly,
+        Self::MsrpAfterFallback,
+        Self::FallsBackUnprovoked,
+        Self::BeaconSequenceRestarts,
+        Self::BeaconEvery6s,
+        Self::BeaconStopsWhenAnswered,
+        Self::NoUnsolicitedStatus,
+        Self::NoOffsetAlarm,
+        Self::ConfigForgotten,
+        Self::OneCopyOnly,
+        Self::StaysMulticast,
+        Self::FramesBeforeDeclaration,
+        Self::ListenerDropsMulticast,
+        Self::ListenerRelocksOnAddressChange,
+        Self::MediaVlanFixed,
+        Self::VlanFilteredUntilBound,
+        Self::DropsUntaggedMedia,
     ];
 }
 
@@ -171,7 +243,29 @@ impl FaultKind for LiteFault {
             Self::UntaggedCvu => "lite-cvu-untagged",
             Self::UntaggedPtp => "lite-ptp-untagged",
             Self::StatusNotActive => "lite-status-not-active",
-            Self::ConfigIgnored => "lite-config-ignored",
+            Self::ConfigUnreported => "lite-config-unreported",
+            Self::NoEndpointTlv => "lite-no-endpoint-tlv",
+            Self::IgnoresOldTlvType => "lite-ignores-old-tlv-type",
+            Self::FallsBackEarly => "lite-falls-back-early",
+            Self::PromotesBack => "lite-promotes-back",
+            Self::LatchSurvivesLinkUp => "lite-latch-survives-link-up",
+            Self::EvaluatesAtStartOnly => "lite-evaluates-at-start-only",
+            Self::MsrpAfterFallback => "lite-msrp-after-fallback",
+            Self::FallsBackUnprovoked => "lite-falls-back-unprovoked",
+            Self::BeaconSequenceRestarts => "lite-beacon-sequence-restarts",
+            Self::BeaconEvery6s => "lite-beacon-every-6s",
+            Self::BeaconStopsWhenAnswered => "lite-beacon-stops-when-answered",
+            Self::NoUnsolicitedStatus => "lite-no-unsolicited-status",
+            Self::NoOffsetAlarm => "lite-no-offset-alarm",
+            Self::ConfigForgotten => "lite-config-forgotten",
+            Self::OneCopyOnly => "lite-one-copy-only",
+            Self::StaysMulticast => "lite-stays-multicast",
+            Self::FramesBeforeDeclaration => "lite-frames-before-declaration",
+            Self::ListenerDropsMulticast => "lite-listener-drops-multicast",
+            Self::ListenerRelocksOnAddressChange => "lite-listener-relocks-on-address-change",
+            Self::MediaVlanFixed => "lite-media-vlan-fixed",
+            Self::VlanFilteredUntilBound => "lite-vlan-filtered-until-bound",
+            Self::DropsUntaggedMedia => "lite-drops-untagged-media",
         }
     }
 
@@ -193,8 +287,24 @@ impl FaultKind for LiteFault {
             | Self::MulticastDelayResp => "LITE-01",
             Self::UntaggedCvu | Self::UntaggedPtp | Self::UntaggedMedia => "LITE-02",
             Self::BurstyMedia => "LITE-03",
-            Self::StatusNotActive | Self::ConfigIgnored => "LITE-05",
+            Self::StatusNotActive | Self::ConfigUnreported => "LITE-05",
             Self::NoGrandmasterLink => "LITE-07",
+            Self::NoEndpointTlv | Self::IgnoresOldTlvType => "LITE-09",
+            Self::FallsBackEarly
+            | Self::PromotesBack
+            | Self::LatchSurvivesLinkUp
+            | Self::EvaluatesAtStartOnly
+            | Self::MsrpAfterFallback => "LITE-10",
+            Self::FallsBackUnprovoked => "LITE-11",
+            Self::BeaconSequenceRestarts | Self::BeaconEvery6s | Self::BeaconStopsWhenAnswered => {
+                "LITE-12"
+            }
+            Self::NoUnsolicitedStatus | Self::NoOffsetAlarm => "LITE-13",
+            Self::ConfigForgotten => "LITE-14",
+            Self::OneCopyOnly | Self::StaysMulticast | Self::FramesBeforeDeclaration => "LITE-15",
+            Self::ListenerDropsMulticast | Self::ListenerRelocksOnAddressChange => "LITE-16",
+            Self::MediaVlanFixed => "LITE-17",
+            Self::VlanFilteredUntilBound | Self::DropsUntaggedMedia => "LITE-18",
         }
     }
 
@@ -224,15 +334,57 @@ impl FaultKind for LiteFault {
             Self::UntaggedCvu => "sends its CVU SRP untagged",
             Self::UntaggedPtp => "sends its PTP untagged, though it can tag it",
             Self::StatusNotActive => "reports standard AVB in GET_LITE_STATUS in AVB Lite",
-            Self::ConfigIgnored => "answers SET_LITE_CONFIG as asked and keeps its configuration",
+            Self::ConfigUnreported => {
+                "takes SET_LITE_CONFIG, but never reports escalation allowed in GET_LITE_STATUS"
+            }
+            Self::NoEndpointTlv => "sends its gPTP Pdelay messages without the Endpoint TLV",
+            Self::IgnoresOldTlvType => "takes no Endpoint TLV of the older type, 0x0003",
+            Self::FallsBackEarly => "falls back after 5 unanswered Pdelay_Req, not 9",
+            Self::PromotesBack => {
+                "goes back to gPTP when a gPTP peer asks after a fallback for silence"
+            }
+            Self::LatchSurvivesLinkUp => "stays in AVB Lite when the link comes up again",
+            Self::EvaluatesAtStartOnly => "weighs the fallback only in the 10 s after link-up",
+            Self::MsrpAfterFallback => "declares its talker's stream in MSRP after the fallback",
+            Self::FallsBackUnprovoked => "falls back 50 s after link-up with no condition met",
+            Self::BeaconSequenceRestarts => "numbers its beacons from 0",
+            Self::BeaconEvery6s => "sends its beacon every 6 s",
+            Self::BeaconStopsWhenAnswered => "stops its beacon once a lone Pdelay_Resp answers one",
+            Self::NoUnsolicitedStatus => "sends no unsolicited GET_LITE_STATUS response",
+            Self::NoOffsetAlarm => "sends no unsolicited status when its offset crosses 50 us",
+            Self::ConfigForgotten => "forgets SET_LITE_CONFIG's configuration when it restarts",
+            Self::OneCopyOnly => "sends its stream to its first listener alone",
+            Self::StaysMulticast => "keeps its stream multicast once it has escalated",
+            Self::FramesBeforeDeclaration => {
+                "moves its stream to the multicast address before it declares it"
+            }
+            Self::ListenerDropsMulticast => "its listener drops stream frames sent to multicast",
+            Self::ListenerRelocksOnAddressChange => {
+                "its listener withdraws and declares again when the talker's address changes"
+            }
+            Self::MediaVlanFixed => "keeps the media VLAN 2 whatever it is set to",
+            Self::VlanFilteredUntilBound => "drops the media VLAN's frames until an input is bound",
+            Self::DropsUntaggedMedia => "drops untagged CVU SRP and media at media VLAN 0",
         }
     }
 
     fn pics(&self) -> Pics {
         match self {
             Self::ListenerToAll | Self::ListenerTakesAny | Self::ListenerNoLeave => lite_listener(),
-            _ if self.requirement() == "LITE-04" => lite_talker(),
+            Self::ListenerDropsMulticast
+            | Self::ListenerRelocksOnAddressChange
+            | Self::VlanFilteredUntilBound
+            | Self::DropsUntaggedMedia => lite_listener(),
+            Self::ConfigForgotten => lite_restartable(),
+            _ if matches!(self.requirement(), "LITE-04" | "LITE-15") => lite_talker(),
             _ => lite_endpoint(),
+        }
+    }
+
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::FallsBackUnprovoked => Verdict::Warn,
+            _ => Verdict::Fail,
         }
     }
 }
@@ -285,9 +437,19 @@ pub(crate) fn lite_listener() -> Pics {
     pics
 }
 
+/// An AVB Lite endpoint that restarts on ATDECC REBOOT, with a stream
+/// output too, so every restart test applies to it.
+pub(crate) fn lite_restartable() -> Pics {
+    let mut pics = lite_endpoint();
+    pics.device.name = "restartable AVB Lite endpoint".to_owned();
+    pics.restart = Restart::AtdeccReboot;
+    pics.streams.outputs = vec![StreamPortPics::default()];
+    pics
+}
+
 /// The kinds of simulated DUT AVB Lite's tests run on.
 pub(crate) fn sample_pics() -> Vec<Pics> {
-    vec![lite_endpoint()]
+    vec![lite_endpoint(), lite_restartable()]
 }
 
 /// Whether a frame went to one station alone, which on its link is this
@@ -366,9 +528,83 @@ pub struct LiteEndpoint {
     /// When its stream's frames next go.
     next_media: Option<Nanos>,
     media_sequence: u8,
+    /// Its port's clock identity, which its gPTP and its beacon use.
+    identity: ClockIdentity,
+    /// A fallback a fault made, which gptp's `lite` module did not.
+    forced: Option<Reason>,
+    /// Whether the link is up, and since when.
+    link_up: bool,
+    armed_at: Option<Nanos>,
+    /// Its gPTP `Pdelay_Req` in a row with no response, for
+    /// [`LiteFault::FallsBackEarly`].
+    unanswered: u32,
+    /// The sequenceId of its latest gPTP `Pdelay_Req`, which its beacons
+    /// continue (profile 2.3).
+    last_request_sequence: Option<u16>,
+    beacon_next: u16,
+    beacons_sent: u32,
+    /// The latest beacon answered: its sequenceId, the first responder's
+    /// clock, and whether another answered it too.
+    beacon_answer: Option<(u16, ClockIdentity, bool)>,
+    /// The controllers registered for unsolicited notifications, and
+    /// their addresses.
+    registered: Vec<(::atdecc::EntityId, MacAddress)>,
+    unsolicited_sequence: u16,
+    /// The status it last reported, its offset left out, and whether the
+    /// offset was beyond the alarm threshold.
+    reported: Option<[u8; 30]>,
+    alarmed: bool,
+    /// Its follower's latest offset from the grandmaster, in nanoseconds.
+    offset: i32,
+    /// The media VLAN, 0 for priority tags only (profile 7).
+    media_vlan: u16,
+    /// The multicast address its stream escalated to, for
+    /// [`LiteFault::StaysMulticast`].
+    escalated_to: Option<MacAddress>,
+    /// The destination each talker its listener follows declares.
+    talker_destinations: std::collections::BTreeMap<u64, ::atdecc::MacAddress>,
+    /// What it has to send that came up outside a frame or a timeout, as
+    /// when the operator changed the media VLAN.
+    pending: Vec<Emission>,
 }
 
+/// How long after link-up a DUT with [`LiteFault::FallsBackUnprovoked`]
+/// falls back.
+const UNPROVOKED_AFTER: Nanos = 50 * SECOND;
+
+/// The unanswered `Pdelay_Req` after which a DUT with
+/// [`LiteFault::FallsBackEarly`] falls back.
+const EARLY_UNANSWERED: u32 = 5;
+
+/// The offset from the grandmaster that raises the alarm (profile 9), in
+/// nanoseconds.
+const OFFSET_ALARM: u32 = 50_000;
+
+/// How late a DUT with [`LiteFault::FramesBeforeDeclaration`] declares a
+/// multicast address.
+const LATE_DECLARATION: Nanos = 500 * MILLISECOND;
+
+/// Where a `Pdelay_Req` holds its sequenceId, and where its TLVs start.
+const SEQUENCE_ID_AT: usize = 30;
+const PDELAY_TLVS_AT: usize = 54;
+
 impl LiteEndpoint {
+    /// Sets how its participant admits listeners: escalation as
+    /// configured, then the link and fan-out it weighs them against.
+    fn admit(&mut self, at: Duration) {
+        let participant = &mut self.participant;
+        participant.set_escalation(at, self.escalation);
+        let (link_speed, fanout) = match self.fault {
+            // It refuses no one only where a good DUT would refuse.
+            Some(LiteFault::NoRefusal) if !self.escalation => (0, u8::MAX),
+            // A link of 100 Gb/s, as its admission sees it.
+            Some(LiteFault::ListenerTakesAny) => (100_000, FANOUT),
+            _ => (LINK_SPEED, FANOUT),
+        };
+        participant.set_link_speed(at, link_speed);
+        participant.set_fanout(at, usize::from(fanout));
+    }
+
     pub(crate) fn new(pics: &Pics, mac: MacAddress, fault: Option<LiteFault>) -> Self {
         let [a, b, c, d, e, f] = mac.0;
         let identity = ClockIdentity(u64::from_be_bytes([a, b, c, 0xff, 0xfe, d, e, f]));
@@ -409,8 +645,63 @@ impl LiteEndpoint {
             copies: Vec::new(),
             next_media: None,
             media_sequence: 0,
+            identity,
+            forced: None,
+            link_up: true,
+            armed_at: None,
+            unanswered: 0,
+            last_request_sequence: None,
+            beacon_next: 0,
+            beacons_sent: 0,
+            beacon_answer: None,
+            registered: Vec::new(),
+            unsolicited_sequence: 0,
+            reported: None,
+            alarmed: false,
+            offset: 0,
+            media_vlan: MEDIA_VLAN,
+            escalated_to: None,
+            talker_destinations: std::collections::BTreeMap::new(),
+            pending: Vec::new(),
         }
     }
+}
+
+/// The types of Endpoint Declaration TLV a Pdelay message carries: the
+/// current `0x8000`, and the older `0x0003`.
+fn endpoint_tlv_types(message: &[u8]) -> (bool, bool) {
+    let mut found = (false, false);
+    let mut at = PDELAY_TLVS_AT;
+    while let Some(head) = message.get(at..at + 4) {
+        let kind = u16::from_be_bytes([head[0], head[1]]);
+        let size = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let Some(body) = message.get(at + 4..at + 4 + size) else {
+            break;
+        };
+        if body.len() >= 7 && body[..7] == ::gptp::lite::ENDPOINT_TLV[4..11] {
+            match kind {
+                0x8000 => found.0 = true,
+                0x0003 => found.1 = true,
+                _ => {}
+            }
+        }
+        at += 4 + size;
+    }
+    found
+}
+
+/// Whether a CVU SRP command declares a talker's multicast address.
+fn declares_multicast(pdu: &[u8]) -> bool {
+    VendorUniquePdu::decode(pdu).is_ok_and(|pdu| {
+        pdu.payload.split_first().is_some_and(|(_, msrp)| {
+            msrp_declarations(msrp).iter().any(|declaration| {
+                declaration.declares()
+                    && declaration
+                        .talker
+                        .is_some_and(|talker| talker.destination.0 != [0; 6])
+            })
+        })
+    })
 }
 
 /// A CVU SRP command's message_kind and whether it withdraws a Talker
@@ -445,33 +736,58 @@ impl FaultyDut {
     /// it leaves gPTP's Pdelay exchange, and declares its talker's stream
     /// in CVU SRP.
     fn check_lite_fallback(&mut self, now: Nanos, out: &mut Vec<Emission>) {
-        if self.lite.active || self.lite.fallback.reason().is_none() {
+        if self.lite.active || self.lite_reason().is_none() {
             return;
         }
         let at = duration(now);
         self.lite.active = true;
         self.gptp.link.set_enabled(at, false);
-        let mut participant = Participant::new(::atdecc::MacAddress(self.mac.0), at);
-        if self.lite.fault == Some(LiteFault::NoRefusal) {
-            participant.set_fanout(at, usize::from(u8::MAX));
-        } else if self.lite.fault == Some(LiteFault::ListenerTakesAny) {
-            // A link of 100 Gb/s, as its admission sees it.
-            participant.set_link_speed(at, 100_000);
-            participant.set_fanout(at, usize::from(FANOUT));
-        } else {
-            participant.set_link_speed(at, LINK_SPEED);
-            participant.set_fanout(at, usize::from(FANOUT));
-        }
-        participant.set_escalation(at, self.lite.escalation);
-        if self.lite.talker {
-            participant.declare_talker(at, self.lite_sender(), stream_declaration(self.mac));
-        }
-        self.lite.participant = participant;
+        self.lite.beacon_next = match self.lite.fault {
+            Some(LiteFault::BeaconSequenceRestarts) => 0,
+            _ => self
+                .lite
+                .last_request_sequence
+                .map_or(0, |sequence| sequence.wrapping_add(1)),
+        };
+        self.lite.beacons_sent = 0;
+        self.lite.beacon_answer = None;
+        self.start_lite_participant(at);
         self.send_lite_cvu(now, out);
         self.lite.ptp.set_link(at, true);
         self.lite.ptp_started = Some(now);
         self.lite.role_due = Some(now + ANNOUNCE_TIMEOUT);
         self.lite.listen_due = Some(now);
+        // Its MSRP reservations go (profile 2.2).
+        self.update_srp(now);
+        self.transmit_mrp(out);
+        if self.lite.fault == Some(LiteFault::MsrpAfterFallback) && self.lite.talker {
+            self.declare_msrp_talker(now, &stream_declaration(self.mac), out);
+        }
+    }
+
+    /// A new CVU SRP participant, as on falling back: in its media VLAN,
+    /// declaring its talker's stream.
+    fn start_lite_participant(&mut self, at: Duration) {
+        let mut participant = Participant::new(::atdecc::MacAddress(self.mac.0), at);
+        participant.set_media_vlan(at, self.lite.media_vlan);
+        self.lite.participant = participant;
+        self.lite.admit(at);
+        if self.lite.talker {
+            let sender = self.lite_sender();
+            self.lite
+                .participant
+                .declare_talker(at, sender, stream_declaration(self.mac));
+        }
+    }
+
+    /// Whether it runs AVB Lite now, and so reserves nothing in MSRP.
+    pub(crate) fn lite_active(&self) -> bool {
+        self.lite.active
+    }
+
+    /// Why it runs AVB Lite: gptp's `lite` module's reason, or a fault's.
+    fn lite_reason(&self) -> Option<Reason> {
+        self.lite.fallback.reason().or(self.lite.forced)
     }
 
     /// Sends one period's frames of its stream: one to each copy, the
@@ -488,7 +804,11 @@ impl FaultyDut {
         };
         let tag = (self.lite.fault != Some(LiteFault::UntaggedMedia))
             .then(|| VlanTag::new(MEDIA_PRIORITY, self.lite.participant.media_vlan()));
-        for (index, copy) in self.lite.copies.iter().enumerate() {
+        let copies = match self.lite.fault {
+            Some(LiteFault::OneCopyOnly) => 1,
+            _ => usize::MAX,
+        };
+        for (index, copy) in self.lite.copies.iter().take(copies).enumerate() {
             for repeat in 0..frames {
                 let mut pdu = vec![0; MEDIA_FRAME_SIZE];
                 pdu[0] = AAF_SUBTYPE;
@@ -557,15 +877,17 @@ impl FaultyDut {
             let mut talkers = Vec::new();
             while let Some(event) = self.lite.participant.poll_event() {
                 match event {
-                    avb_lite::Event::Talker(stream_id)
-                        if self.lite.listening.contains(&stream_id) =>
-                    {
-                        talkers.push(stream_id);
+                    avb_lite::Event::Talker(stream_id) => {
+                        let moved = self.talker_moved(stream_id);
+                        if self.lite.listening.contains(&stream_id) {
+                            talkers.push((stream_id, moved));
+                        }
                     }
                     avb_lite::Event::Copies {
                         stream_id, copies, ..
                     } if stream_id == stream_declaration(self.mac).stream_id => {
                         self.lite.copies = copies.iter().map(|copy| MacAddress(copy.0)).collect();
+                        self.keep_multicast();
                         if !self.lite.copies.is_empty() && self.lite.next_media.is_none() {
                             self.lite.next_media = Some(now + MEDIA_PERIOD);
                         }
@@ -576,7 +898,10 @@ impl FaultyDut {
             if talkers.is_empty() {
                 break;
             }
-            for stream_id in talkers {
+            for (stream_id, moved) in talkers {
+                if moved {
+                    self.lite.participant.listen(at, stream_id, None);
+                }
                 self.lite.participant.listen(at, stream_id, Some(sender));
             }
         }
@@ -620,10 +945,12 @@ impl FaultyDut {
             }
             let tag = (self.lite.fault != Some(LiteFault::UntaggedCvu))
                 .then(|| VlanTag::new(MEDIA_PRIORITY, self.lite.participant.media_vlan()));
+            let late = self.lite.fault == Some(LiteFault::FramesBeforeDeclaration)
+                && declares_multicast(&pdu);
             out.push(Emission {
                 port: 0,
                 frame: tagged_frame(destination, self.mac, tag, AVTP_ETHERTYPE, &pdu),
-                delay: CVU_DELAY,
+                delay: CVU_DELAY + if late { LATE_DECLARATION } else { 0 },
                 token: None,
             });
         }
@@ -638,24 +965,49 @@ impl FaultyDut {
         let Some(inner) = untag(frame) else {
             return;
         };
+        if inner.tag.is_none() && inner.ethertype == AVTP_ETHERTYPE {
+            self.note_lite_registration(frame);
+        }
+        self.take_lite_frame(now, frame, &inner, out);
+        self.report_lite_status(out, None);
+    }
+
+    fn take_lite_frame(
+        &mut self,
+        now: Nanos,
+        frame: &Frame,
+        inner: &Inner,
+        out: &mut Vec<Emission>,
+    ) {
         match inner.ethertype {
             ::gptp::ETHERTYPE_GPTP if frame.destination == PDELAY_DESTINATION => {
-                self.lite
-                    .fallback
-                    .handle_message(duration(now), inner.payload);
+                let at = duration(now);
+                let (current, old) = endpoint_tlv_types(inner.payload);
+                let ignored = match self.lite.fault {
+                    Some(LiteFault::IgnoresOldTlvType) => old && !current,
+                    Some(LiteFault::EvaluatesAtStartOnly) => self.lite.fallback.settled(at),
+                    _ => false,
+                };
+                if !ignored {
+                    self.lite.fallback.handle_message(at, inner.payload);
+                }
+                self.note_lite_pdelay(now, inner.payload, current || old);
                 self.check_lite_fallback(now, out);
             }
             ::gptp::ETHERTYPE_GPTP
                 if self.lite.active
                     && (frame.destination == PTP_DESTINATION || individual(frame.destination)) =>
             {
-                self.handle_lite_ptp(now, frame, inner, out);
+                self.handle_lite_ptp(now, frame, *inner, out);
             }
             AVTP_ETHERTYPE if self.lite.active => {
                 // ACMP may bind or unbind a stream input: its listener
                 // looks once the module that takes ACMP has.
                 if acmp_of(frame).is_some() {
                     self.lite.listen_due = Some(now);
+                    return;
+                }
+                if self.lite_filters(inner) {
                     return;
                 }
                 let group = frame.destination.0[0] & 1 != 0;
@@ -680,6 +1032,17 @@ impl FaultyDut {
             return None;
         }
         let mut due = self.lite.fallback.poll_timeout().map(nanos);
+        if self.lite.fault == Some(LiteFault::FallsBackUnprovoked)
+            && !self.lite.active
+            && self.lite.link_up
+        {
+            due = earliest(
+                due,
+                self.lite
+                    .armed_at
+                    .map(|armed_at| armed_at + UNPROVOKED_AFTER),
+            );
+        }
         if self.lite.active {
             due = earliest(due, Some(nanos(self.lite.participant.poll_timeout())));
             due = earliest(due, self.lite.ptp.poll_timeout().map(nanos));
@@ -697,7 +1060,24 @@ impl FaultyDut {
         }
         let at = duration(now);
         self.lite.fallback.handle_timeout(at);
-        while let Some(beacon) = self.lite.fallback.poll_transmit() {
+        while let Some(mut beacon) = self.lite.fallback.poll_transmit() {
+            self.lite.beacons_sent = self.lite.beacons_sent.wrapping_add(1);
+            let skipped = match self.lite.fault {
+                Some(LiteFault::BeaconEvery6s) => self.lite.beacons_sent.is_multiple_of(2),
+                Some(LiteFault::BeaconStopsWhenAnswered) => self
+                    .lite
+                    .beacon_answer
+                    .is_some_and(|(_, _, several)| !several),
+                _ => false,
+            };
+            if skipped {
+                continue;
+            }
+            // Its sequenceId goes on from its gPTP Pdelay_Req (2.3).
+            if let Some(sequence) = beacon.get_mut(SEQUENCE_ID_AT..SEQUENCE_ID_AT + 2) {
+                sequence.copy_from_slice(&self.lite.beacon_next.to_be_bytes());
+            }
+            self.lite.beacon_next = self.lite.beacon_next.wrapping_add(1);
             self.emit(
                 PDELAY_DESTINATION,
                 ::gptp::ETHERTYPE_GPTP,
@@ -706,6 +1086,16 @@ impl FaultyDut {
                 None,
                 out,
             );
+        }
+        let unprovoked = self.lite.fault == Some(LiteFault::FallsBackUnprovoked)
+            && !self.lite.active
+            && self.lite.link_up
+            && self
+                .lite
+                .armed_at
+                .is_some_and(|armed_at| now >= armed_at + UNPROVOKED_AFTER);
+        if unprovoked {
+            self.lite.forced = Some(Reason::PdelayUnanswered);
         }
         self.check_lite_fallback(now, out);
         if self.lite.active {
@@ -730,6 +1120,7 @@ impl FaultyDut {
             }
             self.after_lite_ptp(now, out);
         }
+        self.report_lite_status(out, None);
     }
 
     /// The gPTP module's `Pdelay_Req`, each with its own token, tell the
@@ -752,7 +1143,18 @@ impl FaultyDut {
         }
         if token >> 16 == MessageType::PdelayReq as u64 {
             let sequence = (token & 0xffff) as u16;
-            self.lite.fallback.handle_request(duration(now), sequence);
+            let at = duration(now);
+            self.lite.last_request_sequence = Some(sequence);
+            self.lite.unanswered = self.lite.unanswered.saturating_add(1);
+            let at_start_only = self.lite.fault == Some(LiteFault::EvaluatesAtStartOnly);
+            if !(at_start_only && self.lite.fallback.settled(at)) {
+                self.lite.fallback.handle_request(at, sequence);
+            }
+            if self.lite.fault == Some(LiteFault::FallsBackEarly)
+                && self.lite.unanswered >= EARLY_UNANSWERED
+            {
+                self.lite.forced = Some(Reason::PdelayUnanswered);
+            }
             self.check_lite_fallback(now, out);
         }
     }
@@ -764,14 +1166,41 @@ impl FaultyDut {
             return;
         }
         let at = duration(now);
+        if self.lite.fault == Some(LiteFault::LatchSurvivesLinkUp) && self.lite.active {
+            // It keeps AVB Lite, and keeps gPTP off with it.
+            self.gptp.link.set_enabled(at, false);
+            if up && !self.lite.link_up {
+                // It declares its stream again on the new link, at its next timeout.
+                self.start_lite_participant(at);
+            }
+            self.lite.link_up = up;
+            return;
+        }
+        let comes_up = up && !self.lite.link_up;
+        self.lite.link_up = up;
         self.lite.fallback.set_link(at, up);
+        if comes_up {
+            self.lite.armed_at = Some(now);
+            self.lite.forced = None;
+            self.lite.unanswered = 0;
+        }
         if up {
+            let was_active = self.lite.active;
             self.lite.active = false;
+            if was_active {
+                // Back to standard AVB, and its MSRP declarations.
+                self.update_srp(now);
+            }
             self.lite.participant = Participant::new(::atdecc::MacAddress(self.mac.0), at);
+            self.lite
+                .participant
+                .set_media_vlan(at, self.lite.media_vlan);
             self.lite.recent.clear();
             self.lite.listening.clear();
             self.lite.copies.clear();
             self.lite.next_media = None;
+            self.lite.escalated_to = None;
+            self.lite.talker_destinations.clear();
         }
         self.lite.ptp.set_link(at, false);
         self.lite.grandmaster.stop();
@@ -802,10 +1231,10 @@ impl FaultyDut {
         if lite.talker {
             flags |= LiteFlags::EGRESS_VALID;
         }
-        if lite.escalation {
+        if lite.escalation && lite.fault != Some(LiteFault::ConfigUnreported) {
             flags |= LiteFlags::ESCALATION_ALLOWED;
         }
-        let fallback_reason = match lite.fallback.reason() {
+        let fallback_reason = match self.lite_reason() {
             _ if !active => FallbackReason::NONE,
             Some(Reason::EndpointTlv) => FallbackReason::ENDPOINT_TLV,
             Some(Reason::PdelayUnanswered) => FallbackReason::PDELAY_UNANSWERED,
@@ -828,12 +1257,12 @@ impl FaultyDut {
                 PtpProfile::GPTP
             },
             ptp_domain: 0,
-            media_vlan_id: MEDIA_VLAN,
+            media_vlan_id: lite.media_vlan,
             unicast_fanout_limit: if lite.talker { FANOUT } else { 0 },
             link_speed: LINK_SPEED,
             committed_egress: committed,
             grandmaster: ::atdecc::ClockIdentity(grandmaster.0),
-            offset_from_grandmaster: 0,
+            offset_from_grandmaster: if following { lite.offset } else { 0 },
         }
     }
 
@@ -856,15 +1285,9 @@ impl FaultyDut {
         {
             return AemStatus::BAD_ARGUMENTS;
         }
-        if self.lite.fault == Some(LiteFault::ConfigIgnored) {
-            return AemStatus::SUCCESS;
-        }
         self.lite.escalation = config_flags & LiteConfigFlags::ESCALATION_ALLOWED.0 != 0;
         if self.lite.active {
-            let escalation = self.lite.escalation;
-            self.lite
-                .participant
-                .set_escalation(duration(now), escalation);
+            self.lite.admit(duration(now));
             self.send_lite_cvu(now, out);
         }
         AemStatus::SUCCESS
@@ -899,7 +1322,7 @@ impl FaultyDut {
             AemStatus::SUCCESS
         } else if command_type == LiteCommandType::SET_LITE_CONFIG {
             let status = self.configure_lite(now, &data, out);
-            if status == AemStatus::SUCCESS && self.lite.fault != Some(LiteFault::ConfigIgnored) {
+            if status == AemStatus::SUCCESS {
                 let flags = if self.lite.escalation {
                     LiteConfigFlags::ESCALATION_ALLOWED.0
                 } else {
@@ -934,6 +1357,8 @@ impl FaultyDut {
                 out,
             );
         }
+        // The controller that changed it has its answer, not a notice.
+        self.report_lite_status(out, Some(pdu.header.controller_entity_id));
     }
 
     /// The grandmaster's time when its own clock reads `local`: the
@@ -1009,6 +1434,12 @@ impl FaultyDut {
         };
         self.lite.ptp.set_asymmetry(asymmetry);
         if let Some(line) = self.lite.ptp.time_line() {
+            // The offset: the new Sync's time against the last line's.
+            if self.lite.line.is_some_and(|(at, ..)| at != line.0) {
+                let offset = line.1 - self.lite_time(line.0);
+                self.lite.offset =
+                    i32::try_from(offset).unwrap_or(if offset < 0 { i32::MIN } else { i32::MAX });
+            }
             self.lite.line = Some(line);
         }
         let own = self.lite.grandmaster.system();
@@ -1095,6 +1526,235 @@ impl FaultyDut {
                 .ptp
                 .handle_transmit_time(MessageType::DelayReq, sequence, local);
         }
+    }
+}
+
+impl FaultyDut {
+    /// The operator was asked at `now` to do `task` on the AVB Lite side,
+    /// such as setting the media VLAN: whether it plays that part.
+    pub(crate) fn ask_lite_operator(
+        &mut self,
+        now: Nanos,
+        task: tslan_cert_engine::OperatorTask,
+    ) -> bool {
+        let tslan_cert_engine::OperatorTask::SetMediaVlan { vlan } = task else {
+            return false;
+        };
+        if !self.lite.capable {
+            return false;
+        }
+        if self.lite.fault != Some(LiteFault::MediaVlanFixed) {
+            self.lite.media_vlan = vlan & 0x0fff;
+            if self.lite.active {
+                let at = duration(now);
+                self.lite.participant.set_media_vlan(at, vlan);
+                let mut out = Vec::new();
+                self.send_lite_cvu(now, &mut out);
+                self.lite.pending.extend(out);
+            }
+        }
+        true
+    }
+
+    /// Takes REGISTER_UNSOLICITED_NOTIFICATION and its DEREGISTER, which
+    /// its unsolicited GET_LITE_STATUS goes by.
+    fn note_lite_registration(&mut self, frame: &Frame) {
+        let Ok(pdu) = ::atdecc::AemPdu::decode(&frame.payload) else {
+            return;
+        };
+        if pdu.header.message_type != AecpMessageType::AEM_COMMAND
+            || pdu.header.target_entity_id != self.entity_id()
+        {
+            return;
+        }
+        let controller = pdu.header.controller_entity_id;
+        match pdu.command_type {
+            ::atdecc::AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
+                self.lite
+                    .registered
+                    .retain(|(known, _)| *known != controller);
+                self.lite.registered.push((controller, frame.source));
+            }
+            ::atdecc::AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
+                self.lite
+                    .registered
+                    .retain(|(known, _)| *known != controller);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether it answers an AEM command for AVB Lite: the registration
+    /// for unsolicited notifications.
+    pub(crate) fn answers_lite_aem(&self, command_type: ::atdecc::AemCommandType) -> bool {
+        self.lite.capable
+            && matches!(
+                command_type,
+                ::atdecc::AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION
+                    | ::atdecc::AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION
+            )
+    }
+
+    /// Sends GET_LITE_STATUS unsolicited to each registered controller but
+    /// `except` when a field other than the offset changed, or the offset
+    /// crossed the alarm threshold (profile 2.4).
+    fn report_lite_status(&mut self, out: &mut Vec<Emission>, except: Option<::atdecc::EntityId>) {
+        out.append(&mut self.lite.pending);
+        let status = self.lite_status();
+        let plain = LiteStatus {
+            offset_from_grandmaster: 0,
+            ..status
+        };
+        let bytes = plain.to_bytes();
+        let alarm = status.offset_from_grandmaster.unsigned_abs() > OFFSET_ALARM;
+        let first = self.lite.reported.is_none();
+        let changed = self.lite.reported.is_some_and(|before| before != bytes);
+        let crossed =
+            alarm != self.lite.alarmed && self.lite.fault != Some(LiteFault::NoOffsetAlarm);
+        self.lite.reported = Some(bytes);
+        self.lite.alarmed = alarm;
+        if first || !(changed || crossed) || self.lite.fault == Some(LiteFault::NoUnsolicitedStatus)
+        {
+            return;
+        }
+        let mut payload = (0x8000 | LiteCommandType::GET_LITE_STATUS.0)
+            .to_be_bytes()
+            .to_vec();
+        payload.extend_from_slice(&status.to_bytes());
+        for (controller, mac) in self.lite.registered.clone() {
+            if Some(controller) == except {
+                continue;
+            }
+            self.lite.unsolicited_sequence = self.lite.unsolicited_sequence.wrapping_add(1);
+            let response = VendorUniquePdu {
+                header: AecpHeader {
+                    message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
+                    status: AemStatus::SUCCESS.0,
+                    target_entity_id: self.entity_id(),
+                    controller_entity_id: controller,
+                    sequence_id: self.lite.unsolicited_sequence,
+                },
+                protocol_id: STATUS_PROTOCOL_ID,
+                payload: &payload,
+            };
+            let mut encoded = vec![0; AecpHeader::LEN + 6 + payload.len()];
+            if let Ok(length) = response.encode(&mut encoded) {
+                encoded.truncate(length);
+                self.emit(mac, AVTP_ETHERTYPE, encoded, STATUS_TURNAROUND, None, out);
+            }
+        }
+    }
+
+    /// What a gPTP Pdelay message tells the faults: a response to its own
+    /// request or beacon, or another peer asking for peer delay.
+    fn note_lite_pdelay(&mut self, now: Nanos, payload: &[u8], endpoint: bool) {
+        let Ok(message) = Message::decode(payload) else {
+            return;
+        };
+        match message.body {
+            Body::PdelayResp { requesting, .. } if requesting.clock == self.lite.identity => {
+                self.lite.unanswered = 0;
+                if self.lite.active {
+                    let sequence = message.header.sequence_id;
+                    let responder = message.header.source.clock;
+                    self.lite.beacon_answer = match self.lite.beacon_answer {
+                        Some((answered, first, _))
+                            if answered == sequence && first != responder =>
+                        {
+                            Some((answered, first, true))
+                        }
+                        Some(same) if same.0 == sequence => Some(same),
+                        _ => Some((sequence, responder, false)),
+                    };
+                }
+            }
+            Body::PdelayReq { .. }
+                if !endpoint
+                    && message.header.source.clock != self.lite.identity
+                    && self.lite.active
+                    && self.lite.fault == Some(LiteFault::PromotesBack)
+                    && self.lite_reason() == Some(Reason::PdelayUnanswered) =>
+            {
+                // Back to gPTP, as if the link had come up again.
+                let at = duration(now);
+                self.set_lite_link(now, false);
+                self.set_lite_link(now, true);
+                self.gptp.link.set_enabled(at, true);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether its listener drops a CVU SRP command as its VLAN filter
+    /// would, with the faults of LITE-18.
+    fn lite_filters(&self, inner: &Inner) -> bool {
+        match self.lite.fault {
+            Some(LiteFault::VlanFilteredUntilBound) => {
+                let unbound = self.srp.inputs.iter().all(|input| input.binding.is_none());
+                unbound
+                    && self.lite.media_vlan != 0
+                    && inner
+                        .tag
+                        .is_some_and(|tag| tag.vlan_id == self.lite.media_vlan)
+            }
+            Some(LiteFault::DropsUntaggedMedia) => self.lite.media_vlan == 0 && inner.tag.is_none(),
+            _ => false,
+        }
+    }
+
+    /// Whether its listener drops a stream frame, as one that takes no
+    /// multicast does.
+    pub(crate) fn lite_drops_stream_frame(&self, frame: &Frame) -> bool {
+        self.lite.active
+            && self.lite.fault == Some(LiteFault::ListenerDropsMulticast)
+            && frame.destination.0[0] & 1 != 0
+    }
+
+    /// With [`LiteFault::StaysMulticast`], keeps its stream on the
+    /// multicast address it escalated to.
+    fn keep_multicast(&mut self) {
+        if let [only] = self.lite.copies[..]
+            && only.0[0] & 1 != 0
+        {
+            self.lite.escalated_to = Some(only);
+        }
+        if self.lite.fault == Some(LiteFault::StaysMulticast)
+            && let Some(multicast) = self.lite.escalated_to
+            && !self.lite.copies.is_empty()
+        {
+            self.lite.copies = vec![multicast];
+        }
+    }
+
+    /// With [`LiteFault::ListenerRelocksOnAddressChange`], whether the
+    /// talker of a stream its listener follows declared another address.
+    fn talker_moved(&mut self, stream_id: u64) -> bool {
+        let destination = self
+            .lite
+            .participant
+            .talker(stream_id)
+            .map(|(declaration, _)| declaration.destination);
+        let before = match destination {
+            Some(destination) => self.lite.talker_destinations.insert(stream_id, destination),
+            None => self.lite.talker_destinations.remove(&stream_id),
+        };
+        self.lite.fault == Some(LiteFault::ListenerRelocksOnAddressChange)
+            && before.is_some()
+            && destination.is_some()
+            && before != destination
+    }
+
+    /// Restarts its AVB Lite as a restart of the device does: from the
+    /// link coming up, with the configuration it stores.
+    pub(crate) fn restart_lite(&mut self, now: Nanos) {
+        if !self.lite.capable {
+            return;
+        }
+        if self.lite.fault == Some(LiteFault::ConfigForgotten) {
+            self.lite.escalation = false;
+        }
+        self.set_lite_link(now, false);
+        self.set_lite_link(now, self.srp_link_up());
     }
 }
 

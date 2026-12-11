@@ -24,7 +24,7 @@ use crate::robotics::duration_text;
 use crate::{Observes, Pics, TestCase};
 
 /// The tests of the Robotics TSCF Streams Profile's SR classes.
-pub static TESTS: [TestCase; 4] = [
+pub static TESTS: [TestCase; 5] = [
     TestCase {
         id: "TSCF-04.1",
         requirement: "TSCF-04",
@@ -83,6 +83,20 @@ pub static TESTS: [TestCase; 4] = [
         ports: 1,
         run: class_c_domain,
     },
+    TestCase {
+        id: "TSCF-33.1",
+        requirement: "TSCF-33",
+        title: "Control stream TSpec",
+        purpose: "Acts as the DUT's neighbor with MSRP and declares Classes A, B and C. Each \
+            control stream must be advertised in Class C, and with a Listener Ready its TSpec \
+            must cover what it sends: MaxFrameSize at least its largest AVTPDU, and \
+            MaxIntervalFrames the AVTPDUs it sends each 500 µs Class C interval.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: reserved_controllers,
+        ports: 1,
+        run: controller_tspec,
+    },
 ];
 
 /// How long the DUT has to declare or change a Talker Advertise.
@@ -120,7 +134,7 @@ fn reserved_talkers(pics: &Pics, role: Role, not_role: &'static str) -> Option<&
         return Some(not_role);
     }
     if pics.streams.statically_provisioned {
-        return Some("the DUT's streams are statically provisioned, so it runs no MRP");
+        return Some("the DUT's streams are statically provisioned, so it need not run MRP");
     }
     pics.streams
         .outputs
@@ -747,6 +761,63 @@ fn run_class_c_domain(
     Ok(Ok(format!(
         "{checked} Class C stream(s) advertised and tagged on the declared priority 5 and VLAN \
          3, MaxIntervalFrames counted in the {} Class C interval",
+        duration_text(class_interval(SrClass::C))
+    )))
+}
+
+/// TSCF-33.1: each control stream's TSpec in Class C.
+fn controller_tspec(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let classes = wanted_classes(pics);
+    let mut domains = classes_a_and_b();
+    domains.push((SrClass::C, class_domain(SrClass::C)));
+    let mut session = match open(harness, &classes, domains)? {
+        Ok(session) => session,
+        Err(outcome) => return Ok(outcome),
+    };
+    let result = run_controller_tspec(harness, &mut session)?;
+    close(harness, &mut session)?;
+    Ok(match result {
+        Ok(summary) => Outcome::pass(summary, session.evidence),
+        Err(outcome) => outcome,
+    })
+}
+
+/// The steps of [`controller_tspec`]: the summary, or the outcome of the
+/// first step that does not pass.
+fn run_controller_tspec(
+    harness: &mut dyn Harness,
+    session: &mut Session,
+) -> Result<Result<String, Outcome>, HarnessError> {
+    for output in 0..session.outputs.len() {
+        let talker = match expect_class(
+            harness,
+            session,
+            output,
+            SrClass::C,
+            "while its port declares Class C",
+        )? {
+            Ok(talker) => talker,
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        let frames = match capture(harness, session, output)? {
+            Ok(frames) => frames,
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        let name = session.outputs[output].describe();
+        for check in [
+            check_frame_size(&name, &talker, &frames),
+            check_interval_frames(&name, &talker, SrClass::C, &frames),
+        ] {
+            match check {
+                Ok(text) => session.evidence.push(note(harness.now(), text)),
+                Err(text) => return Ok(Err(Outcome::fail(text, session.evidence.clone()))),
+            }
+        }
+    }
+    Ok(Ok(format!(
+        "{} control stream(s) in Class C, each TSpec covering its largest AVTPDU and its \
+         AVTPDUs in the {} Class C interval",
+        session.outputs.len(),
         duration_text(class_interval(SrClass::C))
     )))
 }

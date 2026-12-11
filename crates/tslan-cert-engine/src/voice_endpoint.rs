@@ -5,7 +5,8 @@
 //! answers ENTITY_DISCOVER, the four commands of the voice protocol and
 //! REGISTER_UNSOLICITED_NOTIFICATION, answers every other AEM command
 //! NOT_IMPLEMENTED, and logs every AECP command addressed to it, with its
-//! time and sender, for the tests to judge.
+//! time and sender, for the tests to judge. A test can have it detect a
+//! voice event, which it sends to its registered controllers.
 
 use atdecc::{
     AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
@@ -76,6 +77,12 @@ pub struct EndpointPeer {
     pub log: Vec<ReceivedCommand>,
     /// The controllers registered for its unsolicited notifications.
     pub registered: Vec<EntityId>,
+    /// The latest event it sent, which VOICE_EVENT returns.
+    pub latest_event: Event,
+    /// Each registered controller and the MAC address it registered from.
+    registered_from: Vec<(EntityId, MacAddress)>,
+    /// The sequence ID of its next unsolicited response.
+    unsolicited_sequence: u16,
     next_advertisement: Option<Nanos>,
     available_index: u32,
 }
@@ -114,6 +121,9 @@ impl EndpointPeer {
             },
             log: Vec::new(),
             registered: Vec::new(),
+            latest_event: Event::default(),
+            registered_from: Vec::new(),
+            unsolicited_sequence: 0x3c00,
             next_advertisement: None,
             available_index: 0,
         }
@@ -204,7 +214,7 @@ impl EndpointPeer {
                 }
                 Err(_) => (AemStatus::BAD_ARGUMENTS, Vec::new()),
             },
-            VoiceCommand::VOICE_EVENT => (AemStatus::SUCCESS, Event::default().encode()),
+            VoiceCommand::VOICE_EVENT => (AemStatus::SUCCESS, self.latest_event.encode()),
             _ => (AemStatus::NOT_IMPLEMENTED, Vec::new()),
         }
     }
@@ -254,11 +264,17 @@ impl EndpointPeer {
                         if !self.registered.contains(&controller) {
                             self.registered.push(controller);
                         }
+                        self.registered_from
+                            .retain(|(registered, _)| *registered != controller);
+                        self.registered_from
+                            .push((controller, received.frame.source));
                         AemStatus::SUCCESS
                     }
                     AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
                         self.registered
                             .retain(|registered| *registered != controller);
+                        self.registered_from
+                            .retain(|(registered, _)| *registered != controller);
                         AemStatus::SUCCESS
                     }
                     _ => AemStatus::NOT_IMPLEMENTED,
@@ -341,6 +357,63 @@ impl EndpointPeer {
                 }
             }
         }
+    }
+
+    /// Detects an event of `event_type` now: numbers it one more than the
+    /// latest (§4.6), stamps it with the tester's clock, and sends it to
+    /// every registered controller as an unsolicited VOICE_EVENT response.
+    pub fn send_event(
+        &mut self,
+        harness: &mut dyn Harness,
+        event_type: u8,
+    ) -> Result<Event, HarnessError> {
+        let event = Event {
+            event_sequence: Event::next_sequence(self.latest_event.event_sequence),
+            event_type,
+            event_detail: 0,
+            event_time: u64::try_from(harness.now()).unwrap_or(0),
+            event_span_ns: 0,
+        };
+        self.latest_event = event;
+        self.status.last_event_sequence = event.event_sequence;
+        self.repeat_event(harness)?;
+        Ok(event)
+    }
+
+    /// Sends its events to `controller` at `destination` too, as though
+    /// that controller had registered for its notifications.
+    pub fn send_events_to(&mut self, controller: EntityId, destination: MacAddress) {
+        if !self
+            .registered_from
+            .iter()
+            .any(|(registered, _)| *registered == controller)
+        {
+            self.registered_from.push((controller, destination));
+        }
+    }
+
+    /// Sends the latest event again, with its `event_sequence`, to every
+    /// registered controller, as §4.6 lets an endpoint.
+    pub fn repeat_event(&mut self, harness: &mut dyn Harness) -> Result<(), HarnessError> {
+        let data = self.latest_event.encode();
+        for (controller, destination) in self.registered_from.clone() {
+            let header = AecpHeader {
+                message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
+                status: AemStatus::SUCCESS.0,
+                target_entity_id: self.entity,
+                controller_entity_id: controller,
+                sequence_id: self.unsolicited_sequence,
+            };
+            self.unsolicited_sequence = self.unsolicited_sequence.wrapping_add(1);
+            let message = VoiceMessage {
+                unsolicited: true,
+                command: VoiceCommand::VOICE_EVENT,
+                stream_output_index: 0,
+                data: &data,
+            };
+            self.reply(harness, destination, message.encode(&header))?;
+        }
+        Ok(())
     }
 
     /// The commands of one kind, in order.

@@ -72,6 +72,7 @@ impl FaultyDut {
                     input.probes = 0;
                 }
                 input.next_probe = Some(now);
+                input.probes = 0;
             }
             AcmpMessageType::DISCONNECT_RX_COMMAND => {
                 let input = &mut self.srp.inputs[index];
@@ -117,6 +118,7 @@ impl FaultyDut {
     /// Takes a talker's answer to its CONNECT_TX: the stream's ID,
     /// destination and VLAN.
     fn take_probe_answer(&mut self, now: Nanos, pdu: &Acmpdu) {
+        let keeps_stored = self.srp_fault() == Some(SrpFault::KeepsStoredStreamId);
         if pdu.status != AcmpStatus::SUCCESS || pdu.stream_id.0 == 0 {
             return;
         }
@@ -129,6 +131,9 @@ impl FaultyDut {
         if binding.talker_entity != pdu.talker_entity_id.0
             || binding.talker_unique_id != pdu.talker_unique_id
         {
+            return;
+        }
+        if keeps_stored && binding.stream_id != 0 {
             return;
         }
         binding.stream_id = pdu.stream_id.0;
@@ -160,6 +165,11 @@ impl FaultyDut {
                 ListenerState::AskingFailed
             } else {
                 ListenerState::Ready
+            };
+            let state = if self.srp_fault() == Some(SrpFault::ReadyOnTalkerFailed) {
+                ListenerState::Ready
+            } else {
+                state
             };
             let given_up = impatient && !binding.ready_once && now - binding.bound_at > PATIENCE;
             if given_up {
@@ -251,6 +261,9 @@ impl FaultyDut {
         let Some(stream_id) = avtp_stream_id(&frame.payload) else {
             return;
         };
+        if self.lite_drops_stream_frame(frame) {
+            return;
+        }
         let accepts_any = self.srp_fault() == Some(SrpFault::AcceptsAnyFormat);
         let plays_audio = self.pics.audio.listener_channels > 0;
         for input in &mut self.srp.inputs {

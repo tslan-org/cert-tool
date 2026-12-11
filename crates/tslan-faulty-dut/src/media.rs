@@ -30,7 +30,7 @@ use tslan_cert_engine::pics::{
     StreamsPics, VideoPics,
 };
 use tslan_cert_engine::playback::{self, AudioRecording};
-use tslan_cert_engine::{MILLISECOND, Nanos, SECOND};
+use tslan_cert_engine::{MILLISECOND, Nanos, SECOND, Verdict};
 
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
@@ -56,6 +56,9 @@ pub enum MediaFault {
     SecondChannel,
     /// BA-07: a listener whose output 1 plays channel 2, and channel 1 nowhere.
     ListenerSkipsFirst,
+    /// BA-08: a Class B stream sent at Class A's frame rate, 6-sample
+    /// frames 8000 times a second.
+    ClassBAtClassARate,
     /// EA-01: no Class A at 48 kHz, on an Extended Audio endpoint.
     NoClassAAt48,
     /// EA-02: 96 and 192 kHz in 24-bit samples packed in 3 octets.
@@ -84,13 +87,13 @@ pub enum MediaFault {
     /// BV-09: full range in the VUI, the colour not described.
     FullRangeUndescribed,
     /// BV-10: MJPEG AVTPDUs of 1624 octets, from a stream output that
-    /// reserves 1500.
+    /// reserves 1000.
     OversizeVideo,
     /// BV-11: `tv` set in every MJPEG AVTPDU.
     TvEverywhere,
     /// BV-12: H.264 parameter sets in STAP-B, of the interleaved mode.
     StapB,
-    /// BV-13: 1600-octet AVTPDUs reserved for video.
+    /// BV-13: 1600-octet AVTPDUs reserved for video at 1080p.
     WideReservation,
     /// BV-14: each MJPEG frame's AVTPDUs in a burst, 12 µs apart.
     BurstyVideo,
@@ -104,11 +107,17 @@ pub enum MediaFault {
     No720pAccepted,
     /// BV-27: MJPEG accepted at 1080p in type 1 only.
     OneTypeAt1080p,
+    /// BV-28: MJPEG offered, and no H.264.
+    NoH264Offered,
+    /// BV-29: H.264 with a 4:3 sample aspect ratio in its VUI.
+    NonSquarePixels,
+    /// BV-30: 1500-octet AVTPDUs reserved for video at 720p.
+    FullReservationAt720p,
 }
 
 impl MediaFault {
     /// Every media fault.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 34] = [
         Self::PackedSamples,
         Self::NoClassB,
         Self::NoClassA,
@@ -139,6 +148,10 @@ impl MediaFault {
         Self::WrongFrameRate,
         Self::No720pAccepted,
         Self::OneTypeAt1080p,
+        Self::ClassBAtClassARate,
+        Self::NoH264Offered,
+        Self::NonSquarePixels,
+        Self::FullReservationAt720p,
     ];
 }
 
@@ -175,6 +188,10 @@ impl FaultKind for MediaFault {
             Self::WrongFrameRate => "wrong-frame-rate",
             Self::No720pAccepted => "no-720p-accepted",
             Self::OneTypeAt1080p => "one-type-at-1080p",
+            Self::ClassBAtClassARate => "class-b-at-class-a-rate",
+            Self::NoH264Offered => "no-h264-offered",
+            Self::NonSquarePixels => "non-square-pixels",
+            Self::FullReservationAt720p => "full-720p-reservation",
         }
     }
 
@@ -209,6 +226,10 @@ impl FaultKind for MediaFault {
             Self::WrongFrameRate => "BV-17",
             Self::No720pAccepted => "BV-20",
             Self::OneTypeAt1080p => "BV-27",
+            Self::ClassBAtClassARate => "BA-08",
+            Self::NoH264Offered => "BV-28",
+            Self::NonSquarePixels => "BV-29",
+            Self::FullReservationAt720p => "BV-30",
         }
     }
 
@@ -235,21 +256,35 @@ impl FaultKind for MediaFault {
             Self::HighProfile => "sends H.264 in the High profile at level 4.2",
             Self::RareIdr => "sends an IDR picture every 2 s",
             Self::FullRangeUndescribed => "says full range in its VUI without its colour",
-            Self::OversizeVideo => "sends MJPEG AVTPDUs of 1624 octets on 1500 reserved",
+            Self::OversizeVideo => "sends MJPEG AVTPDUs of 1624 octets on 1000 reserved",
             Self::TvEverywhere => "sets tv in every MJPEG AVTPDU",
             Self::StapB => "sends H.264 parameter sets in STAP-B",
-            Self::WideReservation => "reserves 1600-octet AVTPDUs for its video",
+            Self::WideReservation => "reserves 1600-octet AVTPDUs for its 1080p video",
             Self::BurstyVideo => "sends each MJPEG frame's AVTPDUs in a burst",
             Self::UnlistedSize => "sends MJPEG at 1080p from an output that lists 720p only",
             Self::WrongFrameRate => "reports 25 frames a second for a stream of 30",
             Self::No720pAccepted => "lists MJPEG inputs at 1080p only",
             Self::OneTypeAt1080p => "lists MJPEG inputs at 1080p in type 1 only",
+            Self::ClassBAtClassARate => "sends a Class B stream in 6-sample frames, 8000 a second",
+            Self::NoH264Offered => "offers MJPEG and no H.264",
+            Self::NonSquarePixels => "sends H.264 with a 4:3 sample aspect ratio",
+            Self::FullReservationAt720p => "reserves 1500-octet AVTPDUs for its 720p video",
+        }
+    }
+
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::ClassBAtClassARate | Self::NoH264Offered | Self::FullReservationAt720p => {
+                Verdict::Warn
+            }
+            _ => Verdict::Fail,
         }
     }
 
     fn pics(&self) -> Pics {
         let packed_stereo = packed_format(aaf_24_in_32(BASIC_RATE, SrClass::B, 2));
         let class_a_stereo = aaf_24_in_32(BASIC_RATE, SrClass::A, 2);
+        let class_b_stereo = aaf_24_in_32(BASIC_RATE, SrClass::B, 2);
         let wide = aaf_24_in_32(BASIC_RATE, SrClass::B, 32);
         let mjpeg_720p = mjpeg_stream_format(1, SIZE_720P);
         match self {
@@ -313,6 +348,20 @@ impl FaultKind for MediaFault {
                 pics
             }
             Self::OneTypeAt1080p => video_listener(),
+            Self::ClassBAtClassARate => {
+                basic_audio_with(SrClass::B, class_a_stereo, class_b_stereo)
+            }
+            Self::NoH264Offered => {
+                let mut pics = video_talker_with(vec![mjpeg_720p]);
+                pics.video.h264 = false;
+                pics
+            }
+            // Its MJPEG goes at 1080p, so that its 720p H.264 shows the
+            // 720p reservation only BV-30 is about.
+            Self::WideReservation => video_talker_with(vec![
+                mjpeg_stream_format(1, SIZE_1080P),
+                h264_stream_format(),
+            ]),
             Self::VideoClassA
             | Self::NoTables
             | Self::RestartTypeSent
@@ -321,9 +370,10 @@ impl FaultKind for MediaFault {
             | Self::FullRangeUndescribed
             | Self::TvEverywhere
             | Self::StapB
-            | Self::WideReservation
             | Self::UnlistedSize
-            | Self::WrongFrameRate => video_talker(),
+            | Self::WrongFrameRate
+            | Self::NonSquarePixels
+            | Self::FullReservationAt720p => video_talker(),
         }
     }
 }
@@ -343,8 +393,12 @@ pub(crate) const KEEP_PLAYED: Nanos = 4 * SECOND;
 const OPERATOR_LISTENS: Nanos = SECOND;
 
 impl FaultyDut {
-    /// What its outputs played from `from` to `to`: output 1 plays input 1's channel 1, and so on.
+    /// What its outputs played from `from` to `to`: a voice endpoint's own
+    /// sound, or else output 1 plays input 1's channel 1, and so on.
     pub(crate) fn played_outputs(&self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
+        if let Some(recording) = self.local_sound_recording(from, to) {
+            return Some(recording);
+        }
         let outputs = usize::from(self.pics.audio.listener_channels);
         if outputs == 0 {
             return None;
@@ -944,6 +998,9 @@ impl StreamPayload for TonePayload {
     }
 }
 
+/// The largest AVTPDU the talker sends and reserves for a 720p stream.
+const FRAME_SIZE_AT_720P: usize = 1000;
+
 /// How long after the talker sends a frame's first AVTPDU it says the
 /// AVTPDU is to be presented: [`VideoPayload`] takes it back off to find
 /// when the frame started.
@@ -988,6 +1045,20 @@ impl VideoPayload {
             }
         };
         let mut max_frame_size = u16::try_from(MOST_AVTPDU).unwrap_or(u16::MAX);
+        let size = match &plan.content {
+            VideoContent::Mjpeg(packing) => packing.size,
+            VideoContent::H264 { shape, .. } => shape.size,
+        };
+        if size == SIZE_720P && fault != Some(MediaFault::FullReservationAt720p) {
+            // Less than the 1500 octets BV-13 allows, as BV-30 asks at
+            // 720p, its AVTPDUs as much smaller.
+            let less = MOST_AVTPDU - FRAME_SIZE_AT_720P;
+            max_frame_size = u16::try_from(FRAME_SIZE_AT_720P).unwrap_or(u16::MAX);
+            plan.room = plan.room.saturating_sub(less);
+            if let VideoContent::Mjpeg(packing) = &mut plan.content {
+                packing.room = packing.room.saturating_sub(less);
+            }
+        }
         match (fault, &mut plan.content) {
             (Some(MediaFault::NoTables), VideoContent::Mjpeg(packing)) => packing.q = 50,
             (Some(MediaFault::RestartTypeSent), VideoContent::Mjpeg(packing)) => {
@@ -1016,8 +1087,13 @@ impl VideoPayload {
             (Some(MediaFault::StapB), VideoContent::H264 { packing, .. }) => {
                 *packing = H264Packing::StapB;
             }
-            (Some(MediaFault::WideReservation), _) => max_frame_size = 1600,
+            (Some(MediaFault::NonSquarePixels), VideoContent::H264 { shape, .. }) => {
+                shape.sample_aspect = Some((4, 3));
+            }
             _ => {}
+        }
+        if size != SIZE_720P && fault == Some(MediaFault::WideReservation) {
+            max_frame_size = 1600;
         }
         Some(Self {
             format,

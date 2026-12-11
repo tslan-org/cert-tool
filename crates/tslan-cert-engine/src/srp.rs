@@ -32,6 +32,7 @@ use avb_mrp::mrpdu::{self, Decoded};
 use avb_mrp::msrp;
 use avb_mrp::{Participant, Registration};
 
+use crate::gptp_grandmaster::Domain0Grandmaster;
 use crate::peer::{Control, GptpPeer, PeerEvent, RunEnd};
 use crate::pics::{AudioPics, SrClass, StreamPortPics};
 use crate::{
@@ -903,6 +904,8 @@ pub struct SrpPeer {
     acmp_sequence: u16,
     /// ACMP responses waiting to go.
     acmp_out: Vec<Acmpdu>,
+    /// The tester as domain 0's grandmaster, for tests that change it.
+    domain0: Option<Domain0Grandmaster>,
 }
 
 fn duration(time: Nanos) -> Duration {
@@ -945,7 +948,21 @@ impl SrpPeer {
             entity: EntityId::from_mac(AtdeccMac(mac.0)),
             acmp_sequence: 0,
             acmp_out: Vec::new(),
+            domain0: None,
         }
+    }
+
+    /// The same peer, with the tester as domain 0's grandmaster on the
+    /// port from now, so a test can change the grandmaster or lose it
+    /// while streams run.
+    pub fn with_domain0_grandmaster(mut self, harness: &dyn Harness) -> Self {
+        self.domain0 = Some(Domain0Grandmaster::new(harness, self.port));
+        self
+    }
+
+    /// The tester's domain 0 grandmaster, if the peer has one.
+    pub fn domain0(&mut self) -> Option<&mut Domain0Grandmaster> {
+        self.domain0.as_mut()
     }
 
     fn participant(format: &mrpdu::Format, leave_all: bool, seed: u64) -> Participant {
@@ -1181,6 +1198,9 @@ impl SrpPeer {
         }
         let now = harness.now();
         self.reset_participants(now);
+        if let Some(domain0) = self.domain0.as_mut() {
+            domain0.restart(now);
+        }
         Ok(())
     }
 
@@ -1304,6 +1324,9 @@ impl SrpPeer {
                 due = due.min(stream.next_due);
             }
         }
+        if let Some(domain0) = self.domain0.as_ref().and_then(Domain0Grandmaster::next_due) {
+            due = due.min(domain0);
+        }
         if !self.acmp_out.is_empty() {
             due = Nanos::MIN;
         }
@@ -1361,6 +1384,9 @@ impl SrpPeer {
                     },
                 )?;
             }
+        }
+        if let Some(domain0) = self.domain0.as_mut() {
+            while domain0.send_due(harness)?.is_some() {}
         }
         self.send_streams(harness)?;
         Ok(control)

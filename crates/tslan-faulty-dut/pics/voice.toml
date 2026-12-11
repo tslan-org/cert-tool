@@ -1,7 +1,7 @@
 # The simulated voice endpoint: an AVB Core talker and listener with a
 # voice unit (capture STREAM_OUTPUT 0, playback STREAM_INPUT 0), a second
-# stream output, and a playout delay control, restarted with ATDECC
-# REBOOT.
+# stream output, a playout delay control and a microphone mute control,
+# restarted with ATDECC REBOOT.
 #
 #   DUT=sim PICS=crates/tslan-faulty-dut/pics/voice.toml scripts/try-on-veth.sh -- VA-09.1
 
@@ -36,3 +36,6 @@ class = "a"
 [voice]
 capture_output = 0
 playout_delay_control = 6
+event_trigger = "say the wake word"
+mute_control = 7
+local_sound = "start a timer of 1 s, whose alarm rings"

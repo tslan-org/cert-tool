@@ -10,10 +10,17 @@
 //! Class B stream, 4000 frames a second, sent on to its listener stations.
 //! With a frame budget of 9750 (13000 frames a second) it serves both; with
 //! 6000 (8000 frames a second) it serves one and counts the other as
-//! unserved. The station stands for one in Mode A over FTM, granted the
-//! interim burst of eight frames (so its asCapable is FALSE), or in Mode B.
+//! unserved. It takes LOCK_ENTITY, and forgets CLASS_A_ALLOWED when it
+//! restarts. The station stands for one in Mode A over FTM, granted the
+//! interim burst of eight frames (so its asCapable is FALSE), which is a
+//! listener too and reserves its streams in the class its talker answers
+//! with, or in Mode B, which measures its link delay with FTM and
+//! implements SET_WIRELESS_CONFIG.
 
-use ::atdecc::aem::AvbInfoFlags;
+use std::collections::BTreeMap;
+
+use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, Acmpdu};
+use ::atdecc::aem::{AvbInfoFlags, StreamInfoFlags};
 use ::atdecc::wireless::{
     AsCapableReason, Band, Station, StationFlags, TimeMode, WIRELESS_PROTOCOL_ID,
     WirelessCommandType, WirelessConfigFlags, WirelessFlags, WirelessMessage, WirelessStatus,
@@ -22,9 +29,11 @@ use ::atdecc::{
     AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, ClockIdentity, DescriptorType,
     EntityId, MacAddress as AtdeccMac, VendorUniquePdu,
 };
-use tslan_cert_engine::pics::{Pics, ProfileClaim, Role, SrClass, WirelessMode, WirelessPics};
+use tslan_cert_engine::pics::{
+    Pics, ProfileClaim, Restart, Role, SrClass, StreamPortPics, WirelessMode, WirelessPics,
+};
 use tslan_cert_engine::sim::{Emission, SimDevice};
-use tslan_cert_engine::{Frame, MICROSECOND, MacAddress, Nanos, PortIndex, SECOND};
+use tslan_cert_engine::{Frame, MICROSECOND, MacAddress, Nanos, OperatorTask, PortIndex, SECOND};
 
 use crate::{AVTP_ETHERTYPE, Fault, FaultKind, FaultyDut, subtype};
 
@@ -59,11 +68,15 @@ const READY_STATIONS: u32 = 2;
 const RATE_FOR_CLASS_A: u32 = 13_000;
 const RATE_WITHOUT_CLASS_A: u32 = 8_000;
 
+/// How long a lock by LOCK_ENTITY holds (IEEE 1722.1-2021, 7.4.2.1).
+const LOCK_TIME: Nanos = 60 * SECOND;
+/// The flags bit GET_WIRELESS_STATUS leaves unassigned that the
+/// undefined-status-flag fault sets.
+const UNASSIGNED_FLAG: u8 = 0x40;
+
 /// An AVB Wireless requirement broken on purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WirelessFault {
-    /// Answers GET_WIRELESS_STATUS with NOT_IMPLEMENTED.
-    StatusNotImplemented,
     /// An access point that reports a station's RTT, servo error and FTM
     /// grant.
     ApReportsStationFields,
@@ -84,12 +97,32 @@ pub enum WirelessFault {
     /// A Mode A station on an interim burst that does not report the
     /// grant.
     InterimBurstUnreported,
+    /// Answers GET_WIRELESS_STATUS for its wired interface with
+    /// NO_SUCH_DESCRIPTOR, not NOT_SUPPORTED.
+    WiredInterfaceNoSuchDescriptor,
+    /// Sets a flags bit that GET_WIRELESS_STATUS leaves unassigned.
+    UndefinedStatusFlag,
+    /// Takes SET_WIRELESS_CONFIG with a reserved bit set.
+    ReservedConfigBitTaken,
+    /// Takes SET_WIRELESS_CONFIG from a controller while another holds a
+    /// lock on the entity.
+    SetConfigIgnoresLock,
+    /// Keeps CLASS_A_ALLOWED across a restart.
+    ClassAAllowedPersists,
+    /// A station without SET_WIRELESS_CONFIG that answers it with
+    /// NOT_SUPPORTED, not NOT_IMPLEMENTED.
+    StationSetConfigNotSupported,
+    /// A Mode B station that reports a negative FTM round trip as valid,
+    /// and a link delay from it.
+    NegativeRttAsValid,
+    /// A station listener that reserves its stream in the class it asked
+    /// for, not the class the talker answered with.
+    ListenerKeepsRequestedClass,
 }
 
 impl WirelessFault {
     /// Every wireless fault.
     pub const ALL: &[Self] = &[
-        Self::StatusNotImplemented,
         Self::ApReportsStationFields,
         Self::NoUnsolicitedStatus,
         Self::ClassAAllowedByDefault,
@@ -98,13 +131,20 @@ impl WirelessFault {
         Self::ModeBAsCapable,
         Self::InterimBurstAsCapable,
         Self::InterimBurstUnreported,
+        Self::WiredInterfaceNoSuchDescriptor,
+        Self::UndefinedStatusFlag,
+        Self::ReservedConfigBitTaken,
+        Self::SetConfigIgnoresLock,
+        Self::ClassAAllowedPersists,
+        Self::StationSetConfigNotSupported,
+        Self::NegativeRttAsValid,
+        Self::ListenerKeepsRequestedClass,
     ];
 }
 
 impl FaultKind for WirelessFault {
     fn name(&self) -> &'static str {
         match self {
-            Self::StatusNotImplemented => "wireless-status-not-implemented",
             Self::ApReportsStationFields => "ap-reports-station-fields",
             Self::NoUnsolicitedStatus => "no-unsolicited-wireless-status",
             Self::ClassAAllowedByDefault => "class-a-allowed-by-default",
@@ -113,24 +153,39 @@ impl FaultKind for WirelessFault {
             Self::ModeBAsCapable => "mode-b-as-capable",
             Self::InterimBurstAsCapable => "interim-burst-as-capable",
             Self::InterimBurstUnreported => "interim-burst-unreported",
+            Self::WiredInterfaceNoSuchDescriptor => "wired-interface-no-such-descriptor",
+            Self::UndefinedStatusFlag => "undefined-status-flag",
+            Self::ReservedConfigBitTaken => "reserved-config-bit-taken",
+            Self::SetConfigIgnoresLock => "set-config-ignores-lock",
+            Self::ClassAAllowedPersists => "class-a-allowed-persists",
+            Self::StationSetConfigNotSupported => "station-set-config-not-supported",
+            Self::NegativeRttAsValid => "negative-rtt-as-valid",
+            Self::ListenerKeepsRequestedClass => "listener-keeps-requested-class",
         }
     }
 
     fn requirement(&self) -> &'static str {
         match self {
-            Self::StatusNotImplemented
-            | Self::ApReportsStationFields
-            | Self::NoUnsolicitedStatus => "WL-34",
-            Self::ClassAAllowedByDefault | Self::ClassAAllowedBelow12000 => "WL-31",
+            Self::NoUnsolicitedStatus => "WL-34",
+            Self::ClassAAllowedByDefault => "WL-31",
             Self::OverBudget => "WL-29",
             Self::ModeBAsCapable => "WL-08",
             Self::InterimBurstAsCapable | Self::InterimBurstUnreported => "WL-04",
+            Self::WiredInterfaceNoSuchDescriptor => "WL-50",
+            Self::ApReportsStationFields => "WL-51",
+            Self::UndefinedStatusFlag => "WL-52",
+            Self::ClassAAllowedBelow12000
+            | Self::ReservedConfigBitTaken
+            | Self::SetConfigIgnoresLock => "WL-53",
+            Self::ClassAAllowedPersists => "WL-54",
+            Self::StationSetConfigNotSupported => "WL-55",
+            Self::NegativeRttAsValid => "WL-40",
+            Self::ListenerKeepsRequestedClass => "WL-48",
         }
     }
 
     fn describe(&self) -> &'static str {
         match self {
-            Self::StatusNotImplemented => "answers GET_WIRELESS_STATUS with NOT_IMPLEMENTED",
             Self::ApReportsStationFields => {
                 "an access point that reports an RTT, a servo error and an FTM grant of its own"
             }
@@ -149,16 +204,47 @@ impl FaultKind for WirelessFault {
             Self::InterimBurstUnreported => {
                 "a station on an interim FTM burst that does not report the grant"
             }
+            Self::WiredInterfaceNoSuchDescriptor => {
+                "answers GET_WIRELESS_STATUS for its wired interface with NO_SUCH_DESCRIPTOR"
+            }
+            Self::UndefinedStatusFlag => "sets bit 6 of GET_WIRELESS_STATUS's flags",
+            Self::ReservedConfigBitTaken => "takes SET_WIRELESS_CONFIG with a reserved bit set",
+            Self::SetConfigIgnoresLock => {
+                "takes SET_WIRELESS_CONFIG while another controller has locked the entity"
+            }
+            Self::ClassAAllowedPersists => "keeps CLASS_A_ALLOWED across a restart",
+            Self::StationSetConfigNotSupported => {
+                "a station without SET_WIRELESS_CONFIG that answers it with NOT_SUPPORTED"
+            }
+            Self::NegativeRttAsValid => {
+                "a Mode B station that reports a negative FTM round trip as valid"
+            }
+            Self::ListenerKeepsRequestedClass => {
+                "a station listener that reserves in the class it asked for, not the talker's"
+            }
         }
     }
 
     fn pics(&self) -> Pics {
         match self {
-            Self::StatusNotImplemented | Self::ModeBAsCapable => station_pics(WirelessMode::ModeB),
-            Self::InterimBurstAsCapable | Self::InterimBurstUnreported => {
-                station_pics(WirelessMode::ModeAFtm)
+            Self::ModeBAsCapable
+            | Self::WiredInterfaceNoSuchDescriptor
+            | Self::NegativeRttAsValid => station_pics(WirelessMode::ModeB),
+            Self::InterimBurstAsCapable
+            | Self::InterimBurstUnreported
+            | Self::UndefinedStatusFlag
+            | Self::StationSetConfigNotSupported
+            | Self::ListenerKeepsRequestedClass => station_pics(WirelessMode::ModeAFtm),
+            Self::NoUnsolicitedStatus
+            | Self::ReservedConfigBitTaken
+            | Self::SetConfigIgnoresLock
+            | Self::ClassAAllowedPersists => access_point_pics(true),
+            Self::ClassAAllowedByDefault => {
+                let mut pics = access_point_pics(true);
+                // Started with the flag set, it would be set again after any restart.
+                pics.restart = Restart::None;
+                pics
             }
-            Self::NoUnsolicitedStatus | Self::ClassAAllowedByDefault => access_point_pics(true),
             Self::ApReportsStationFields | Self::ClassAAllowedBelow12000 | Self::OverBudget => {
                 access_point_pics(false)
             }
@@ -189,17 +275,24 @@ fn profiles() -> Vec<ProfileClaim> {
 }
 
 /// An access point with an ATDECC entity, serving Mode B where it can
-/// carry Class A, and Mode A over FTM where it cannot.
+/// carry Class A, and Mode A over FTM where it cannot. The one that can
+/// carry Class A restarts on REBOOT.
 fn access_point_pics(class_a: bool) -> Pics {
     let mode = if class_a {
         WirelessMode::ModeB
     } else {
         WirelessMode::ModeAFtm
     };
+    let restart = if class_a {
+        Restart::AtdeccReboot
+    } else {
+        Restart::None
+    };
     Pics {
         profiles: profiles(),
         roles: [Role::AccessPoint].into(),
         sr_classes: [SrClass::A, SrClass::B].into(),
+        restart,
         wireless: WirelessPics {
             mode,
             ap_entity: true,
@@ -211,20 +304,32 @@ fn access_point_pics(class_a: bool) -> Pics {
 }
 
 /// A station in `mode`. The Mode B one names its wireless interface in
-/// its PICS; for the Mode A one the tester looks for it.
+/// its PICS, measures its link delay with FTM and implements
+/// SET_WIRELESS_CONFIG; for the Mode A one the tester looks for its
+/// interface, and it is a listener with one Class B stream input.
 fn station_pics(mode: WirelessMode) -> Pics {
-    let interface = (mode == WirelessMode::ModeB).then_some(WIRELESS_INTERFACE);
-    Pics {
+    let mode_b = mode == WirelessMode::ModeB;
+    let mut pics = Pics {
         profiles: profiles(),
         roles: [Role::Station].into(),
         sr_classes: [SrClass::B].into(),
         wireless: WirelessPics {
             mode,
-            interface,
+            interface: mode_b.then_some(WIRELESS_INTERFACE),
+            ftm_link_delay: mode_b,
+            set_config: mode_b,
             ..WirelessPics::default()
         },
         ..Pics::default()
+    };
+    if !mode_b {
+        pics.roles.insert(Role::Listener);
+        pics.streams.inputs = vec![StreamPortPics {
+            class: Some(SrClass::B),
+            format: String::new(),
+        }];
     }
+    pics
 }
 
 /// The kinds of simulated DUT the AVB Wireless tests run on: an access
@@ -270,8 +375,15 @@ pub struct WirelessDut {
     /// MAC addresses.
     registered: Vec<(EntityId, MacAddress)>,
     unsolicited_sequence: u16,
-    /// When the device started, for its association age.
+    /// When the device started, or restarted, for its association age.
     started: Option<Nanos>,
+    /// The controller that locked the entity, and until when.
+    locked_by: Option<(EntityId, Nanos)>,
+    /// The endpoint's restarts it has followed.
+    seen_restarts: u16,
+    /// For each stream input bound to a talker, whether the talker's
+    /// CONNECT_TX response set CLASS_B, so the class it is reserved in.
+    reserved_class_b: BTreeMap<u16, bool>,
 }
 
 impl WirelessDut {
@@ -286,7 +398,34 @@ impl WirelessDut {
             registered: Vec::new(),
             unsolicited_sequence: 0,
             started: None,
+            locked_by: None,
+            seen_restarts: 0,
+            reserved_class_b: BTreeMap::new(),
         }
+    }
+
+    /// Drops what does not survive a restart, once the endpoint has
+    /// restarted: CLASS_A_ALLOWED, but with the class-a-allowed-persists
+    /// fault, registrations, a lock and bindings; its BSS starts again.
+    fn follow_restart(&mut self, now: Nanos) {
+        let restarts = self.inner.srp.restarts;
+        if restarts == self.seen_restarts {
+            return;
+        }
+        self.seen_restarts = restarts;
+        if self.fault != Some(WirelessFault::ClassAAllowedPersists) {
+            self.class_a_allowed = self.fault == Some(WirelessFault::ClassAAllowedByDefault);
+        }
+        self.registered.clear();
+        self.locked_by = None;
+        self.reserved_class_b.clear();
+        self.started = Some(now);
+    }
+
+    /// Whether a controller other than `controller` holds a lock at `now`.
+    fn locked_against(&self, controller: EntityId, now: Nanos) -> bool {
+        self.locked_by
+            .is_some_and(|(holder, until)| holder != controller && until > now)
     }
 
     /// The individually addressed frames a second it delivers.
@@ -340,6 +479,9 @@ impl WirelessDut {
     fn station_status(&self, age: u32) -> WirelessStatus {
         let mut status = blank_status();
         status.flags = WirelessFlags::LOCKED | WirelessFlags::SERVO_ERROR_VALID;
+        if self.fault == Some(WirelessFault::UndefinedStatusFlag) {
+            status.flags = WirelessFlags(status.flags.0 | UNASSIGNED_FLAG);
+        }
         status.band = Band::GHZ_5;
         status.channel = 36;
         status.channel_width = 80;
@@ -359,7 +501,11 @@ impl WirelessDut {
                 status.ftm_burst_frames = 16;
                 status.ftm_burst_duration = 8;
                 status.ftm_min_delta = 10;
-                status.ftm_rtt = 35;
+                status.ftm_rtt = if self.fault == Some(WirelessFault::NegativeRttAsValid) {
+                    -3
+                } else {
+                    35
+                };
             }
             _ => {
                 let (frames, duration, min_delta) = self.ftm_grant();
@@ -436,16 +582,25 @@ impl WirelessDut {
         data
     }
 
-    /// GET_AVB_INFO's response payload for the wireless AVB_INTERFACE.
+    /// GET_AVB_INFO's response payload for the wireless AVB_INTERFACE. A
+    /// station that measures its link delay with FTM reports half its
+    /// round trip, read as unsigned, as a station that does not filter
+    /// on the sign would.
     fn wireless_avb_info(&self) -> Vec<u8> {
         let mut flags = AvbInfoFlags::GPTP_ENABLED;
         if self.wireless_as_capable() {
             flags |= AvbInfoFlags::AS_CAPABLE;
         }
+        let delay = if !self.access_point && self.inner.pics().wireless.ftm_link_delay {
+            (self.station_status(0).ftm_rtt as u32) / 2
+        } else {
+            0
+        };
         let mut payload = vec![0; 20];
         payload[0..2].copy_from_slice(&DescriptorType::AVB_INTERFACE.0.to_be_bytes());
         payload[2..4].copy_from_slice(&WIRELESS_INTERFACE.to_be_bytes());
         payload[4..12].copy_from_slice(&AP_CLOCK.to_be_bytes());
+        payload[12..16].copy_from_slice(&delay.to_be_bytes());
         payload[17] = flags.0;
         payload
     }
@@ -498,8 +653,14 @@ impl WirelessDut {
             .data
             .get(..2)
             .map(|octets| u16::from_be_bytes([octets[0], octets[1]]));
-        let (status, data, changed) =
-            self.wireless_response(now, message.command_type, interface, message.data);
+        let controller = command.header.controller_entity_id;
+        let (status, data, changed) = self.wireless_response(
+            now,
+            controller,
+            message.command_type,
+            interface,
+            message.data,
+        );
         if let Some(bytes) = wireless_pdu(command.header, status, message.command_type.0, &data) {
             self.emit_atdecc(frame.source, bytes, TURNAROUND, out);
         }
@@ -508,29 +669,54 @@ impl WirelessDut {
         }
     }
 
+    /// Whether it implements SET_WIRELESS_CONFIG: an access point does,
+    /// and a station as its PICS says.
+    fn implements_set_config(&self) -> bool {
+        self.access_point || self.inner.pics().wireless.set_config
+    }
+
     /// The status, data and whether the status changed, for a status query
-    /// command to `interface`.
+    /// command from `controller` to `interface`.
     fn wireless_response(
         &mut self,
         now: Nanos,
+        controller: EntityId,
         command_type: WirelessCommandType,
         interface: Option<u16>,
         data: &[u8],
     ) -> (AemStatus, Vec<u8>, bool) {
-        if self.fault == Some(WirelessFault::StatusNotImplemented) {
-            return (AemStatus::NOT_IMPLEMENTED, data.to_vec(), false);
+        let unanswered = |status: AemStatus| (status, data.to_vec(), false);
+        if command_type == WirelessCommandType::SET_WIRELESS_CONFIG && !self.implements_set_config()
+        {
+            if self.fault == Some(WirelessFault::StationSetConfigNotSupported) {
+                return unanswered(AemStatus::NOT_SUPPORTED);
+            }
+            return unanswered(AemStatus::NOT_IMPLEMENTED);
         }
         match interface {
             Some(WIRELESS_INTERFACE) => {}
-            Some(WIRED_INTERFACE) => return (AemStatus::NOT_SUPPORTED, data.to_vec(), false),
-            _ => return (AemStatus::NO_SUCH_DESCRIPTOR, data.to_vec(), false),
+            Some(WIRED_INTERFACE)
+                if self.fault == Some(WirelessFault::WiredInterfaceNoSuchDescriptor) =>
+            {
+                return unanswered(AemStatus::NO_SUCH_DESCRIPTOR);
+            }
+            Some(WIRED_INTERFACE) => return unanswered(AemStatus::NOT_SUPPORTED),
+            _ => return unanswered(AemStatus::NO_SUCH_DESCRIPTOR),
         }
         match command_type {
             WirelessCommandType::GET_WIRELESS_STATUS => {
                 (AemStatus::SUCCESS, self.status_data(now), false)
             }
+            WirelessCommandType::SET_WIRELESS_CONFIG
+                if self.locked_against(controller, now)
+                    && self.fault != Some(WirelessFault::SetConfigIgnoresLock) =>
+            {
+                let mut answer = data.get(..2).map_or_else(|| vec![0, 0], <[u8]>::to_vec);
+                answer.extend_from_slice(&[self.config_flags(), 0, 0, 0]);
+                (AemStatus::ENTITY_LOCKED, answer, false)
+            }
             WirelessCommandType::SET_WIRELESS_CONFIG => self.set_config(data),
-            _ => (AemStatus::NOT_IMPLEMENTED, data.to_vec(), false),
+            _ => unanswered(AemStatus::NOT_IMPLEMENTED),
         }
     }
 
@@ -541,8 +727,9 @@ impl WirelessDut {
             return (AemStatus::BAD_ARGUMENTS, data.to_vec(), false);
         };
         let wanted = flags & WirelessConfigFlags::CLASS_A_ALLOWED.0 != 0;
-        let reserved = flags & !WirelessConfigFlags::CLASS_A_ALLOWED.0 != 0
-            || data.get(3..6).is_some_and(|rest| rest != [0, 0, 0]);
+        let reserved = (flags & !WirelessConfigFlags::CLASS_A_ALLOWED.0 != 0
+            || data.get(3..6).is_some_and(|rest| rest != [0, 0, 0]))
+            && self.fault != Some(WirelessFault::ReservedConfigBitTaken);
         let mut answer = data.get(..2).map_or_else(|| vec![0, 0], <[u8]>::to_vec);
         if reserved || (wanted && !self.takes_class_a()) {
             answer.extend_from_slice(&[self.config_flags(), 0, 0, 0]);
@@ -562,11 +749,37 @@ impl WirelessDut {
         }
     }
 
+    /// LOCK_ENTITY from `controller` at `now`: its status, and the
+    /// response's payload, which names the controller holding the lock.
+    fn lock_entity(
+        &mut self,
+        now: Nanos,
+        controller: EntityId,
+        payload: &[u8],
+    ) -> (AemStatus, Vec<u8>) {
+        let unlock = payload.get(3).is_some_and(|flags| flags & 1 != 0);
+        let mut answer = payload.to_vec();
+        answer.resize(16, 0);
+        if self.locked_against(controller, now) {
+            let holder = self.locked_by.map_or(0, |(holder, _)| holder.0);
+            answer[4..12].copy_from_slice(&holder.to_be_bytes());
+            return (AemStatus::ENTITY_LOCKED, answer);
+        }
+        if unlock {
+            self.locked_by = None;
+            answer[4..12].fill(0);
+        } else {
+            self.locked_by = Some((controller, now + LOCK_TIME));
+            answer[4..12].copy_from_slice(&controller.0.to_be_bytes());
+        }
+        (AemStatus::SUCCESS, answer)
+    }
+
     /// Answers the AEM commands the wireless port adds: GET_AVB_INFO of
-    /// the wireless interface and of one it does not have, and
-    /// registering for unsolicited notifications. Gives back `false` for
-    /// any other, which the endpoint answers.
-    fn handle_aem_command(&mut self, frame: &Frame, out: &mut Vec<Emission>) -> bool {
+    /// the wireless interface and of one it does not have, registering
+    /// for unsolicited notifications, and LOCK_ENTITY. Gives back `false`
+    /// for any other, which the endpoint answers.
+    fn handle_aem_command(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>) -> bool {
         let Ok(command) = AemPdu::decode(&frame.payload) else {
             return false;
         };
@@ -593,6 +806,7 @@ impl WirelessDut {
                 self.registered.retain(|(id, _)| *id != controller);
                 (AemStatus::SUCCESS, command.payload.to_vec())
             }
+            AemCommandType::LOCK_ENTITY => self.lock_entity(now, controller, command.payload),
             _ => return false,
         };
         let response = AemPdu {
@@ -634,9 +848,106 @@ impl WirelessDut {
                 self.handle_wireless_command(now, frame, &command, out);
                 true
             }
-            AecpMessageType::AEM_COMMAND => self.handle_aem_command(frame, out),
+            AecpMessageType::AEM_COMMAND => self.handle_aem_command(now, frame, out),
             _ => false,
         }
+    }
+
+    /// Takes in an ACMP message for its listener: the class a talker's
+    /// CONNECT_TX response gives the stream, or the end of a binding.
+    fn note_acmp(&mut self, frame: &Frame) {
+        if !self.inner.pics().has_role(Role::Listener) {
+            return;
+        }
+        let Ok(pdu) = Acmpdu::decode(&frame.payload) else {
+            return;
+        };
+        if pdu.listener_entity_id != self.inner.entity_id() {
+            return;
+        }
+        match pdu.message_type {
+            AcmpMessageType::CONNECT_TX_RESPONSE if pdu.status.is_success() => {
+                let class_b = self.fault == Some(WirelessFault::ListenerKeepsRequestedClass)
+                    || pdu.flags.contains(AcmpFlags::CLASS_B);
+                self.reserved_class_b
+                    .insert(pdu.listener_unique_id, class_b);
+            }
+            AcmpMessageType::DISCONNECT_RX_COMMAND => {
+                self.reserved_class_b.remove(&pdu.listener_unique_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Makes its listener's frames those of a station listener: CLASS_B
+    /// set in each CONNECT_TX it sends (§3.6), and each stream input's
+    /// GET_STREAM_INFO giving the class it reserved the stream in.
+    fn station_listener(&self, out: &mut [Emission]) {
+        if !self.inner.pics().has_role(Role::Listener) {
+            return;
+        }
+        for emission in out.iter_mut() {
+            let frame = &mut emission.frame;
+            if frame.ethertype != AVTP_ETHERTYPE {
+                continue;
+            }
+            match frame.payload.first() {
+                Some(&subtype::ACMP) => request_class_b(&mut frame.payload),
+                Some(&subtype::AECP) => self.report_class(&mut frame.payload),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sets CLASS_B in a GET_STREAM_INFO response of a stream input whose
+    /// talker answered, as that talker's response did.
+    fn report_class(&self, payload: &mut [u8]) {
+        let Ok(response) = AemPdu::decode(payload) else {
+            return;
+        };
+        let ours = response.header.message_type == AecpMessageType::AEM_RESPONSE
+            && response.header.status == AemStatus::SUCCESS.0
+            && response.command_type == AemCommandType::GET_STREAM_INFO;
+        let Some(target) = response.payload.get(..4) else {
+            return;
+        };
+        if !ours || target[..2] != DescriptorType::STREAM_INPUT.0.to_be_bytes() {
+            return;
+        }
+        let index = u16::from_be_bytes([target[2], target[3]]);
+        let Some(&class_b) = self.reserved_class_b.get(&index) else {
+            return;
+        };
+        let at = AecpHeader::LEN + 2 + 4;
+        let Some(octets) = payload.get_mut(at..at + 4) else {
+            return;
+        };
+        let mut flags = u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]]);
+        if class_b {
+            flags |= StreamInfoFlags::CLASS_B.0;
+        } else {
+            flags &= !StreamInfoFlags::CLASS_B.0;
+        }
+        octets.copy_from_slice(&flags.to_be_bytes());
+    }
+}
+
+/// Sets CLASS_B in an ACMP CONNECT_TX command.
+fn request_class_b(payload: &mut Vec<u8>) {
+    let Ok(mut pdu) = Acmpdu::decode(payload) else {
+        return;
+    };
+    if pdu.message_type != AcmpMessageType::CONNECT_TX_COMMAND {
+        return;
+    }
+    pdu.flags |= AcmpFlags::CLASS_B;
+    let mut bytes = vec![0; pdu.encoded_len()];
+    if let Ok(length) = pdu.encode(&mut bytes) {
+        bytes.truncate(length);
+        if bytes.len() < payload.len() {
+            bytes.resize(payload.len(), 0);
+        }
+        *payload = bytes;
     }
 }
 
@@ -708,7 +1019,10 @@ impl SimDevice for WirelessDut {
     }
 
     fn handle_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+        let first = out.len();
         self.inner.handle_timeout(now, out);
+        self.follow_restart(now);
+        self.station_listener(&mut out[first..]);
     }
 
     fn handle_frame(
@@ -718,12 +1032,21 @@ impl SimDevice for WirelessDut {
         frame: &Frame,
         out: &mut Vec<Emission>,
     ) {
-        let aecp =
-            frame.ethertype == AVTP_ETHERTYPE && frame.payload.first() == Some(&subtype::AECP);
+        self.follow_restart(now);
+        let avtp = frame.ethertype == AVTP_ETHERTYPE;
+        let aecp = avtp && frame.payload.first() == Some(&subtype::AECP);
+        if aecp && self.inner.srp_restarting(now) {
+            return;
+        }
         if aecp && self.handle_wireless_aecp(now, frame, out) {
             return;
         }
+        if avtp && frame.payload.first() == Some(&subtype::ACMP) {
+            self.note_acmp(frame);
+        }
+        let first = out.len();
         self.inner.handle_frame(now, port, frame, out);
+        self.station_listener(&mut out[first..]);
     }
 
     fn handle_transmitted(&mut self, now: Nanos, token: u64, out: &mut Vec<Emission>) {
@@ -733,5 +1056,20 @@ impl SimDevice for WirelessDut {
     fn set_link(&mut self, now: Nanos, port: PortIndex, up: bool) {
         self.started.get_or_insert(now);
         self.inner.set_link(now, port, up);
+    }
+
+    fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
+        match task {
+            OperatorTask::ReassociateStation if !self.access_point => {
+                self.started = Some(now);
+                true
+            }
+            OperatorTask::ReassociateStation => false,
+            _ => self.inner.ask_operator(now, task),
+        }
+    }
+
+    fn operator_answer(&mut self, now: Nanos) -> Option<bool> {
+        self.inner.operator_answer(now)
     }
 }

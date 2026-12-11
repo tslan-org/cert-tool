@@ -470,6 +470,22 @@ impl Shared {
             (Self::Port(_), OperatorNeed::ListenToOutputs) => {
                 "stay where you hear the DUT's audio outputs, and answer y or n when asked where a tone plays"
             }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::PlaceCalls) => {
+                "stay by the DUT, and place, end or decline a call on it when asked"
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::RestartDut) => {
+                "stay by the DUT, and power it off and on when asked"
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::SetMediaVlan) => {
+                "stay by the DUT, and set its media VLAN when asked"
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::VoiceActions) => {
+                "stay by the DUT, do what is asked of it, and answer y or n about what it plays and shows"
+            }
         }
     }
 
@@ -583,6 +599,9 @@ fn certifiable(pics: &Pics, knowledge: &Knowledge) -> Result<(), String> {
 
 fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, String> {
     let knowledge = Knowledge::builtin()?;
+    if let Some(problem) = tslan_cert_suites::robotics::pics_problem(pics) {
+        return Err(problem);
+    }
     if options.certify {
         certifiable(pics, &knowledge)?;
     }
@@ -656,6 +675,12 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
                     "as the DUT does not answer tslan-cert's calls without a person",
                 OperatorNeed::ListenToOutputs =>
                     "as no audio input (--audio-in) records the DUT's audio outputs",
+                OperatorNeed::PlaceCalls => "as only a person places, ends and declines calls",
+                OperatorNeed::RestartDut =>
+                    "as the PICS says the operator restarts the DUT (restart = \"operator\")",
+                OperatorNeed::SetMediaVlan => "as the media VLAN is set at the DUT",
+                OperatorNeed::VoiceActions =>
+                    "as voice events, the DUT's own sounds and its indicator need a person",
             },
             shared.operator(*need)
         );

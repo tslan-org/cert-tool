@@ -8,17 +8,19 @@
 //! every other frame received while waiting for an answer is given back
 //! to the harness.
 
+use atdecc::acmp::{AcmpFlags, AcmpMessageType, AcmpStatus, Acmpdu};
 use atdecc::aem::{self, Addressing};
 use atdecc::wireless::{
     WIRELESS_PROTOCOL_ID, WirelessCommandType, WirelessMessage, encode_get_wireless_status,
     encode_set_wireless_config,
 };
 use atdecc::{
-    AecpHeader, AecpMessageType, AemCommandType, AemPdu, EncodeError, EntityId, VendorUniquePdu,
+    AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, EncodeError,
+    EntityCapabilities, EntityId, MacAddress as AtdeccMac, StreamId, VendorUniquePdu,
 };
 
-use crate::atdecc::{Atdecc, AtdeccError, AvbInfo, ETHERTYPE};
-use crate::{Frame, Harness, HarnessError, MILLISECOND, Nanos, PortIndex, Received};
+use crate::atdecc::{ADP_DESTINATION, Atdecc, AtdeccError, AvbInfo, ETHERTYPE, Entity};
+use crate::{Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, PortIndex, Received};
 
 pub use atdecc::AemStatus;
 pub use atdecc::wireless::{
@@ -52,13 +54,23 @@ pub struct StatusReply {
 }
 
 /// An answer to SET_WIRELESS_CONFIG.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigReply {
     /// The AECP status.
     pub status: AemStatus,
     /// The configuration the response carries, after the command was
     /// applied, if it has one.
     pub flags: Option<WirelessConfigFlags>,
+    /// The octets after the command type, as received: the interface,
+    /// `config_flags` and the reserved field.
+    pub data: Vec<u8>,
+}
+
+impl ConfigReply {
+    /// The reserved octets after `config_flags`, if the response has them.
+    pub fn reserved(&self) -> Option<&[u8]> {
+        self.data.get(3..6)
+    }
 }
 
 /// What the tester found when it looked for the wireless AVB_INTERFACE.
@@ -381,6 +393,52 @@ impl WirelessQuery {
         Ok(ConfigReply {
             status,
             flags: data.get(2).map(|flags| WirelessConfigFlags(*flags)),
+            data,
+        })
+    }
+
+    /// SET_WIRELESS_CONFIG with `config` as the four octets after the
+    /// interface, `config_flags` and the reserved field, whatever their
+    /// bits: for the answers to reserved bits set.
+    pub fn set_config_octets(
+        &mut self,
+        atdecc: &mut Atdecc,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        interface: u16,
+        config: [u8; 4],
+    ) -> Result<ConfigReply, AtdeccError> {
+        let (status, data) = self.exchange(
+            atdecc,
+            harness,
+            port,
+            "SET_WIRELESS_CONFIG",
+            WirelessCommandType::SET_WIRELESS_CONFIG,
+            &|target, controller, sequence, out| {
+                let mut payload = WirelessCommandType::SET_WIRELESS_CONFIG
+                    .0
+                    .to_be_bytes()
+                    .to_vec();
+                payload.extend_from_slice(&interface.to_be_bytes());
+                payload.extend_from_slice(&config);
+                VendorUniquePdu {
+                    header: AecpHeader {
+                        message_type: AecpMessageType::VENDOR_UNIQUE_COMMAND,
+                        status: 0,
+                        target_entity_id: target,
+                        controller_entity_id: controller,
+                        sequence_id: sequence,
+                    },
+                    protocol_id: WIRELESS_PROTOCOL_ID,
+                    payload: &payload,
+                }
+                .encode(out)
+            },
+        )?;
+        Ok(ConfigReply {
+            status,
+            flags: data.get(2).map(|flags| WirelessConfigFlags(*flags)),
+            data,
         })
     }
 
@@ -419,21 +477,332 @@ impl WirelessQuery {
     }
 }
 
+/// How long the tester waits for the entity the PICS names to answer a
+/// directed ENTITY_DISCOVER.
+const NAMED_DISCOVER_WAIT: Nanos = 3_000 * MILLISECOND;
+
+/// An entity ID as a PICS writes it: 16 hexadecimal digits, with or
+/// without `0x`, and with or without `:` or `-` between octets.
+pub fn parse_entity_id(text: &str) -> Option<EntityId> {
+    let trimmed = text.trim();
+    let digits: String = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .chars()
+        .filter(|character| *character != ':' && *character != '-')
+        .collect();
+    if digits.is_empty() || digits.len() > 16 {
+        return None;
+    }
+    u64::from_str_radix(&digits, 16).ok().map(EntityId)
+}
+
+/// The entity `id` advertises, if a frame is its ENTITY_AVAILABLE.
+fn advertised_by(received: &Received, id: EntityId) -> Option<Entity> {
+    if received.frame.ethertype != ETHERTYPE {
+        return None;
+    }
+    let adpdu = Adpdu::decode(&received.frame.payload).ok()?;
+    if adpdu.message_type != AdpMessageType::ENTITY_AVAILABLE || adpdu.entity_id != id {
+        return None;
+    }
+    let interface = if adpdu
+        .entity_capabilities
+        .contains(EntityCapabilities::AEM_INTERFACE_INDEX_VALID)
+    {
+        adpdu.interface_index
+    } else {
+        0
+    };
+    Some(Entity {
+        id,
+        mac: received.frame.source,
+        interface,
+    })
+}
+
+/// The DUT's entity on `port`. Where several entities answer there, as
+/// when the stations' ADP crosses an access point, it is the one the
+/// PICS names in `named` (`device.entity_id`), asked for by its ID.
+pub fn dut_entity(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    named: &str,
+) -> Result<Entity, AtdeccError> {
+    let ids = match atdecc.entity(harness, port) {
+        Err(AtdeccError::SeveralEntities(ids)) => ids,
+        other => return other,
+    };
+    let Some(id) = parse_entity_id(named).filter(|id| ids.contains(id)) else {
+        return Err(AtdeccError::SeveralEntities(ids));
+    };
+    let discover = Adpdu::discover(id)
+        .to_bytes()
+        .map_err(|_| AtdeccError::Malformed("ENTITY_DISCOVER"))?;
+    let source = harness.mac(port);
+    harness.send(
+        port,
+        &Frame {
+            destination: ADP_DESTINATION,
+            source,
+            ethertype: ETHERTYPE,
+            payload: discover.to_vec(),
+        },
+    )?;
+    let deadline = harness.now() + NAMED_DISCOVER_WAIT;
+    let entity = receive_matching(harness, port, deadline, &mut |received| {
+        advertised_by(received, id)
+    })?
+    .ok_or(AtdeccError::NoEntity)?;
+    atdecc.assume_entity(port, entity);
+    Ok(entity)
+}
+
+/// Sends LOCK_ENTITY, or with `unlock` its undoing, to `entity` on `port`
+/// as the controller `controller`, another than the tester's own, and
+/// gives back the status of its answer, if one came.
+pub fn lock_entity_as(
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    entity: Entity,
+    controller: EntityId,
+    unlock: bool,
+    sequence: u16,
+) -> Result<Option<AemStatus>, HarnessError> {
+    let addressing = Addressing {
+        target: entity.id,
+        controller,
+        sequence_id: sequence,
+    };
+    let mut payload = [0; 64];
+    let Ok(length) = aem::encode_lock_entity(addressing, unlock, &mut payload) else {
+        return Ok(None);
+    };
+    let source = harness.mac(port);
+    for _ in 0..COMMAND_TRIES {
+        harness.send(
+            port,
+            &Frame {
+                destination: entity.mac,
+                source,
+                ethertype: ETHERTYPE,
+                payload: payload[..length].to_vec(),
+            },
+        )?;
+        let deadline = harness.now() + COMMAND_WAIT;
+        let answer = receive_matching(harness, port, deadline, &mut |received| {
+            if received.frame.ethertype != ETHERTYPE {
+                return None;
+            }
+            let pdu = AemPdu::decode(&received.frame.payload).ok()?;
+            let ours = pdu.header.message_type == AecpMessageType::AEM_RESPONSE
+                && pdu.header.target_entity_id == entity.id
+                && pdu.header.controller_entity_id == controller
+                && pdu.header.sequence_id == sequence
+                && pdu.command_type == AemCommandType::LOCK_ENTITY;
+            ours.then_some(AemStatus(pdu.header.status))
+        })?;
+        if answer.is_some() {
+            return Ok(answer);
+        }
+    }
+    Ok(None)
+}
+
+/// A GET_WIRELESS_STATUS response, solicited or not, in an AECPDU's
+/// octets: whether it was unsolicited, and the status.
+pub fn status_response(payload: &[u8]) -> Option<(bool, WirelessStatus)> {
+    let pdu = VendorUniquePdu::decode(payload).ok()?;
+    if pdu.header.message_type != AecpMessageType::VENDOR_UNIQUE_RESPONSE
+        || pdu.header.status != AemStatus::SUCCESS.0
+    {
+        return None;
+    }
+    let message = WirelessMessage::from_pdu(&pdu).ok()?;
+    if message.command_type != WirelessCommandType::GET_WIRELESS_STATUS {
+        return None;
+    }
+    let status = WirelessStatus::decode(message.data).ok()?;
+    Some((message.unsolicited, status))
+}
+
+/// A SUCCESS response to SET_WIRELESS_CONFIG in an AECPDU's octets: the
+/// configuration flags it carries.
+pub fn config_response(payload: &[u8]) -> Option<WirelessConfigFlags> {
+    let pdu = VendorUniquePdu::decode(payload).ok()?;
+    if pdu.header.message_type != AecpMessageType::VENDOR_UNIQUE_RESPONSE
+        || pdu.header.status != AemStatus::SUCCESS.0
+    {
+        return None;
+    }
+    let message = WirelessMessage::from_pdu(&pdu).ok()?;
+    if message.command_type != WirelessCommandType::SET_WIRELESS_CONFIG {
+        return None;
+    }
+    message.data.get(2).map(|flags| WirelessConfigFlags(*flags))
+}
+
+/// The stream the tester's talker offers a station listener: its
+/// destination, from the MAAP range, and its VLAN.
+pub const TESTER_STREAM_DESTINATION: MacAddress = MacAddress([0x91, 0xe0, 0xf0, 0x00, 0xfe, 0x48]);
+pub const TESTER_STREAM_VLAN: u16 = 2;
+/// How long a listener has to answer CONNECT_RX (IEEE 1722.1-2021
+/// Table 8-3), and how long after the tester waits for its probe.
+const CONNECT_RX_WAIT: Nanos = 4_500 * MILLISECOND;
+const PROBE_WAIT: Nanos = 1_000 * MILLISECOND;
+
+/// What a listener did when the tester bound one of its stream inputs to
+/// the tester's own talker.
+#[derive(Debug, Clone, Default)]
+pub struct ListenerBinding {
+    /// The CONNECT_TX command the listener sent the tester's talker, if
+    /// it sent one; the tester answered it.
+    pub probe: Option<Acmpdu>,
+    /// The listener's response to CONNECT_RX, if it answered.
+    pub response: Option<Acmpdu>,
+}
+
+/// An ACMP frame from `port`, decoded.
+fn acmp_from(received: &Received) -> Option<Acmpdu> {
+    if received.frame.ethertype != ETHERTYPE || received.frame.payload.first() != Some(&0xfc) {
+        return None;
+    }
+    Acmpdu::decode(&received.frame.payload).ok()
+}
+
+fn send_acmp(harness: &mut dyn Harness, port: PortIndex, pdu: &Acmpdu) -> Result<(), AtdeccError> {
+    let mut bytes = vec![0; pdu.encoded_len()];
+    let length = pdu
+        .encode(&mut bytes)
+        .map_err(|_| AtdeccError::Malformed("ACMP"))?;
+    bytes.truncate(length);
+    let source = harness.mac(port);
+    harness.send(
+        port,
+        &Frame {
+            destination: ADP_DESTINATION,
+            source,
+            ethertype: ETHERTYPE,
+            payload: bytes,
+        },
+    )?;
+    Ok(())
+}
+
+/// Binds the DUT's stream input `input` to the tester's stream output 0
+/// with CONNECT_RX, the tester as controller and as talker. The tester
+/// answers the listener's CONNECT_TX with SUCCESS and with CLASS_B set as
+/// `class_b` says, the class the stream is sent in.
+pub fn bind_listener(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    input: u16,
+    class_b: bool,
+    sequence: u16,
+) -> Result<ListenerBinding, AtdeccError> {
+    let entity = atdecc.entity(harness, port)?;
+    let tester = atdecc.controller_id();
+    let command = Acmpdu::command(
+        AcmpMessageType::CONNECT_RX_COMMAND,
+        tester,
+        (tester, 0),
+        (entity.id, input),
+        sequence,
+    );
+    send_acmp(harness, port, &command)?;
+    let mut binding = ListenerBinding::default();
+    let mut deadline = harness.now() + CONNECT_RX_WAIT;
+    while binding.response.is_none() || binding.probe.is_none() {
+        let Some(pdu) = receive_matching(harness, port, deadline, &mut acmp_from)? else {
+            break;
+        };
+        let probe = pdu.message_type == AcmpMessageType::CONNECT_TX_COMMAND
+            && pdu.talker_entity_id == tester
+            && pdu.listener_entity_id == entity.id;
+        if probe {
+            let mut answer = Acmpdu {
+                message_type: AcmpMessageType::CONNECT_TX_RESPONSE,
+                status: AcmpStatus::SUCCESS,
+                stream_id: StreamId(tester.0 & !0xffff),
+                stream_dest_mac: AtdeccMac(TESTER_STREAM_DESTINATION.0),
+                stream_vlan_id: TESTER_STREAM_VLAN,
+                connection_count: 1,
+                ..pdu
+            };
+            answer.flags = if class_b {
+                AcmpFlags::CLASS_B
+            } else {
+                AcmpFlags::default()
+            };
+            send_acmp(harness, port, &answer)?;
+            binding.probe = Some(pdu);
+            if binding.response.is_some() {
+                deadline = deadline.min(harness.now() + PROBE_WAIT);
+            }
+        }
+        let response = pdu.message_type == AcmpMessageType::CONNECT_RX_RESPONSE
+            && pdu.controller_entity_id == tester
+            && pdu.sequence_id == sequence;
+        if response {
+            binding.response = Some(pdu);
+            deadline = deadline.min(harness.now() + PROBE_WAIT);
+        }
+    }
+    Ok(binding)
+}
+
+/// Unbinds the DUT's stream input `input` with DISCONNECT_RX, and gives
+/// back whether it answered.
+pub fn unbind_listener(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    input: u16,
+    sequence: u16,
+) -> Result<bool, AtdeccError> {
+    let entity = atdecc.entity(harness, port)?;
+    let tester = atdecc.controller_id();
+    let command = Acmpdu::command(
+        AcmpMessageType::DISCONNECT_RX_COMMAND,
+        tester,
+        (tester, 0),
+        (entity.id, input),
+        sequence,
+    );
+    send_acmp(harness, port, &command)?;
+    let deadline = harness.now() + PROBE_WAIT;
+    let answered = receive_matching(harness, port, deadline, &mut |received| {
+        let pdu = acmp_from(received)?;
+        (pdu.message_type == AcmpMessageType::DISCONNECT_RX_RESPONSE
+            && pdu.controller_entity_id == tester
+            && pdu.sequence_id == sequence)
+            .then_some(())
+    })?;
+    Ok(answered.is_some())
+}
+
 #[cfg(test)]
 mod tests {
-    use atdecc::{AdpMessageType, Adpdu, EntityCapabilities};
-
     use super::*;
-    use crate::atdecc::ADP_DESTINATION;
+    use crate::MICROSECOND;
     use crate::sim::{Emission, SimConfig, SimDevice, SimHarness};
-    use crate::{MICROSECOND, MacAddress};
 
     const DEVICE: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x77]);
     const ENTITY: EntityId = EntityId(0x0200_00ff_fe00_0077);
 
+    /// A station's entity on the wired side of an access point, advertised
+    /// beside that of another station.
+    const OTHER_ENTITY: EntityId = EntityId(0x0200_00ff_fe00_0078);
+
     /// An entity whose AVB_INTERFACE 1 is wireless, of 2, that sends an
-    /// unsolicited status after each query.
-    struct Station;
+    /// unsolicited status after each query; with `crowded`, the ADP of
+    /// another entity answers ENTITY_DISCOVER too.
+    struct Station {
+        crowded: bool,
+    }
 
     impl Station {
         fn emit(payload: Vec<u8>, destination: MacAddress, out: &mut Vec<Emission>) {
@@ -503,11 +872,22 @@ mod tests {
             out: &mut Vec<Emission>,
         ) {
             if let Ok(adpdu) = Adpdu::decode(&frame.payload) {
-                if adpdu.message_type == AdpMessageType::ENTITY_DISCOVER {
+                if adpdu.message_type != AdpMessageType::ENTITY_DISCOVER {
+                    return;
+                }
+                let mut entities = vec![ENTITY];
+                if self.crowded {
+                    entities.push(OTHER_ENTITY);
+                }
+                for entity in entities {
+                    if adpdu.entity_id != EntityId(0) && adpdu.entity_id != entity {
+                        continue;
+                    }
                     let available = Adpdu {
                         message_type: AdpMessageType::ENTITY_AVAILABLE,
-                        entity_id: ENTITY,
+                        entity_id: entity,
                         entity_capabilities: EntityCapabilities::AEM_INTERFACE_INDEX_VALID,
+                        interface_index: 1,
                         ..Adpdu::default()
                     };
                     let bytes = available.to_bytes().expect("an ADPDU");
@@ -561,7 +941,47 @@ mod tests {
     }
 
     fn harness() -> SimHarness {
-        SimHarness::new(Box::new(Station), SimConfig::default())
+        SimHarness::new(Box::new(Station { crowded: false }), SimConfig::default())
+    }
+
+    #[test]
+    fn reads_entity_ids_as_a_pics_writes_them() {
+        let id = Some(EntityId(0x0200_00ff_fe00_0077));
+        assert_eq!(parse_entity_id("020000fffe000077"), id);
+        assert_eq!(parse_entity_id("0x020000FFFE000077"), id);
+        assert_eq!(parse_entity_id("02:00:00:ff:fe:00:00:77"), id);
+        assert_eq!(parse_entity_id(""), None);
+        assert_eq!(parse_entity_id("not an id"), None);
+        assert_eq!(parse_entity_id("0200 00ff fe00 0077"), None);
+    }
+
+    #[test]
+    fn takes_the_named_entity_among_several() {
+        let crowded = || SimHarness::new(Box::new(Station { crowded: true }), SimConfig::default());
+        let mut harness = crowded();
+        let mut atdecc = Atdecc::new(&harness);
+        let entity =
+            dut_entity(&mut atdecc, &mut harness, 0, "020000fffe000077").expect("the entity");
+        assert_eq!(
+            (entity.id, entity.mac, entity.interface),
+            (ENTITY, DEVICE, 1)
+        );
+        let mut query = WirelessQuery::new();
+        let reply = query
+            .status(&mut atdecc, &mut harness, 0, 1)
+            .expect("an answer");
+        assert_eq!(reply.status, AemStatus::SUCCESS);
+
+        let mut harness = crowded();
+        let mut atdecc = Atdecc::new(&harness);
+        match dut_entity(&mut atdecc, &mut harness, 0, "") {
+            Err(AtdeccError::SeveralEntities(ids)) => assert_eq!(ids.len(), 2),
+            other => panic!("{other:?}"),
+        }
+        let mut harness = self::harness();
+        let mut atdecc = Atdecc::new(&harness);
+        let alone = dut_entity(&mut atdecc, &mut harness, 0, "0123").expect("the one entity");
+        assert_eq!(alone.id, ENTITY);
     }
 
     #[test]

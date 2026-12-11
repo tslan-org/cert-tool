@@ -348,9 +348,9 @@ captures checkable, and certification rests on that.
 | AVB Core 0.9 | talker, listener, bridge | 1 port for an endpoint, 3 for a bridge | Pdelay, Announce and Sync intervals and receipt timeouts; `asCapable` after 2 to 5 exchanges; `Pdelay_Resp` within 15 ms; link delay of −80 to 0 ns tolerated; several responders; `tu` on a grandmaster change; MRP timers, EndMark, MRPDUs split, malformed MRPDUs; Domain declarations for each class and adopting the neighbor's; MVRP before the stream; TSpec and shaping; the stream ID and the bindings across a restart; starting on Listener Ready with no ACMP; answering CONNECT_TX; Listener Ready from the advertisement alone; discarding other formats; the Working Clock: fast start, fixed port roles, Sync at −7 and −6, plausibility, holdover and loss, domain 1 undisturbed by domain 0 | Restarts need a remote restart or an operator. A bridge's 50 ms grandmaster change needs two emulated grandmasters on two ports. Shaping is measured from hardware receive stamps |
 | AVB Lite 1.0 | endpoint | 1 port, with the tester acting as a non-AVB switch; a real unmanaged switch optional | the fallback conditions, and no promotion back; the beacon; GET_LITE_STATUS and SET_LITE_CONFIG; the PTP profile, the Grandmaster Link TLV and the link-speed correction; CVU SRP messages, timing, admission and refusal; VLAN and priority marks; pacing; EEE and PAUSE off | Presentation-time accuracy needs the media probe or the DUT's counters |
 | AVB Wireless 1.1 | AP, station | an AX210, as station to test an AP, as AP to test a station | Mode A and Mode B time; individually addressed Announce and Signaling; unicast translation; the BSSID carrier; ACMP copies; admission by frame budget; Class A only when allowed; UP and PCP; GET_WIRELESS_STATUS | FTM support varies by chip and firmware; airtime and regulatory domain vary by bench |
-| Basic Audio 1.1, Extended Audio 1.1 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
-| Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit; pacing across the frame period; the presentation-time rule; formats in the descriptors; the frame rate in VIDEO_CLUSTER | Whether a listener shows the picture: its counters, or the operator |
-| Voice Assistant 1.0 | voice endpoint, assistant | 1 port | the voice unit; capture channel kinds; the protocol's commands within 240 ms and its status codes; unsolicited responses and events; gates that keep bindings; CONTROL descriptors; the voice activity byte's placement and zero bits | Whether voice activity is detected correctly needs speech at the microphone: the probe or a speaker, later |
+| Basic Audio 1.1, Extended Audio 1.1 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest; no Class B stream at Class A's rate | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
+| Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit, and a smaller one at 720p; pacing across the frame period; the presentation-time rule; formats in the descriptors; the frame rate in VIDEO_CLUSTER; H.264 offered beside MJPEG, with square pixels | Whether a listener shows the picture: its counters, or the operator |
+| Voice Assistant 1.0 | voice endpoint, assistant | 1 port | the voice unit; capture channel kinds; the protocol's commands within 240 ms and its status codes; unsolicited responses and events; gates that keep bindings and close within 5 ms; CONTROL descriptors, named, and settings kept across a restart; the voice activity byte's placement, its bits, and zero in silence; reserved fields; the state SET_VOICE_STATE returns; events numbered and stamped on PTP time, within 10 ms; an assistant dropping a repeated event; with the operator, the endpoint's own sound ducked and stopped, and its indicator | Whether voice activity is detected correctly needs speech at the microphone: the probe or a speaker, later |
 | AV Calling 0.1 | call endpoint, call entity | 1 port | the whole call protocol, with the tester as the other side: probing, ringing, retries, timers, ring limits, no sound or pictures before an answer, unbinding at the end, formats and classes; VENDOR_UNIQUE_SUPPORTED | "Starts the call application" needs it closed, an operator step |
 | Robotics 1.0 | bridge, controller, safety supervisor, actuator | 1 to 3 ports; Tier 2 needs TAS and preemption | Domain 1 relay and endpoint rules; PCP and queue mapping; CBS idle slopes and the 75% budget; PSFP policing; CRC-32C, epochs and counters; the safety state machine, driven by faults and read from `JointStateArray`; heartbeat rate and contents; the ATDECC entity | Actuators are tested with their motors disconnected or in a fixture; the tester never sends torque to a moving robot |
 | Robotics TSCF 1.0 | sensor talker, motion controller, actuator listener, bridge, ATDECC controller | 1 to 3 ports | `ACF_SENSOR` and `ACF_GPC` formats; timestamps; Class C use and the fallback to A; adopting the Class C Domain; packing; SENSOR_CLUSTER descriptors; a bridge's Class C support, priority regeneration and 75% limit | "Applies values at their presentation time" needs feedback from the actuator |
@@ -370,7 +370,10 @@ Every test has to be shown to pass a good DUT and fail a bad one.
   and, for the requirements they meet, the MOTU 8D, the PreSonus and
   MOTU switches and the Mac mini.
 - **Bad DUTs:** `tslan-faulty-dut` breaks one requirement at a time,
-  and each fault must fail its own tests and no others.
+  and each fault must fail its own tests and no others. A fault that
+  leaves out what its requirement only recommends must make its own
+  tests WARN instead, and the good simulated DUT follows every
+  recommendation.
 - **In simulation first.** Because the protocol crates are sans-I/O,
   the tester and the faulty DUT can run in one process on a simulated
   network and a simulated clock, as clknetsim does for linuxptp: every
@@ -482,7 +485,6 @@ with these gaps:
 
 - Bridges run on several ports through an example program, not yet
   through `tslan-cert run`.
-- LITE-04.1 cannot play several listeners on a real port yet.
 - No device implements GET_WORKING_CLOCK_STATUS, the status query of
   AVB Core §2.5, yet, so the four Working Clock tests that need it end
   INCONCLUSIVE on real devices, and CORE-33.1 ends WARN. The AVB Lite
@@ -544,6 +546,29 @@ Taken 2026-12-10:
   computer records the outputs (`--audio-in`), with a tone of its own
   in each channel. `listener_channels` in the PICS says how many
   channels the listener plays.
+- A fault that leaves out what a requirement only recommends makes its
+  tests WARN, and the fault matrix expects that WARN, so a
+  recommendation with no "shall" beside it can still have a fault.
+- Tests may ask the operator to place, end or decline a call, restart
+  the DUT, set its AVB Lite media VLAN, re-associate its Wi-Fi station,
+  cause a voice event, make it play a sound of its own, or say what it
+  plays or shows. Each works as answering a call does: `run` names the
+  tests that need it before the first test, and the simulated DUT plays
+  the operator. CORE-17.1 and CORE-22.1 also run on a device that only
+  the operator can restart.
+- tslan-cert tests the caller side of AV Calling as well as the callee
+  side, and a PICS item (`places_calls`) marks a call endpoint that
+  only answers calls. For the caller tests, tslan-cert advertises a call
+  entity of its own named tslan-cert, answers CALL_PROBE and CALL_RING
+  by the test's policy, and sends CALL_RINGING, CALL_PREVIEW and
+  CALL_ACCEPT from a controller of its own. CALL-14 and CALL-29 now have
+  caller tests; CALL-30 stays untested, as its indication shows only to
+  a person at the DUT.
+- AVB Core tests that wait out the profile's timers, such as the 5
+  minutes of CORE-34, stay in the default run, though they add about
+  15 minutes to a run on a cable.
+- WL-39 and WL-41 to WL-43 are NOT TESTABLE until the tester's radio
+  can act as an access point.
 
 ## Risks
 

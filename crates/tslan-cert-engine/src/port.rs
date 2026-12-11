@@ -24,6 +24,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use avb_net::stream::FrameSender;
 use raw_ether::capture::{Capture, Clock, Direction};
 use raw_ether::clock::{HardwareClock, SystemClock};
 use raw_ether::stamped::{self, StampedSocket};
@@ -98,6 +99,9 @@ struct Port {
     /// One socket for each ethertype sent, those listened for first, which
     /// keep the port in their multicast groups while they are open.
     senders: Vec<(u16, StampedSocket)>,
+    /// Sends whole frames from addresses other than the port's own, as
+    /// the endpoints the tester emulates do, once one first does.
+    frames: Option<FrameSender>,
     link_up: bool,
 }
 
@@ -370,6 +374,7 @@ impl PortHarness {
             mac: MacAddress(interface.mac.0),
             capture,
             senders,
+            frames: None,
             link_up: true,
         })
     }
@@ -625,6 +630,40 @@ impl PortHarness {
     }
 }
 
+impl PortHarness {
+    /// Sends a frame from an address other than the port's own, as an
+    /// endpoint the tester emulates: whole, through a raw socket, at the
+    /// tester's time as it goes rather than stamped.
+    fn send_as(&mut self, index: PortIndex, frame: &Frame) -> Result<Nanos, HarnessError> {
+        let port = &mut self.ports[index];
+        if port.frames.is_none() {
+            let sender = FrameSender::open(&port.name).map_err(|error| {
+                io_error(
+                    format_args!("opening {} to send from other addresses", port.name),
+                    error,
+                )
+            })?;
+            port.frames = Some(sender);
+        }
+        let mut bytes = Vec::with_capacity(14 + frame.payload.len());
+        bytes.extend_from_slice(&frame.destination.0);
+        bytes.extend_from_slice(&frame.source.0);
+        bytes.extend_from_slice(&frame.ethertype.to_be_bytes());
+        bytes.extend_from_slice(&frame.payload);
+        let time = self.now();
+        let port = &self.ports[index];
+        if let Some(sender) = &port.frames {
+            sender.send(&bytes).map_err(|error| {
+                io_error(
+                    format_args!("sending from {} on {}", frame.source, port.name),
+                    error,
+                )
+            })?;
+        }
+        Ok(time)
+    }
+}
+
 impl Harness for PortHarness {
     fn now(&self) -> Nanos {
         self.read_clock() + self.correction
@@ -681,10 +720,7 @@ impl Harness for PortHarness {
             return Err(HarnessError::LinkDown(port));
         }
         if frame.source != own.mac {
-            return Err(HarnessError::Io(format!(
-                "{} sends only from its own address, {}, not {}",
-                own.name, own.mac, frame.source
-            )));
+            return self.send_as(port, frame);
         }
         self.transmit(port, frame.ethertype, frame.destination, &frame.payload)
     }

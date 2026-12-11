@@ -6,12 +6,13 @@
 //! pass it on, whatever any Announce says. Its links are measured by the
 //! Common Mean Link Delay Service at a Pdelay interval of 31.25 ms
 //! (log -5), and it sends Sync at log -7. Its other ports carry no
-//! domain 1 at all.
+//! domain 1 at all, the ports that face outside the robot
+//! (`bridge.external_ports`) among them.
 
 use core::time::Duration;
 
 use ::gptp::relay::{Config, Relay, Role, Stamp, SystemIdentity, Transmit};
-use ::gptp::{ClockIdentity, MessageType};
+use ::gptp::{ClockIdentity, Message, MessageType};
 use tslan_cert_engine::pics::Pics;
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::{Frame, Nanos, PortIndex};
@@ -20,6 +21,9 @@ use crate::bridge::{BRIDGE_PORTS, BridgeFault, FaultyBridge, duration};
 
 /// The Working Clock's domainNumber.
 pub const DOMAIN: u8 = 1;
+
+/// The Common Mean Link Delay Service's majorSdoId.
+const CMLDS: u8 = 2;
 
 /// The bit that marks a transmit token as domain 1's.
 pub(crate) const DOMAIN1_TOKEN: u64 = 1 << 40;
@@ -95,6 +99,32 @@ impl BridgeWorkingClock {
         self.ports.contains(&port)
     }
 
+    /// Runs domain 1 on port `port` too, as a PassivePort: what a bridge
+    /// with [`BridgeFault::ExternalPortTimeReceiver`] does when a Working
+    /// Clock neighbor speaks on a port that faces outside the robot.
+    fn join(&mut self, now: Nanos, port: PortIndex, up: bool) {
+        self.ports.push(port);
+        self.relay.set_port(duration(now), number(port), up);
+        self.relay
+            .set_external_role(duration(now), number(port), Role::Passive);
+    }
+
+    /// Makes port `port` its TimeReceiverPort, and the port that took time
+    /// before pass it on.
+    fn take_time_from(&mut self, now: Nanos, port: PortIndex) {
+        if self.ports.first() == Some(&port) {
+            return;
+        }
+        if let Some(&receiver) = self.ports.first() {
+            self.relay
+                .set_external_role(duration(now), number(receiver), Role::TimeTransmitter);
+        }
+        self.ports.retain(|other| *other != port);
+        self.ports.insert(0, port);
+        self.relay
+            .set_external_role(duration(now), number(port), Role::TimeReceiver);
+    }
+
     /// When the relay next has something to do, or frames are waiting.
     pub fn poll_timeout(&self) -> Option<Nanos> {
         let relay = self
@@ -107,6 +137,24 @@ impl BridgeWorkingClock {
             (None, waiting) => waiting,
         }
     }
+}
+
+/// The type of a gPTP message the Working Clock relay takes: a Common
+/// Mean Link Delay Service Pdelay message or a domain 1 message.
+fn working_clock_message(payload: &[u8]) -> Option<MessageType> {
+    let message = Message::decode(payload).ok()?;
+    let message_type = message.message_type();
+    let header = &message.header;
+    let pdelay = matches!(
+        message_type,
+        MessageType::PdelayReq | MessageType::PdelayResp | MessageType::PdelayRespFollowUp
+    );
+    let taken = if pdelay {
+        header.major_sdo_id == CMLDS
+    } else {
+        header.domain == DOMAIN
+    };
+    taken.then_some(message_type)
 }
 
 impl FaultyBridge {
@@ -155,9 +203,24 @@ impl FaultyBridge {
         out: &mut Vec<Emission>,
     ) {
         let local = self.local(now);
+        let outside = self.fault == Some(BridgeFault::ExternalPortTimeReceiver)
+            && u8::try_from(port)
+                .is_ok_and(|number| self.pics.bridge.external_ports.contains(&number));
+        let heard = if outside {
+            working_clock_message(&frame.payload)
+        } else {
+            None
+        };
+        let up = self.link_up.get(port).copied().unwrap_or(false);
         let Some(working_clock) = self.working_clock.as_mut() else {
             return;
         };
+        if heard.is_some() && !working_clock.runs_on(port) {
+            working_clock.join(now, port, up);
+        }
+        if heard == Some(MessageType::Announce) {
+            working_clock.take_time_from(now, port);
+        }
         if !working_clock.runs_on(port) {
             return;
         }
@@ -314,6 +377,29 @@ mod tests {
         assert!(seen.syncs.is_empty(), "{} Sync on port 1", seen.syncs.len());
         let seen = watch(&mut harness, &mut neighbors, 2, 5);
         assert_eq!(seen.announced, Some(grandmaster));
+    }
+
+    #[test]
+    fn takes_time_from_an_external_port_only_under_its_fault() {
+        let pics = robotics_tscf_pics();
+        for fault in [None, Some(BridgeFault::ExternalPortTimeReceiver)] {
+            let bridge = FaultyBridge::for_pics(&pics, fault.map(crate::Fault::Bridge), false);
+            let mut harness = SimHarness::new(Box::new(bridge), SimConfig::default());
+            let mut neighbors = Neighbors::new(&harness);
+            neighbors.add_working_clock(&harness, 1, Some(246));
+            neighbors.add_working_clock(&harness, 2, None);
+            let grandmaster = neighbors.clock(1).unwrap();
+            watch(&mut harness, &mut neighbors, 2, 4);
+            neighbors.add_working_clock(&harness, 0, Some(10));
+            let outsider = neighbors.clock(0).unwrap();
+            let seen = watch(&mut harness, &mut neighbors, 2, 6);
+            let expected = if fault.is_some() {
+                outsider
+            } else {
+                grandmaster
+            };
+            assert_eq!(seen.announced, Some(expected), "{fault:?}");
+        }
     }
 
     #[test]

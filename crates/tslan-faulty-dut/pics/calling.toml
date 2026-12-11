@@ -1,7 +1,9 @@
 # The simulated call endpoint: an AVB Core talker and listener whose
-# call entity takes calls in protocol version 3, with pictures, Class A
-# and call preview, answers tslan-cert's calls without a person and
-# previews those that permit it.
+# call entity takes calls in protocol version 3, with pictures in MJPEG
+# and H.264, Class A and call preview, answers tslan-cert's calls
+# without a person and previews those that permit it. It places calls
+# from a controller of its own, permits their preview, and has one
+# microphone.
 #
 #   DUT=sim PICS=crates/tslan-faulty-dut/pics/calling.toml scripts/try-on-veth.sh -- CALL-24.1
 
@@ -26,6 +28,13 @@ auto_answer = true
 class_a = true
 preview = true
 previews_tester = true
+places_calls = true
+permits_preview = true
+one_microphone = true
+separate_controller = true
+
+[video]
+h264 = true
 
 [audio]
 sample_rates = [48000]

@@ -13,6 +13,9 @@ repository = "https://github.com/tslan-org/cert-tool"
 atdecc = { version = "0.3.1", default-features = false }
 avb-mrp = { version = "0.1.8", default-features = false }
 avb-stream = "0.6.0"
+# Whole frames from other source addresses, for the endpoints the port
+# harness emulates.
+avb-net = "0.1.7"
 gptp = { version = "0.3.0", default-features = false }
 avb-lite = { version = "0.2.0", default-features = false }
 # The atdecc that avb-lite 0.2.0 is built on, for the entity IDs its

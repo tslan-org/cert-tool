@@ -196,6 +196,13 @@ impl Atdecc {
         self.controller
     }
 
+    /// The same controller under another entity ID, as a second controller
+    /// on the network would be.
+    pub fn with_controller(mut self, controller: EntityId) -> Self {
+        self.controller = controller;
+        self
+    }
+
     /// The DUT's entity on `port`: the one entity that answers
     /// ENTITY_DISCOVER there.
     pub fn entity(
@@ -346,6 +353,14 @@ impl Atdecc {
     ) -> Result<f64, AtdeccError> {
         self.avb_info(harness, port)
             .map(|info| f64::from(signed_delay(info.propagation_delay)))
+    }
+
+    /// Takes `entity` as the DUT's entity on `port`, as when the PICS names
+    /// it among several that answer there.
+    pub fn assume_entity(&mut self, port: PortIndex, entity: Entity) {
+        if let Some(slot) = self.entities.get_mut(port) {
+            *slot = Some(entity);
+        }
     }
 }
 

@@ -398,7 +398,7 @@ One entry for each STREAM_OUTPUT and STREAM_INPUT, in descriptor order:
 
 ```toml
 [streams]
-statically_provisioned = false    # true: it runs no MRP, and the stream reservation tests do not apply
+statically_provisioned = false    # true: it need not run MRP, and the stream reservation tests do not apply
 advertise = "always"              # or "when-probed", for a talker that advertises once probed
 probes = true                     # its listener probes a talker it does not see advertised
 
@@ -410,7 +410,10 @@ format = "0x0205022002006000"     # optional: AAF in 32-bit integers at [audio]'
 class = "a"
 ```
 
-Two tests restart the device, CORE-17.1 to check that its stream IDs stay the same, and CORE-22.1 to check that its listener keeps its bindings. They need `restart = "atdecc-reboot"`; without it they are NOT APPLICABLE, and the report says why.
+Two tests restart the device, CORE-17.1 to check that its stream IDs stay the same, and CORE-22.1 to check that its listener keeps its bindings. With `restart = "atdecc-reboot"` they send REBOOT. With `restart = "operator"` they ask you to power the device off and on, and wait up to 2 minutes for it to come back; `run` warns before the first test that they need you. With `restart = "none"` they are NOT APPLICABLE, and the report says why.
+An AVB Lite device has a third, LITE-14.1, which restarts it the same way to check that its SET_LITE_CONFIG setting outlives the restart.
+
+A voice endpoint is restarted the same way by VA-11.1, which checks that its gates open, and VA-26.1, which checks that it keeps its control settings.
 
 #### The Working Clock (AVB Core)
 
@@ -443,7 +446,12 @@ A voice endpoint has the role `voice-endpoint`, an assistant `assistant`:
 [voice]
 capture_output = 0                # the STREAM_OUTPUT of its first voice unit's capture stream
 playout_delay_control = 6         # its playout delay CONTROL, if it has one
+event_trigger = "say the wake word"   # how you make it detect a voice event
+mute_control = 7                  # the CONTROL that mutes its microphones, if it has one
+local_sound = "start a 1 s timer" # how you make it play a sound of its own
 ```
+
+VA-24.1 and VA-25.1 cause voice events by setting `mute_control` and back, with no one at the device. Without it, they ask you to make the device detect an event, as `event_trigger` says. VA-21.1 asks you to make the device play a sound of its own, as `local_sound` says, when it sets LOCAL_PLAYBACK.
 
 #### Calls (AV Calling)
 
@@ -453,11 +461,18 @@ A call endpoint has the roles `call-endpoint` and `call-entity`:
 [calling]
 protocol_version = 3
 pictures = true                   # it sends or shows pictures in calls
-auto_answer = true                # it answers tslan-cert's calls without a person; if not, you answer them
+auto_answer = true                # it answers some callers without a person, and sets AUTO_ANSWER
+answers_tester = false            # whether it answers tslan-cert's calls alone; if not, you answer them (default: auto_answer)
 class_a = true                    # it can send and receive its call streams in Class A
 preview = true                    # it supports call preview
 previews_tester = true            # it previews tslan-cert's calls that permit it, and rings for them
+places_calls = true               # it places calls; you place, end and decline them when asked
+permits_preview = true            # as a caller, it can permit a preview of its calls
+one_microphone = true             # its call sound comes from one microphone, the same on both channels
+separate_controller = true        # its call application has a controller entity ID of its own
 ```
+
+For CALL-04.1, a device that sends H.264 pictures in calls also sets `h264 = true` under `[video]`.
 
 #### AVB Lite
 
@@ -483,7 +498,12 @@ class_a = true                    # it delivers at least 12000 frames a second, 
 interface = 1                     # the wireless AVB_INTERFACE, if known
 mac = "30:ed:a0:11:22:33"         # the BSSID, or the station's own address, for capture analysis
 long_leaveall = false             # it uses a leavealltimer of 30 s to 60 s on its wireless port
+ftm_link_delay = true             # a Mode B station measures its link delay with FTM
+bssid_carrier = false             # the access point takes stream frames to its BSSID as carrier frames
+set_config = false                # a station implements SET_WIRELESS_CONFIG (an access point must)
 ```
+
+When stations' ADP crosses the access point, several entities answer on the wired port: give the DUT's own as `entity_id` in `[device]`. A station listener needs a `[[streams.inputs]]` for WL-48.1.
 
 #### Bridges
 
@@ -498,6 +518,8 @@ safety_frame_size = 128           # the largest priority 7 frame it lets in
 safety_rate_hz = 100              # the priority 7 rate it lets in
 safety_burst_frames = 2           # the priority 7 burst it lets in
 working_clock_ports = [0, 1]      # the ports that relay the Working Clock; the first takes time
+external_ports = [3]              # the ports that face an external service, tether or docking port (ROBO-20.1)
+msrp = true                       # false: a Robotics bridge whose streams are all provisioned runs no MSRP
 ```
 
 `crates/tslan-faulty-dut/pics/` holds sample bridge PICS.
@@ -511,6 +533,7 @@ working_clock = true
 restart = "atdecc-reboot"         # a supervisor: ROBO-11.1 restarts it
 
 [robotics]
+tier = 1                          # its conformance tier, 1 or 2; a run stops without it
 cycle_period_us = 4000            # the control cycle; 0 means 1 ms
 group_id = 2                      # the actuator's safety group, 0 to 15
 slot_index = 1                    # its slot in the JointCommandArray
@@ -521,6 +544,7 @@ heartbeat_period_us = 5000        # the SafetyHeartbeat period; 0 means 10 ms
 stream_id = "02005e1000010001"
 destination = "03:00:5e:52:00:01"
 descriptor_index = 0
+described = true                  # a STREAM_OUTPUT describes it, so it must be TSCF
 
 [robotics.state_stream]           # JointStateArray
 stream_id = "02005e1000010002"
@@ -533,7 +557,7 @@ destination = "03:00:5e:52:00:03"
 descriptor_index = 1
 ```
 
-A sensor talker lists its static sensor streams in `[[robotics.sensor_streams]]`, each with a stream ID, destination and the index of the STREAM_OUTPUT that describes it. For the TSCF reservation tests, list the outputs MSRP reserves in `[[streams.outputs]]`, with `class = "c"` for a stream that feeds a control loop, and put `"c"` in `sr_classes`.
+A sensor talker lists its static sensor streams in `[[robotics.sensor_streams]]` and its event streams in `[[robotics.event_streams]]`, each with a stream ID, destination and the index of the STREAM_OUTPUT that describes it. A motion controller lists its setpoint streams the same way in `[[robotics.setpoint_streams]]`. A tool that is attached at run time or hot-swapped, and so takes its stream addresses with MAAP, has `hot_swappable = true` under `[robotics]`. For the TSCF reservation tests, list the outputs MSRP reserves in `[[streams.outputs]]`, with `class = "c"` for a stream that feeds a control loop, and put `"c"` in `sr_classes`.
 
 ## 6. Run the tests
 
@@ -551,7 +575,7 @@ A sensor talker lists its static sensor streams in `[[robotics.sensor_streams]]`
 
 A full run on a device takes the tests' times added up: under an hour for an endpoint's wired profiles is the target.
 
-During a run, tslan-cert asks you something only when it cannot do it itself. It takes its own port down and up instead of asking you to pull a cable, and restarts the device over the network where it can.
+During a run, tslan-cert asks you something only when it cannot do it itself. It takes its own port down and up instead of asking you to pull a cable, and restarts the device over the network where it can. When a test does need you, `run` names it in a warning before the first test starts, and at the moment it needs you it prints a line that starts with `operator:`. Some lines ask you to act, such as "restart the DUT: power it off, then on", and the test goes on at once; others ask a question, to answer with `y` or `n`. A test that finds no one to ask ends INCONCLUSIVE.
 
 Today `--port` runs the tests on the device as it is. It takes the port down and up itself, and reads the device's state through ATDECC (see [Tests that need the device's state](#tests-that-need-the-devices-state)); at the start it prints the device's ATDECC entity, or why it found none.
 
@@ -561,15 +585,21 @@ To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests
 
 **Stream reservation (AVB Core).** tslan-cert takes the place of the device's bridge port: it runs MSRP and MVRP, declares the SR class Domains, advertises its own streams to the device's listener and declares Listener Ready for its talker's streams. It also answers gPTP, so the device stays asCapable. It uses the device's ATDECC as a controller would: CONNECT_TX to its talker, CONNECT_RX to bind its listener to a stream tslan-cert sends, GET_STREAM_FORMAT to send in its input's format, and GET_COUNTERS to see what its listener drops. These tests take about 4 minutes on a cable, and the two restart tests up to 3 minutes more.
 
-**Audio and video.** The tests send CONNECT_TX to each output, which also probes it, then join its stream as an MSRP listener, so the device's talker must stream once it sees Listener Ready. During BA-07.1, feed signal into the talker's inputs: if every channel is silent, the test ends INCONCLUSIVE. BA-07.2 streams tones at -20 dBFS to the listener's first stream input and checks that channel 1 plays from audio output 1, channel 2 from output 2 and so on, for the channels `listener_channels` gives. By default it puts a 1 kHz tone in one channel at a time and asks you on the terminal whether it plays from that output and no other. Answer `y` or `n` within 60 s, or the test ends INCONCLUSIVE; it also ends INCONCLUSIVE when tslan-cert's input is not a terminal. With `--audio-in DEVICE`, a sound card input on the tester computer records the outputs instead, its channel 1 cabled to output 1 and so on, for as many channels as `--audio-in-channels` gives (2 by default, up to 8). Each channel then gets a tone of its own, from 500 Hz for channel 1 to 2900 Hz for channel 8, and tslan-cert records 1.5 s with `arecord`. Each output must play its own channel's tone above -60 dBFS and at least 20 dB above any other. Name the input as `arecord -L` lists it; a `plughw:` device converts to the 48 kHz 32-bit samples tslan-cert records. `run` warns before the first test when BA-07.2 needs you. The tones are audible, so keep the volume moderate. A video listener's picture requirements, BV-18, BV-19 and BV-21 to BV-26, are DECLARED: you confirm them from the pictures. BV-15 cannot be seen from the wire.
+Some AVB Core tests play the gPTP grandmaster as well. CORE-14.1, CORE-36.1 and CORE-37.1 make the device's talker stream, then change the grandmaster or let it go silent, and watch the timing uncertain bit (tu) and the stream's frames: tu must be set within 100 ms of a change and held for 250 ms, and the stream must go on through the loss without a gap. CORE-40.1 and CORE-41.1 bind the device's listener to a stream tslan-cert first declares Talker Failed, then under a new stream ID. CORE-34.1 answers from two clocks until the device stops asking for peer delay, as CORE-06.1 does, then checks that it asks again after a link cycle, and within 300 s on a link that stays up, so it takes about 5 minutes. CORE-35.1 answers late, up to 0.6 of an interval, and the device must stay asCapable. CORE-43.1 and CORE-43.2 read GET_WORKING_CLOCK_STATUS, with and without the Working Clock. Together these add about 8 minutes, more than 5 of them CORE-34.1's. CORE-38 (the bandwidth a talker reserves) and CORE-39 (a listener's recovered media clock) are not tested.
 
-**Voice Assistant.** The voice stream tests, VA-07.1, VA-08.1 and VA-11.1, have the device stream its capture output to tslan-cert, set its capture format with SET_STREAM_FORMAT, and put it back after. During VA-07.1, speak near the device: in silence the voice activity byte is zero, and the test ends INCONCLUSIVE. VA-11.1 closes the gates, restarts the device with REBOOT, checks that they are open after, and leaves them as it found them. To test an assistant, tslan-cert plays a voice endpoint and watches how the assistant registers and polls.
+**Audio and video.** The tests send CONNECT_TX to each output, which also probes it, then join its stream as an MSRP listener, so the device's talker must stream once it sees Listener Ready. During BA-07.1, feed signal into the talker's inputs: if every channel is silent, the test ends INCONCLUSIVE. BA-07.2 streams tones at -20 dBFS to the listener's first stream input and checks that channel 1 plays from audio output 1, channel 2 from output 2 and so on, for the channels `listener_channels` gives. By default it puts a 1 kHz tone in one channel at a time and asks you on the terminal whether it plays from that output and no other. Answer `y` or `n` within 60 s, or the test ends INCONCLUSIVE; it also ends INCONCLUSIVE when tslan-cert's input is not a terminal. With `--audio-in DEVICE`, a sound card input on the tester computer records the outputs instead, its channel 1 cabled to output 1 and so on, for as many channels as `--audio-in-channels` gives (2 by default, up to 8). Each channel then gets a tone of its own, from 500 Hz for channel 1 to 2900 Hz for channel 8, and tslan-cert records 1.5 s with `arecord`. Each output must play its own channel's tone above -60 dBFS and at least 20 dB above any other. Name the input as `arecord -L` lists it; a `plughw:` device converts to the 48 kHz 32-bit samples tslan-cert records. `run` warns before the first test when BA-07.2 needs you. The tones are audible, so keep the volume moderate. BA-08.1 checks that an audio talker's Class B streams are not paced at Class A's rate. BV-28.1 checks that a video talker offers H.264 as well as MJPEG, BV-29.1 checks that each H.264 stream's sequence parameter set gives square pixels, or no aspect ratio at all (it is NOT APPLICABLE to a talker of MJPEG alone), and BV-30.1 checks that a 720p stream reserves a MaxFrameSize under 1500 octets. BA-08, BV-28 and BV-30 are recommendations, so their tests WARN rather than FAIL. A video listener's picture requirements, BV-18, BV-19 and BV-21 to BV-26, are DECLARED: you confirm them from the pictures. BV-15 cannot be seen from the wire.
 
-**AV Calling.** tslan-cert calls a call endpoint as "tslan-cert". A device set to answer those calls without a person (`auto_answer`) runs the tests alone. Otherwise up to ten tests need you at the device, and `run` warns which before the first test starts. When a call rings, tslan-cert prints `operator: answer the call from tslan-cert that rings on the DUT, now`: answer it on the device within 30 s, or the test ends INCONCLUSIVE. Answer only when asked, since some tests let a call ring on purpose. The call stream tests learn the call outputs from one call and listen to them in the next, so they ask twice. CALL-19.1, which checks AUTO_ANSWERED, runs only on a device that answers alone. For CALL-31.1, set the device to preview calls that permit it and ring for them (`previews_tester`); tslan-cert cancels each previewed call itself. Each test ends the calls it makes and withdraws what it declares.
+**Voice Assistant.** The voice stream tests, VA-07.1, VA-08.1, VA-11.1, VA-19.1 and VA-23.1, have the device stream its capture output to tslan-cert, set its capture format with SET_STREAM_FORMAT, and put it back after. During VA-07.1, speak near the device: in silence the voice activity byte is zero, and the test ends INCONCLUSIVE. VA-19.1 needs the opposite, a room quiet enough that channel 1 stays below -60 dBFS for 800 ms, where the byte must be zero. VA-11.1 closes the gates, restarts the device as `restart` says, checks that they are open after, and leaves them as it found them. VA-26.1 sets one of the device's controls, restarts it, checks the setting is kept, and puts it back. VA-21.1 needs you whenever the device sets INDICATOR or LOCAL_PLAYBACK: it asks whether the device shows the indicator state it set, and has you start the device's own sound; with `--audio-in` cabled to the device's speaker output, it then measures the ducking and the stop itself, and otherwise asks you whether the sound got quieter and then stopped. VA-24.1 and VA-25.1 judge each event's time on the PTP time the device follows: its own when it is the grandmaster, otherwise tslan-cert's, which leads domain 0 for those tests. To test an assistant, tslan-cert plays a voice endpoint and watches how the assistant registers and polls; VA-27.1 sends it a wake word, learns its reaction from the commands that follow, and checks that a repeat of the same event brings no second reaction.
 
-**AVB Lite.** Each test makes the device fall back by itself: it cycles the link and sends the beacon with the device's first frame, then every 3 s. The device needs no setup, but it must be cabled straight to the test port, with no AVB bridge between. LITE-03.1 and the correction step of LITE-01.1 need hardware time stamps. LITE-04.1 plays several listeners from their own addresses, which a port cannot do yet, so on a port it ends INCONCLUSIVE. A device that never falls back fails LITE-05.1, and the other Lite tests end INCONCLUSIVE and point to it. LITE-06 (autonegotiation) and LITE-08 (presentation time at the media output) are not tested.
+**AV Calling.** tslan-cert calls a call endpoint as "tslan-cert". A device set to answer those calls without a person (`answers_tester`, which defaults to `auto_answer`) runs the callee tests alone. Otherwise up to eighteen tests need you at the device, and `run` warns which before the first test starts. When a call rings, tslan-cert prints `operator: answer the call from tslan-cert that rings on the DUT, now`: answer it on the device within 30 s, or the test ends INCONCLUSIVE. Answer only when asked, since some tests let a call ring on purpose; CALL-55.1, for a device a person answers, checks that it rings 5 s without answering before it asks. The call stream tests learn the call outputs from one call and listen to them in the next, so they ask twice. CALL-19.1, which checks AUTO_ANSWERED, runs only on a device that answers alone. For CALL-31.1 and CALL-51.1, set the device to preview calls that permit it and ring for them (`previews_tester`); tslan-cert cancels each previewed call itself. Each test ends the calls it makes and withdraws what it declares.
 
-**AVB Wireless, from the wired port.** Cable the test port to the access point's wired port, or to a wired port of the station. These tests read GET_WIRELESS_STATUS, change CLASS_A_ALLOWED and put it back, and read asCapable of the wireless port. Restart the access point before a run: CLASS_A_ALLOWED must be clear at the start.
+A device that places calls (`places_calls`) also runs the caller tests. tslan-cert advertises a call entity of its own named "tslan-cert", which the device should probe and list, and asks you to place a call to it, with pictures or sound alone and permitting a preview or not, and later to end or decline a call: place it within 30 s, and end or decline it within 10 s. Those tests answer the call as they need, ring it, preview it, refuse it or leave it unanswered, and read the device's output formats with GET_STREAM_FORMAT. CALL-14.2 waits out the 20 s and 30 s timers of a call, so it takes about a minute. CALL-46.2 and CALL-54.1 need a device that may choose Class A (`class_a`), and CALL-54.1 one that permits a preview (`permits_preview`). CALL-37.1 runs only on a device whose call application has a controller of its own (`separate_controller`), and CALL-32.1 only on one with a single microphone (`one_microphone`).
+
+**AVB Lite.** Each test makes the device fall back by itself: it cycles the link and sends the beacon with the device's first frame, then every 3 s. The device needs no setup, but it must be cabled straight to the test port, with no AVB bridge between. LITE-03.1 and the correction step of LITE-01.1 need hardware time stamps. LITE-04.1 plays several listeners from their own addresses, which a port sends whole through a raw socket, at the tester's time as they go rather than stamped. A device that never falls back fails LITE-05.1, and the other Lite tests end INCONCLUSIVE and point to it. LITE-06 (autonegotiation) and LITE-08 (presentation time at the media output) are not tested.
+
+The AVB Lite tests from LITE-09 on work the same way. LITE-10.1, LITE-11.1 and LITE-12.1 play a silent link, a gPTP neighbor and a beaconing endpoint in turn, and take 28 to 58 s each. LITE-13.1 registers tslan-cert's controller for unsolicited notifications and plays the grandmaster the device follows. LITE-15.1, like LITE-04.1, plays listeners from addresses of their own; it allows escalation with SET_LITE_CONFIG for the test and sets it back after. LITE-16.1 and LITE-18.1 count the frames the device takes with the frames_rx counter of its STREAM_INPUT 0. LITE-17.1 and LITE-18.1 ask you to set the device's media VLAN, to 0 and then to 2, and end INCONCLUSIVE with no one to ask; `run` warns before the first test that they need you.
+
+**AVB Wireless, from the wired port.** Cable the test port to the access point's wired port, or to a wired port of the station. These tests read GET_WIRELESS_STATUS of each AVB_INTERFACE, change CLASS_A_ALLOWED and put it back, try reserved bits and a lock held by a second controller, and read asCapable and the link delay of the wireless port. WL-54.1 sets CLASS_A_ALLOWED and restarts the access point as `restart` says, then checks that the flag is clear. WL-48.1 binds a station listener's first input to a stream of tslan-cert's and answers its CONNECT_TX as the talker, in Class A, then in Class B. Restart the access point before a run: CLASS_A_ALLOWED must be clear at the start.
 
 **AVB Wireless, from a capture.** The rest is checked from what crosses the air, with `tslan-cert analyze-wireless`:
 
@@ -583,8 +613,8 @@ To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests
    ```
 
    Use an open network for the test: over WPA2 or WPA3 the data frames are encrypted, and only the time checks and WL-16 can run.
-2. For WL-17, WL-19 and WL-28, capture the access point's wired port at the same time, through a tap or a mirror port.
-3. Capture for at least 3 minutes. Meanwhile keep every station associated and streaming both ways for at least 20 s, have a controller connect and disconnect a stream, for Mode A let the stations range, and make sure a listener declares Ready.
+2. For WL-17, WL-19, WL-28, WL-44 to WL-46, WL-49 and WL-54, capture the access point's wired port at the same time, through a tap or a mirror port.
+3. Capture for at least 3 minutes. Meanwhile keep every station associated and streaming both ways for at least 20 s, have a controller connect and disconnect a stream, for Mode A let the stations range, and make sure a listener declares Ready. Some checks need more, and end INCONCLUSIVE without it: have a station ask for another gPTP message interval (WL-35), re-associate the station under test at least 3 times (WL-36), declare Ready on more stations than the frame budget allows and poll GET_WIRELESS_STATUS on the wired port (WL-44, WL-49), make a second station of the BSS a listener of a station talker (WL-47), and change CLASS_A_ALLOWED while a Class A stream is declared (WL-54).
 4. Run the checks:
 
    ```sh
@@ -609,9 +639,9 @@ cargo run -p tslan-cert-suites --example bridge_ports -- run --ports p0,p1,p2,p3
 
 A test that needs more ports than the run has ends INCONCLUSIVE and names them. Each bridge test starts by taking every test port down and up for a second, so its result does not depend on what ran before. `scripts/try-bridge-on-veth.sh` runs them against the simulated bridge, or against avb-bridged with `DUT=avb-bridged`, on four virtual links; there gPTP does not run, and `link_speed_mbps` must be 10000.
 
-**Robotics.** With an actuator, tslan-cert is the robot's motion controller, safety supervisor and Working Clock grandmaster: it sends JointCommandArray and SafetyHeartbeat frames and reads the actuator's JointStateArray. The actuator must take tslan-cert's clock as its Working Clock; if it never reaches Active, the tests end INCONCLUSIVE and say so. With a motion controller, tslan-cert is the Working Clock neighbor when the device is the grandmaster, and the grandmaster otherwise, and judges `t_exec` on the Working Clock. With a safety supervisor, it captures the heartbeats, and restarts the device with REBOOT to see the epoch advance (ROBO-11.1).
+**Robotics.** With an actuator, tslan-cert is the robot's motion controller, safety supervisor and Working Clock grandmaster: it sends JointCommandArray and SafetyHeartbeat frames and reads the actuator's JointStateArray. The actuator must take tslan-cert's clock as its Working Clock; if it never reaches Active, the tests end INCONCLUSIVE and say so. With a motion controller, tslan-cert is the Working Clock neighbor when the device is the grandmaster, and the grandmaster otherwise, and judges `t_exec` on the Working Clock. With a safety supervisor, it captures the heartbeats, and restarts the device with REBOOT to see the epoch advance (ROBO-11.1). ROBO-21.1 checks that a motion controller runs the Working Clock: CMLDS Pdelay from log -5, and Sync at log -7 or -6. ROBO-22.1 to ROBO-25.1 check the framing and encoding of heartbeats, commands and states: a stream with `described = true` must be TSCF, and reserved bits must be clear. ROBO-28.1 takes a hot-swappable tool's link down and up and defends the first address it probes: the tool must probe before it announces, move to another address, and stream only into the one it announced. CORE-42.1 holds back the tester's Working Clock Sync until the device holds over, then steps the clock by 1 ms: a TSCF or Robotics talker should set `tu` in both cases, and WARN says it does not. The bridge test ROBO-20.1 offers a better domain 1 grandmaster on the first of `external_ports`; the bridge must keep the robot's own.
 
-**Robotics TSCF Streams.** In the reservation tests tslan-cert is the device's bridge port. TSCF-04.1 and TSCF-10.1 go through three steps: a port without Class C (the stream must be in Class A), a port with Class C (Class C), and a failed Class C reservation (Class A again). TSCF-05.1 and TSCF-11.1 declare Class C on priority 5 and VLAN 3, and the stream must follow. TSCF-09.1 needs the Working Clock.
+**Robotics TSCF Streams.** In the reservation tests tslan-cert is the device's bridge port. TSCF-04.1 and TSCF-10.1 go through three steps: a port without Class C (the stream must be in Class A), a port with Class C (Class C), and a failed Class C reservation (Class A again). TSCF-05.1 and TSCF-11.1 declare Class C on priority 5 and VLAN 3, and the stream must follow. TSCF-09.1 needs the Working Clock. TSCF-33.1 checks that a control stream's Class C TSpec covers its frames. TSCF-23.1 to TSCF-26.1 capture the sensor streams: each must send every sample period at its clusters' rate, keep each cluster's value count, and keep its AVTPDUs within 676 octets, a recommendation that gives WARN. TSCF-27.1 to TSCF-35.1 do the same for a motion controller's setpoint and control streams, and read their descriptions in the entity model. The bridge tests of this profile need MSRP, so they are NOT APPLICABLE to a bridge with `msrp = false`, as is ROBO-05.1.
 
 ## 7. Read the results
 

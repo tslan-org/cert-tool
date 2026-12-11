@@ -12,30 +12,26 @@ use atdecc::acmp::{AcmpMessageType, AcmpStatus, Acmpdu};
 use atdecc::{DescriptorType, EntityId};
 use tslan_cert_engine::atdecc::Atdecc;
 use tslan_cert_engine::peer::Control;
-use tslan_cert_engine::pics::{Advertise, Restart, StreamPortPics};
+use tslan_cert_engine::pics::{Advertise, StreamPortPics};
+use tslan_cert_engine::restart::{self, Restarting};
 use tslan_cert_engine::srp::{
     AafHeader, AafLayout, Application, Domain, Event, ListenerState, Mrpdu, SrpEvent, SrpPeer,
     StreamFrame, TalkerDeclaration, TesterStream, aaf_builder, aaf_format, attribute,
     avtp_stream_id, class_domain, class_interval, class_intervals, leave_all_pdu, mrpdu_of, mvrp,
 };
 use tslan_cert_engine::srp_atdecc;
+use tslan_cert_engine::voice;
 use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, Verdict, milliseconds,
 };
 
-use crate::{Observes, Pics, Role, SrClass, TestCase, Untested, UntestedRequirement};
+use crate::{Observes, Pics, Role, SrClass, TestCase, UntestedRequirement};
 
 /// The stream reservation requirements covered without a test.
-pub const UNTESTED: &[UntestedRequirement] = &[UntestedRequirement {
-    requirement: "CORE-14",
-    how: Untested::NotTestable(
-        "the tu bit follows grandmaster changes in domain 0, and the tester cannot yet act as \
-         a grandmaster and hand over to another",
-    ),
-}];
+pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The stream reservation tests.
-pub static TESTS: [TestCase; 18] = [
+pub static TESTS: [TestCase; 23] = [
     TestCase {
         id: "CORE-07.1",
         requirement: "CORE-07",
@@ -129,6 +125,21 @@ pub static TESTS: [TestCase; 18] = [
         run: domain_defaults,
     },
     TestCase {
+        id: "CORE-14.1",
+        requirement: "CORE-14",
+        title: "tu set on a grandmaster change",
+        purpose: "Plays domain 0's grandmaster and has the DUT stream its first stream output to \
+            the tester. Once its frames have had tu clear for 1 s, hands grandmastership to \
+            another clock, as a bridge relaying a new grandmaster's Announce would: the DUT \
+            must set tu in a frame of the stream within 100 ms of that Announce. tu is read as \
+            AAF, CVF and RVF carry it.",
+        observes: Observes::Wire,
+        duration_seconds: 20,
+        applies: media_clock_talkers,
+        ports: 1,
+        run: tu_on_change,
+    },
+    TestCase {
         id: "CORE-15.1",
         requirement: "CORE-15",
         title: "MVRP join before streaming",
@@ -159,8 +170,9 @@ pub static TESTS: [TestCase; 18] = [
         id: "CORE-17.1",
         requirement: "CORE-17",
         title: "Stream IDs kept across a restart",
-        purpose: "Notes the stream IDs the DUT advertises, restarts it with ATDECC REBOOT, and \
-            checks that it advertises the same stream IDs when it comes back.",
+        purpose: "Notes the stream IDs the DUT advertises, restarts it with ATDECC REBOOT or \
+            asks the operator to, and checks that it advertises the same stream IDs when it \
+            comes back.",
         observes: Observes::WireAndManagement,
         duration_seconds: 85,
         applies: restart_talkers,
@@ -222,14 +234,71 @@ pub static TESTS: [TestCase; 18] = [
         id: "CORE-22.1",
         requirement: "CORE-22",
         title: "Bindings kept across a restart",
-        purpose: "Binds the DUT's first stream input to a tester stream, restarts the DUT with \
-            ATDECC REBOOT, and checks that it declares Listener Ready for the stream again with \
-            no new binding.",
+        purpose: "Binds the DUT's first stream input to a tester stream (a voice endpoint's \
+            playback input, as GET_VOICE_CAPABILITIES gives it), restarts the DUT with ATDECC \
+            REBOOT or asks the operator to, and checks that it declares Listener Ready for the \
+            stream again with no new binding.",
         observes: Observes::WireAndManagement,
         duration_seconds: 100,
         applies: restart_listeners,
         ports: 1,
         run: bindings_after_restart,
+    },
+    TestCase {
+        id: "CORE-36.1",
+        requirement: "CORE-36",
+        title: "Stream goes on without a grandmaster",
+        purpose: "Plays domain 0's grandmaster and has the DUT stream its first stream output to \
+            the tester, then stops its Announce and Sync, so the DUT loses the grandmaster. For \
+            6 s the stream must go on with no sequence_num missing and no gap between frames \
+            20 ms over its widest in the second before: its media clock held, no samples lost. A listener's media clock, \
+            the other half of the requirement, shows only at its outputs and is not checked.",
+        observes: Observes::Wire,
+        duration_seconds: 22,
+        applies: media_clock_talkers,
+        ports: 1,
+        run: stream_through_loss,
+    },
+    TestCase {
+        id: "CORE-37.1",
+        requirement: "CORE-37",
+        title: "tu held 250 ms after a change",
+        purpose: "Hands domain 0's grandmastership to another clock as CORE-14.1 does, and \
+            checks that every frame of the DUT's stream has tu set for 250 ms from the first \
+            that sets it.",
+        observes: Observes::Wire,
+        duration_seconds: 20,
+        applies: media_clock_talkers,
+        ports: 1,
+        run: tu_held,
+    },
+    TestCase {
+        id: "CORE-40.1",
+        requirement: "CORE-40",
+        title: "Asking Failed on a Talker Failed",
+        purpose: "Declares a tester stream as Talker Failed and binds the DUT's first stream \
+            input to it, answering its probe: the DUT must declare Listener Asking Failed \
+            within 2 s of the binding. Then declares the stream's Talker Advertise in its \
+            place: the DUT must turn to Listener Ready within 5 s.",
+        observes: Observes::Wire,
+        duration_seconds: 10,
+        applies: stream_listeners,
+        ports: 1,
+        run: asking_failed,
+    },
+    TestCase {
+        id: "CORE-41.1",
+        requirement: "CORE-41",
+        title: "New stream ID from a probe answer",
+        purpose: "Binds the DUT's first stream input to a tester stream and waits for Listener \
+            Ready. Then withdraws the stream and advertises it under a new stream ID, and binds \
+            the input again with CONNECT_RX, answering the DUT's probe with the new ID: the DUT \
+            must store it and declare Listener Ready for the new stream within 5 s.",
+        observes: Observes::Wire,
+        duration_seconds: 15,
+        applies: stream_listeners,
+        ports: 1,
+        run: new_stream_id,
     },
     TestCase {
         id: "CORE-23.1",
@@ -282,7 +351,7 @@ fn srp_devices(pics: &Pics) -> Option<&'static str> {
     }
     pics.streams
         .statically_provisioned
-        .then_some("the DUT's streams are statically provisioned, so it runs no MRP")
+        .then_some("the DUT's streams are statically provisioned, so it need not run MRP")
 }
 
 /// A talker or listener that runs MRP and supports an SR class.
@@ -333,10 +402,7 @@ fn stream_devices(pics: &Pics) -> Option<&'static str> {
 
 /// Why a test that restarts the DUT does not apply, if it does not.
 fn restartable(pics: &Pics) -> Option<&'static str> {
-    (pics.restart != Restart::AtdeccReboot).then_some(
-        "the PICS gives no remote restart (restart = \"atdecc-reboot\"), so the tester cannot \
-         restart the DUT during the run",
-    )
+    restart::restartable(pics.restart)
 }
 
 fn restart_talkers(pics: &Pics) -> Option<&'static str> {
@@ -356,6 +422,26 @@ fn crowded_talkers(pics: &Pics) -> Option<&'static str> {
     stream_talkers(pics).or_else(|| {
         (pics.streams.outputs.len() * ADVERTISE_OCTETS + 32 <= 1500).then_some(
             "the DUT's Talker Advertise declarations fit in one MRPDU, so it need not split them",
+        )
+    })
+}
+
+/// AVTP stream subtypes whose `tu` the tests of §2.3 read, as bit 0 of
+/// the fourth octet: AAF, CVF and RVF.
+const TU_SUBTYPES: [u8; 3] = [0x02, 0x03, 0x07];
+
+/// A talker that runs MRP, whose first stream output carries `tu` where
+/// these tests read it.
+fn media_clock_talkers(pics: &Pics) -> Option<&'static str> {
+    stream_talkers(pics).or_else(|| {
+        let subtype = pics
+            .streams
+            .outputs
+            .first()
+            .and_then(|port| port.stream_format(&pics.audio))
+            .map(|format| (format.0 >> 56) as u8 & 0x7f);
+        (!subtype.is_some_and(|subtype| TU_SUBTYPES.contains(&subtype))).then_some(
+            "the DUT's first stream output is not AAF, CVF or RVF, whose tu these tests read",
         )
     })
 }
@@ -551,12 +637,26 @@ pub(crate) fn bind_first_input(
     dut: EntityId,
     evidence: &mut Vec<Evidence>,
 ) -> Result<Result<(), Outcome>, HarnessError> {
-    let answer = peer.bind_dut_listener(harness, dut, 0, 0)?;
+    bind_input(peer, harness, dut, 0, evidence)
+}
+
+/// Binds the DUT's stream input `input` to the tester's stream output 0,
+/// or gives the outcome that says why it cannot.
+fn bind_input(
+    peer: &mut SrpPeer,
+    harness: &mut dyn Harness,
+    dut: EntityId,
+    input: u16,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Result<(), Outcome>, HarnessError> {
+    let answer = peer.bind_dut_listener(harness, dut, input, 0)?;
     match answer {
         Some(answer) if answer.status == AcmpStatus::SUCCESS => {
             evidence.push(note(
                 harness.now(),
-                "bound the DUT's stream input 0 to the tester's stream with CONNECT_RX",
+                format!(
+                    "bound the DUT's stream input {input} to the tester's stream with CONNECT_RX"
+                ),
             ));
             Ok(Ok(()))
         }
@@ -603,8 +703,52 @@ pub(crate) fn tidy_listener(
     harness: &mut dyn Harness,
     dut: EntityId,
 ) -> Result<(), HarnessError> {
-    peer.unbind_dut_listener(harness, dut, 0)?;
+    tidy_input(peer, harness, dut, 0)
+}
+
+/// Undoes the binding of stream input `input` and the tester's
+/// declarations.
+fn tidy_input(
+    peer: &mut SrpPeer,
+    harness: &mut dyn Harness,
+    dut: EntityId,
+    input: u16,
+) -> Result<(), HarnessError> {
+    peer.unbind_dut_listener(harness, dut, input)?;
     peer.finish(harness)
+}
+
+/// The stream input a test binds: a voice endpoint's playback input, as
+/// GET_VOICE_CAPABILITIES gives it, and input 0 on any other device or
+/// when the answer gives none.
+fn input_to_bind(atdecc: &mut Atdecc, harness: &mut dyn Harness, pics: &Pics) -> u16 {
+    if !pics.has_role(Role::VoiceEndpoint) {
+        return 0;
+    }
+    let Ok(entity) = atdecc.entity(harness, 0) else {
+        return 0;
+    };
+    let mut controller = voice::Controller::new(crate::voice::COMMANDER, 0x7d00);
+    let exchange = controller.voice(
+        harness,
+        0,
+        &entity,
+        voice::VoiceCommand::GET_VOICE_CAPABILITIES,
+        pics.voice.capture_output,
+        &[],
+        SECOND,
+    );
+    exchange
+        .ok()
+        .and_then(|exchange| exchange.last().cloned())
+        .filter(|answer| answer.status() == 0)
+        .and_then(|answer| {
+            answer
+                .payload
+                .get(4..)
+                .and_then(|data| voice::Capabilities::decode(data).ok())
+        })
+        .map_or(0, |capabilities| capabilities.stream_input_index)
 }
 
 /// Undoes a CONNECT_TX and the tester's declarations.
@@ -1722,20 +1866,21 @@ fn probe_outputs(
     Ok(())
 }
 
-/// Restarts the DUT with REBOOT: the time it answered, or the outcome
-/// when it would not.
+/// Restarts the DUT as the PICS says, with REBOOT or by the operator:
+/// the restart, or the outcome when it would not.
 fn reboot(
     atdecc: &mut Atdecc,
     harness: &mut dyn Harness,
+    pics: &Pics,
     evidence: &mut Vec<Evidence>,
-) -> Result<Nanos, Outcome> {
-    match srp_atdecc::reboot(atdecc, harness, 0) {
-        Ok(()) => {
-            evidence.push(note(harness.now(), "REBOOT answered"));
-            Ok(harness.now())
+) -> Result<Restarting, Outcome> {
+    match restart::restart_dut(atdecc, harness, 0, pics.restart) {
+        Ok(restarting) => {
+            evidence.push(note(restarting.asked, restarting.how));
+            Ok(restarting)
         }
         Err(error) => Err(Outcome::inconclusive(
-            format!("the DUT would not restart: {error}"),
+            error.to_string(),
             std::mem::take(evidence),
         )),
     }
@@ -1744,9 +1889,6 @@ fn reboot(
 /// Silence that shows the DUT restarting: no MRPDU for longer than twice
 /// the longest periodic interval.
 const RESTART_SILENCE: Nanos = 3 * SECOND;
-
-/// The longest the tester waits for the DUT to come back after REBOOT.
-const RESTART_LIMIT: Nanos = 60 * SECOND;
 
 /// When the DUT came back from a restart asked for at `restarted`: its
 /// first MRPDU after a silence of [`RESTART_SILENCE`].
@@ -1770,15 +1912,15 @@ fn back_from_restart(peer: &SrpPeer, restarted: Nanos) -> Option<Nanos> {
     None
 }
 
-/// Runs until the DUT is back from a restart asked for at `restarted`, or
-/// [`RESTART_LIMIT`] has passed: when it came back.
+/// Runs until the DUT is back from `restarting`, or its time to come back
+/// has passed: when it came back.
 fn wait_back(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
-    restarted: Nanos,
+    restarting: Restarting,
 ) -> Result<Option<Nanos>, HarnessError> {
-    let deadline = restarted + RESTART_LIMIT;
-    peer.wait_for(harness, deadline, &mut |peer| {
+    let restarted = restarting.asked;
+    peer.wait_for(harness, restarting.back_by, &mut |peer| {
         back_from_restart(peer, restarted).is_some()
     })?;
     Ok(back_from_restart(peer, restarted))
@@ -1811,15 +1953,18 @@ fn stream_ids_after_restart(
         harness.now(),
         format!("streams before: {}", ids(&before)),
     )];
-    let restarted = match reboot(&mut atdecc, harness, &mut evidence) {
-        Ok(time) => time,
+    let restarting = match reboot(&mut atdecc, harness, pics, &mut evidence) {
+        Ok(restarting) => restarting,
         Err(outcome) => return Ok(outcome),
     };
-    let Some(back) = wait_back(&mut peer, harness, restarted)? else {
+    let Some(back) = wait_back(&mut peer, harness, restarting)? else {
         peer.finish(harness)?;
         return Ok(Outcome::inconclusive(
-            "the DUT's MRP never went quiet for 3 s in the 60 s after REBOOT, so it seems not \
-             to have restarted",
+            format!(
+                "the DUT's MRP never went quiet for 3 s in the {}, so it seems not to have \
+                 restarted",
+                restarting.limit()
+            ),
             evidence,
         ));
     };
@@ -2159,35 +2304,39 @@ fn bindings_after_restart(harness: &mut dyn Harness, pics: &Pics) -> Result<Outc
         Ok(dut) => dut,
         Err(outcome) => return Ok(outcome),
     };
+    let input = input_to_bind(&mut atdecc, harness, pics);
     let mut peer = neighbor(harness, pics);
     let stream = tester_stream(
         &peer,
         &mut atdecc,
         harness,
         pics,
-        0,
+        input,
         class_domain(SrClass::A).vlan_id,
     );
     let stream_id = stream.stream_id();
     peer.add_stream(harness.now(), stream, true);
     let mut evidence = Vec::new();
-    if let Err(outcome) = bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+    if let Err(outcome) = bind_input(&mut peer, harness, dut, input, &mut evidence)? {
         peer.finish(harness)?;
         return Ok(outcome);
     }
     if let Err(outcome) = wait_listener_ready(&mut peer, harness, stream_id, &mut evidence)? {
-        tidy_listener(&mut peer, harness, dut)?;
+        tidy_input(&mut peer, harness, dut, input)?;
         return Ok(outcome);
     }
-    let restarted = match reboot(&mut atdecc, harness, &mut evidence) {
-        Ok(time) => time,
+    let restarting = match reboot(&mut atdecc, harness, pics, &mut evidence) {
+        Ok(restarting) => restarting,
         Err(outcome) => return Ok(outcome),
     };
-    let Some(back) = wait_back(&mut peer, harness, restarted)? else {
-        tidy_listener(&mut peer, harness, dut)?;
+    let Some(back) = wait_back(&mut peer, harness, restarting)? else {
+        tidy_input(&mut peer, harness, dut, input)?;
         return Ok(Outcome::inconclusive(
-            "the DUT's MRP never went quiet for 3 s in the 60 s after REBOOT, so it seems not \
-             to have restarted",
+            format!(
+                "the DUT's MRP never went quiet for 3 s in the {}, so it seems not to have \
+                 restarted",
+                restarting.limit()
+            ),
             evidence,
         ));
     };
@@ -2199,7 +2348,7 @@ fn bindings_after_restart(harness: &mut dyn Harness, pics: &Pics) -> Result<Outc
             .iter()
             .any(|record| record.time >= back && record.declares(attribute::LISTENER, &key))
     })?;
-    tidy_listener(&mut peer, harness, dut)?;
+    tidy_input(&mut peer, harness, dut, input)?;
     if !declared {
         return Ok(Outcome::fail(
             format!(
@@ -2462,4 +2611,466 @@ fn probes(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessErro
     } else {
         Ok(Outcome::new(Verdict::Warn, summary, evidence))
     }
+}
+
+// ---------------------------------------------------------------------
+// The grandmaster and the media clock (§2.3)
+
+/// A clock that becomes domain 0's grandmaster in CORE-14.1 and CORE-37.1,
+/// as a bridge would relay it.
+const NEW_GRANDMASTER: gptp::ClockIdentity = gptp::ClockIdentity(0x0200_5eff_fe77_0014);
+
+/// How long the tester leads domain 0 before a test changes it, so a DUT
+/// that led before has followed it and cleared `tu` again.
+const GRANDMASTER_SETTLE: Nanos = 8 * SECOND;
+
+/// The time in which `tu` must stay clear before a change.
+const TU_CLEAR_BEFORE: Nanos = SECOND;
+
+/// Whether a frame of the DUT's stream has `tu` set.
+fn tu_set(frame: &StreamFrame) -> bool {
+    frame.avtpdu.get(3).is_some_and(|octet| octet & 0x01 != 0)
+}
+
+/// What a test of §2.3 has once the DUT streams under the tester's
+/// grandmaster: the peer, the DUT's entity, and its stream.
+struct UnderGrandmaster {
+    peer: SrpPeer,
+    dut: EntityId,
+    stream: DutStream,
+    /// The longest time between two of its frames in the second before.
+    widest_gap: Nanos,
+}
+
+/// Plays domain 0's grandmaster, has the DUT stream its first stream
+/// output, and waits until the stream has had `tu` clear for 1 s: what
+/// the test goes on with, or the outcome that says why it cannot.
+fn stream_under_grandmaster(
+    harness: &mut dyn Harness,
+    pics: &Pics,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Result<UnderGrandmaster, Outcome>, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let dut = match dut_entity(&mut atdecc, harness) {
+        Ok(dut) => dut,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    let start = harness.now();
+    let mut peer = neighbor(harness, pics).with_domain0_grandmaster(harness);
+    evidence.push(note(start, "tslan-cert leads domain 0"));
+    let stream = match start_dut_stream(&mut peer, harness, dut, evidence)? {
+        Ok(stream) => stream,
+        Err(outcome) => {
+            peer.finish(harness)?;
+            return Ok(Err(outcome));
+        }
+    };
+    let settled = (start + GRANDMASTER_SETTLE).max(harness.now());
+    peer.run_until(harness, settled, &mut |_| Control::Continue)?;
+    let stream_id = stream.declaration.stream_id;
+    let clear_until = harness.now() + TU_CLEAR_BEFORE;
+    let frames = peer.collect_stream(harness, clear_until, stream_id)?;
+    if frames.is_empty() {
+        tidy_talker(&mut peer, harness, dut)?;
+        return Ok(Err(Outcome::inconclusive(
+            format!(
+                "the DUT's stream {} stopped before the grandmaster changed",
+                id(stream_id)
+            ),
+            std::mem::take(evidence),
+        )));
+    }
+    if let Some(frame) = frames.iter().find(|frame| tu_set(frame)) {
+        evidence.push(note(frame.time, "a frame with tu set"));
+        tidy_talker(&mut peer, harness, dut)?;
+        return Ok(Err(Outcome::inconclusive(
+            "the DUT's stream still had tu set with no change of grandmaster in sight, so a \
+             change cannot be told from it",
+            std::mem::take(evidence),
+        )));
+    }
+    evidence.push(note(
+        harness.now(),
+        format!("{} frames with tu clear in 1 s", frames.len()),
+    ));
+    let widest_gap = frames
+        .windows(2)
+        .map(|pair| pair[1].time - pair[0].time)
+        .max()
+        .unwrap_or(0);
+    Ok(Ok(UnderGrandmaster {
+        peer,
+        dut,
+        stream,
+        widest_gap,
+    }))
+}
+
+/// Hands domain 0's grandmastership to [`NEW_GRANDMASTER`] and collects
+/// the DUT's stream for 1 s: when the change went, and the frames.
+fn change_and_collect(
+    under: &mut UnderGrandmaster,
+    harness: &mut dyn Harness,
+    evidence: &mut Vec<Evidence>,
+) -> Result<(Nanos, Vec<StreamFrame>), HarnessError> {
+    let changed = harness.now();
+    if let Some(domain0) = under.peer.domain0() {
+        domain0.change_grandmaster(changed, NEW_GRANDMASTER, 0);
+    }
+    evidence.push(note(
+        changed,
+        format!("Announce of a new grandmaster, {NEW_GRANDMASTER}"),
+    ));
+    let stream_id = under.stream.declaration.stream_id;
+    let frames = under
+        .peer
+        .collect_stream(harness, changed + SECOND, stream_id)?;
+    Ok((changed, frames))
+}
+
+fn tu_on_change(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const PROMPT: Nanos = 100 * MILLISECOND;
+    let mut evidence = Vec::new();
+    let mut under = match stream_under_grandmaster(harness, pics, &mut evidence)? {
+        Ok(under) => under,
+        Err(outcome) => return Ok(outcome),
+    };
+    let (changed, frames) = change_and_collect(&mut under, harness, &mut evidence)?;
+    tidy_talker(&mut under.peer, harness, under.dut)?;
+    let Some(first) = frames.iter().find(|frame| tu_set(frame)) else {
+        return Ok(Outcome::fail(
+            format!(
+                "set tu in none of {} frames in the 1 s after the grandmaster changed",
+                frames.len()
+            ),
+            evidence,
+        ));
+    };
+    let after = first.time - changed;
+    evidence.push(note(first.time, "the first frame with tu set"));
+    if after > PROMPT {
+        return Ok(Outcome::fail(
+            format!(
+                "set tu {:.1} ms after the grandmaster changed, later than 100 ms",
+                milliseconds(after)
+            ),
+            evidence,
+        ));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "set tu {:.1} ms after the grandmaster changed",
+            milliseconds(after)
+        ),
+        evidence,
+    ))
+}
+
+fn tu_held(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const HOLD: Nanos = 250 * MILLISECOND;
+    // For the DUT's clock and its frames' spacing.
+    const TOLERANCE: Nanos = 2 * MILLISECOND;
+    let mut evidence = Vec::new();
+    let mut under = match stream_under_grandmaster(harness, pics, &mut evidence)? {
+        Ok(under) => under,
+        Err(outcome) => return Ok(outcome),
+    };
+    let (_, frames) = change_and_collect(&mut under, harness, &mut evidence)?;
+    tidy_talker(&mut under.peer, harness, under.dut)?;
+    let Some(first) = frames.iter().position(tu_set) else {
+        return Ok(Outcome::inconclusive(
+            "the DUT set tu in no frame in the 1 s after the grandmaster changed, so how long \
+             it holds it cannot be told (see CORE-14.1)",
+            evidence,
+        ));
+    };
+    let set_at = frames[first].time;
+    evidence.push(note(set_at, "the first frame with tu set"));
+    let cleared = frames[first..]
+        .iter()
+        .find(|frame| frame.time < set_at + HOLD - TOLERANCE && !tu_set(frame));
+    if let Some(cleared) = cleared {
+        evidence.push(note(cleared.time, "a frame with tu clear"));
+        return Ok(Outcome::new(
+            Verdict::Warn,
+            format!(
+                "cleared tu {:.1} ms after it first set it, before 250 ms",
+                milliseconds(cleared.time - set_at)
+            ),
+            evidence,
+        ));
+    }
+    let held = frames[first..]
+        .iter()
+        .take_while(|frame| tu_set(frame))
+        .last()
+        .map_or(0, |frame| frame.time - set_at);
+    if frames.last().is_none_or(|frame| frame.time < set_at + HOLD) {
+        return Ok(Outcome::inconclusive(
+            "the DUT's stream ended within 250 ms of tu being set",
+            evidence,
+        ));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "kept tu set {:.1} ms from the first frame that set it",
+            milliseconds(held)
+        ),
+        evidence,
+    ))
+}
+
+fn stream_through_loss(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const OBSERVE: Nanos = 6 * SECOND;
+    // Beyond the stream's own widest spacing before the loss.
+    const SLACK: Nanos = 20 * MILLISECOND;
+    let mut evidence = Vec::new();
+    let mut under = match stream_under_grandmaster(harness, pics, &mut evidence)? {
+        Ok(under) => under,
+        Err(outcome) => return Ok(outcome),
+    };
+    let longest_gap = under.widest_gap + SLACK;
+    let lost = harness.now();
+    if let Some(domain0) = under.peer.domain0() {
+        domain0.announcing = false;
+        domain0.syncing = false;
+    }
+    evidence.push(note(lost, "tslan-cert stops its Announce and Sync"));
+    let stream_id = under.stream.declaration.stream_id;
+    let frames = under
+        .peer
+        .collect_stream(harness, lost + OBSERVE, stream_id)?;
+    tidy_talker(&mut under.peer, harness, under.dut)?;
+    let Some(last) = frames.last() else {
+        return Ok(Outcome::new(
+            Verdict::Warn,
+            "the stream stopped as the grandmaster went",
+            evidence,
+        ));
+    };
+    for pair in frames.windows(2) {
+        let [previous, frame] = [&pair[0], &pair[1]];
+        let expected = previous
+            .avtpdu
+            .get(2)
+            .map(|sequence| sequence.wrapping_add(1));
+        if frame.avtpdu.get(2).copied() != expected {
+            evidence.push(note(
+                frame.time,
+                format!(
+                    "sequence_num {} after {}",
+                    frame.avtpdu.get(2).copied().unwrap_or(0),
+                    previous.avtpdu.get(2).copied().unwrap_or(0)
+                ),
+            ));
+            return Ok(Outcome::new(
+                Verdict::Warn,
+                format!(
+                    "lost frames {:.0} ms after the grandmaster went: a sequence_num is missing",
+                    milliseconds(frame.time - lost)
+                ),
+                evidence,
+            ));
+        }
+        if frame.time - previous.time > longest_gap {
+            evidence.push(note(
+                frame.time,
+                format!(
+                    "{:.1} ms since the frame before",
+                    milliseconds(frame.time - previous.time)
+                ),
+            ));
+            return Ok(Outcome::new(
+                Verdict::Warn,
+                format!(
+                    "the stream paused {:.1} ms, {:.0} ms after the grandmaster went",
+                    milliseconds(frame.time - previous.time),
+                    milliseconds(previous.time - lost)
+                ),
+                evidence,
+            ));
+        }
+    }
+    if lost + OBSERVE - last.time > longest_gap {
+        evidence.push(note(last.time, "the stream's last frame"));
+        return Ok(Outcome::new(
+            Verdict::Warn,
+            format!(
+                "the stream stopped {:.1} s after the grandmaster went",
+                milliseconds(last.time - lost) / 1000.0
+            ),
+            evidence,
+        ));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "streamed {} frames in the 6 s after the grandmaster went, with no sequence_num \
+             missing and no gap over {:.1} ms",
+            frames.len(),
+            milliseconds(longest_gap)
+        ),
+        evidence,
+    ))
+}
+
+// ---------------------------------------------------------------------
+// The listener's stream ID and its Talker Failed (§4.3, §4.4)
+
+fn asking_failed(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const ASKING_WAIT: Nanos = 2 * SECOND;
+    const READY_WAIT: Nanos = 5 * SECOND;
+    let mut atdecc = Atdecc::new(harness);
+    let dut = match dut_entity(&mut atdecc, harness) {
+        Ok(dut) => dut,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut peer = neighbor(harness, pics);
+    let stream = tester_stream(
+        &peer,
+        &mut atdecc,
+        harness,
+        pics,
+        0,
+        class_domain(SrClass::A).vlan_id,
+    );
+    let stream_id = stream.stream_id();
+    let failed = TalkerDeclaration {
+        failure: Some(avb_mrp::msrp::TalkerFailure {
+            bridge_id: 0x8000_0200_5eff_0001,
+            code: 1,
+        }),
+        ..stream.declaration
+    };
+    peer.add_stream(harness.now(), stream, false);
+    peer.advertise(harness.now(), &failed);
+    let mut evidence = vec![note(
+        harness.now(),
+        format!(
+            "Talker Failed for {}, failure code 1 (insufficient bandwidth)",
+            id(stream_id)
+        ),
+    )];
+    if let Err(outcome) = bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+        peer.finish(harness)?;
+        return Ok(outcome);
+    }
+    let bound = harness.now();
+    let asking = [ListenerState::AskingFailed];
+    let declared = peer.wait_for_listener(harness, bound + ASKING_WAIT, stream_id, &asking)?;
+    if declared.is_none() {
+        let state = peer
+            .registered_listener(stream_id)
+            .map_or("no Listener".to_owned(), |state| format!("{state:?}"));
+        tidy_listener(&mut peer, harness, dut)?;
+        return Ok(Outcome::fail(
+            format!(
+                "declared {state} for {}, not Listener Asking Failed, within 2 s of a binding \
+                 to a stream whose talker declares Talker Failed",
+                id(stream_id)
+            ),
+            evidence,
+        ));
+    }
+    evidence.push(note(
+        harness.now(),
+        "the DUT declares Listener Asking Failed",
+    ));
+    // An Lv ends the Talker Failed, so the tester declares the Advertise alone.
+    peer.withdraw_talker(harness.now(), stream_id);
+    peer.advertise_stream(harness.now(), stream_id);
+    evidence.push(note(
+        harness.now(),
+        "Talker Advertise in place of Talker Failed",
+    ));
+    let ready = [ListenerState::Ready, ListenerState::ReadyFailed];
+    let deadline = harness.now() + READY_WAIT;
+    let declared = peer.wait_for_listener(harness, deadline, stream_id, &ready)?;
+    tidy_listener(&mut peer, harness, dut)?;
+    if declared.is_none() {
+        return Ok(Outcome::fail(
+            "declared no Listener Ready within 5 s of the Talker Advertise that followed the \
+             Talker Failed",
+            evidence,
+        ));
+    }
+    evidence.push(note(harness.now(), "the DUT declares Listener Ready"));
+    Ok(Outcome::pass(
+        "declared Listener Asking Failed on the Talker Failed, then Listener Ready on the \
+         Talker Advertise",
+        evidence,
+    ))
+}
+
+fn new_stream_id(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const READY_WAIT: Nanos = 5 * SECOND;
+    let mut atdecc = Atdecc::new(harness);
+    let dut = match dut_entity(&mut atdecc, harness) {
+        Ok(dut) => dut,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut peer = neighbor(harness, pics);
+    let stream = tester_stream(
+        &peer,
+        &mut atdecc,
+        harness,
+        pics,
+        0,
+        class_domain(SrClass::A).vlan_id,
+    );
+    let first_id = stream.stream_id();
+    peer.add_stream(harness.now(), stream, true);
+    let mut evidence = Vec::new();
+    if let Err(outcome) = bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+        peer.finish(harness)?;
+        return Ok(outcome);
+    }
+    if let Err(outcome) = wait_listener_ready(&mut peer, harness, first_id, &mut evidence)? {
+        tidy_listener(&mut peer, harness, dut)?;
+        return Ok(outcome);
+    }
+    // The same output under a new stream ID, as a talker that took one would.
+    let new_id = first_id ^ 0x00f1;
+    peer.withdraw_talker(harness.now(), first_id);
+    if let Some(stream) = peer.stream_mut(first_id) {
+        stream.declaration.stream_id = new_id;
+    }
+    peer.advertise_stream(harness.now(), new_id);
+    evidence.push(note(
+        harness.now(),
+        format!(
+            "the tester's stream is now {} in place of {}",
+            id(new_id),
+            id(first_id)
+        ),
+    ));
+    if let Err(outcome) = bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+        peer.finish(harness)?;
+        return Ok(outcome);
+    }
+    let ready = [ListenerState::Ready, ListenerState::ReadyFailed];
+    let deadline = harness.now() + READY_WAIT;
+    let declared = peer.wait_for_listener(harness, deadline, new_id, &ready)?;
+    tidy_listener(&mut peer, harness, dut)?;
+    if declared.is_none() {
+        return Ok(Outcome::fail(
+            format!(
+                "declared no Listener Ready for {} within 5 s of a probe answer that gave it, \
+                 keeping the stream ID {} it had stored",
+                id(new_id),
+                id(first_id)
+            ),
+            evidence,
+        ));
+    }
+    evidence.push(note(
+        harness.now(),
+        format!("the DUT declares Listener Ready for {}", id(new_id)),
+    ));
+    Ok(Outcome::pass(
+        format!(
+            "stored the new stream ID {} from the probe answer and declared Listener Ready for it",
+            id(new_id)
+        ),
+        evidence,
+    ))
 }

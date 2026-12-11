@@ -73,6 +73,13 @@ pub(crate) struct Domain0 {
     /// The steps and rate changes of domain 0's time seen so far, added
     /// up, in nanoseconds.
     disturbance: Nanos,
+    /// The grandmaster it takes its time from, itself when it leads.
+    grandmaster: Option<u64>,
+    /// When the grandmaster last changed from one to another, which sets
+    /// its talker's `tu` for a while (AVB Core §2.3).
+    grandmaster_changed: Option<Nanos>,
+    /// When it last lost the grandmaster it heard.
+    grandmaster_lost: Option<Nanos>,
 }
 
 impl Domain0 {
@@ -108,6 +115,9 @@ impl Domain0 {
             sample: None,
             rate: None,
             disturbance: 0,
+            grandmaster: None,
+            grandmaster_changed: None,
+            grandmaster_lost: None,
         }
     }
 
@@ -225,6 +235,7 @@ impl FaultyDut {
     /// Ages what it heard, and chooses whether it leads.
     pub(crate) fn refresh_domain0(&mut self, now: Nanos) {
         let capable = self.gptp.link.as_capable();
+        let had_heard = self.domain0.heard.is_some();
         let domain0 = &mut self.domain0;
         if capable && !domain0.was_capable && !domain0.leading {
             domain0.listening_until = Some(
@@ -266,6 +277,30 @@ impl FaultyDut {
             domain0.next_sync = None;
         }
         domain0.leading = leads;
+        if had_heard && domain0.heard.is_none() {
+            domain0.grandmaster_lost = Some(now);
+        }
+        let current = if leads {
+            Some(own.5)
+        } else {
+            domain0.heard.map(|heard| heard.rank.5)
+        };
+        if current != domain0.grandmaster {
+            if domain0.grandmaster.is_some() && current.is_some() {
+                domain0.grandmaster_changed = Some(now);
+            }
+            domain0.grandmaster = current;
+        }
+    }
+
+    /// Since when the grandmaster has been another, if it changed.
+    pub(crate) fn grandmaster_changed(&self) -> Option<Nanos> {
+        self.domain0.grandmaster_changed
+    }
+
+    /// When it last lost the grandmaster it heard.
+    pub(crate) fn grandmaster_lost(&self) -> Option<Nanos> {
+        self.domain0.grandmaster_lost
     }
 
     pub(crate) fn handle_domain0_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {

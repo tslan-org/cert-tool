@@ -14,15 +14,16 @@
 //! notification commands for them.
 
 use ::atdecc::{AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, EntityId};
+use tslan_cert_engine::domain1_status::{StatusFlags, WorkingClockStatus};
 use tslan_cert_engine::gptp_pics::GptpPics;
 use tslan_cert_engine::pics::{Pics, ProfileClaim, Restart, RoboticsPics, Role, StaticStream};
 use tslan_cert_engine::robotics::{
-    self, ControlHeader, Direction, Framing, GPC_MSG_ID, Heartbeat, JointCommand, JointState,
-    ROBOT_WIDE_GROUP, RoboticsFrame, RoboticsMessage, SafetyState, Tag, command, defaults, estop,
-    fault as fault_flag, kind, status, system,
+    self, ControlFormat, ControlHeader, Direction, Framing, GPC_MSG_ID, Heartbeat, JointCommand,
+    JointState, ROBOT_WIDE_GROUP, RoboticsFrame, RoboticsMessage, SafetyState, Tag, command,
+    defaults, estop, fault as fault_flag, kind, maap, status, system,
 };
 use tslan_cert_engine::sim::Emission;
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos};
+use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, Verdict};
 
 use crate::{Fault, FaultKind, FaultyDut};
 
@@ -86,6 +87,24 @@ pub enum RoboticsFault {
     /// Sets `CLOCK_LOST` but stays in its state when its Working Clock is
     /// lost.
     IgnoresClockLoss,
+    /// A motion controller that runs no Working Clock at all.
+    ControllerNoWorkingClock,
+    /// Sends heartbeats with `tv` clear and `avtp_timestamp` 0, though
+    /// its entity model describes the stream.
+    HeartbeatTvClear,
+    /// Sets a reserved bit of each slot's `command_flags`.
+    CommandReservedFlagsSet,
+    /// Sends its state stream as NTSCF, though its entity model describes
+    /// the stream.
+    StateStreamNtscf,
+    /// Sets a reserved bit of each slot's `status_flags`.
+    StateReservedBitsSet,
+    /// Leaves `tu` clear while its Working Clock holds over.
+    NoTuInHoldover,
+    /// A hot-swappable tool that announces the MAAP address it held
+    /// before its link went down, and streams to it at once, without
+    /// probing first.
+    MaapReusesPersistedAddress,
 }
 
 impl RoboticsFault {
@@ -116,6 +135,13 @@ impl RoboticsFault {
         Self::NoMemoryObject,
         Self::NoClockHoldoverFlag,
         Self::IgnoresClockLoss,
+        Self::ControllerNoWorkingClock,
+        Self::HeartbeatTvClear,
+        Self::CommandReservedFlagsSet,
+        Self::StateStreamNtscf,
+        Self::StateReservedBitsSet,
+        Self::NoTuInHoldover,
+        Self::MaapReusesPersistedAddress,
     ];
 
     /// Whether the fault is the controller's or the supervisor's, so it
@@ -132,6 +158,8 @@ impl RoboticsFault {
                 | Self::HeartbeatGroupDataId
                 | Self::EpochNotPersisted
                 | Self::MaapCoreStream
+                | Self::HeartbeatTvClear
+                | Self::CommandReservedFlagsSet
         )
     }
 }
@@ -165,6 +193,13 @@ impl FaultKind for RoboticsFault {
             Self::NoMemoryObject => "no-memory-object",
             Self::NoClockHoldoverFlag => "no-clock-holdover-flag",
             Self::IgnoresClockLoss => "ignores-clock-loss",
+            Self::ControllerNoWorkingClock => "controller-no-working-clock",
+            Self::HeartbeatTvClear => "heartbeat-tv-clear",
+            Self::CommandReservedFlagsSet => "command-reserved-flags-set",
+            Self::StateStreamNtscf => "state-stream-ntscf",
+            Self::StateReservedBitsSet => "state-reserved-bits-set",
+            Self::NoTuInHoldover => "no-tu-in-holdover",
+            Self::MaapReusesPersistedAddress => "maap-reuses-persisted-address",
         }
     }
 
@@ -186,9 +221,16 @@ impl FaultKind for RoboticsFault {
             | Self::IgnoresGroupBit
             | Self::IgnoresEpochChange => "ROBO-15",
             Self::NoCommandCoast | Self::DampingForever | Self::HardStoViaDamping => "ROBO-16",
-            Self::StateTimestampInPast | Self::StateCrcWrongDataId => "ROBO-17",
+            Self::StateTimestampInPast => "ROBO-17",
             Self::NoUnsolicitedNotifications | Self::NoMemoryObject => "ROBO-18",
             Self::NoClockHoldoverFlag | Self::IgnoresClockLoss => "ROBO-13",
+            Self::ControllerNoWorkingClock => "ROBO-21",
+            Self::HeartbeatTvClear => "ROBO-22",
+            Self::CommandReservedFlagsSet => "ROBO-23",
+            Self::StateCrcWrongDataId | Self::StateStreamNtscf => "ROBO-24",
+            Self::StateReservedBitsSet => "ROBO-25",
+            Self::NoTuInHoldover => "CORE-42",
+            Self::MaapReusesPersistedAddress => "ROBO-28",
         }
     }
 
@@ -234,14 +276,35 @@ impl FaultKind for RoboticsFault {
             Self::IgnoresClockLoss => {
                 "sets CLOCK_LOST but stays energized when its Working Clock is lost"
             }
+            Self::ControllerNoWorkingClock => "a motion controller that runs no Working Clock",
+            Self::HeartbeatTvClear => {
+                "sends heartbeats with tv clear, though its entity model describes them"
+            }
+            Self::CommandReservedFlagsSet => "sets a reserved bit of each slot's command_flags",
+            Self::StateStreamNtscf => {
+                "sends its state stream as NTSCF, though its entity model describes it"
+            }
+            Self::StateReservedBitsSet => "sets a reserved bit of each slot's status_flags",
+            Self::NoTuInHoldover => "leaves tu clear while its Working Clock holds over",
+            Self::MaapReusesPersistedAddress => {
+                "a tool that announces its old MAAP address on link-up without probing"
+            }
         }
     }
 
     fn pics(&self) -> Pics {
-        if self.on_controller() {
-            controller_pics()
-        } else {
-            actuator_pics()
+        match self {
+            Self::ControllerNoWorkingClock => controller_without_working_clock_pics(),
+            Self::MaapReusesPersistedAddress => tool_pics(),
+            _ if self.on_controller() => controller_pics(),
+            _ => actuator_pics(),
+        }
+    }
+
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::NoTuInHoldover => Verdict::Warn,
+            _ => Verdict::Fail,
         }
     }
 }
@@ -287,7 +350,26 @@ pub(crate) fn robot_settings() -> RoboticsPics {
         slot_count: 3,
         heartbeat_period_us: 5_000,
         sensor_streams: Vec::new(),
+        tier: 1,
+        setpoint_streams: Vec::new(),
+        event_streams: Vec::new(),
+        hot_swappable: false,
     }
+}
+
+/// The streams and settings of the samples' robot, each stream described
+/// by its entity model: the controller's STREAM_OUTPUTs 0 and 1, the
+/// actuator's STREAM_INPUTs 0 and 1 and STREAM_OUTPUT 0.
+pub(crate) fn described_robot_settings() -> RoboticsPics {
+    let mut settings = robot_settings();
+    for stream in [
+        &mut settings.command_stream,
+        &mut settings.state_stream,
+        &mut settings.heartbeat_stream,
+    ] {
+        stream.described = true;
+    }
+    settings
 }
 
 /// The gPTP items of a DUT that is the Working Clock grandmaster.
@@ -308,7 +390,7 @@ pub(crate) fn controller_pics() -> Pics {
         ],
         roles: [Role::MotionController, Role::SafetySupervisor].into(),
         restart: Restart::AtdeccReboot,
-        robotics: robot_settings(),
+        robotics: described_robot_settings(),
         working_clock: true,
         gptp: grandmaster_gptp(),
         ..Pics::default()
@@ -323,14 +405,34 @@ pub(crate) fn actuator_pics() -> Pics {
             claim("robotics", "1.0-draft"),
         ],
         roles: [Role::Actuator].into(),
-        robotics: robot_settings(),
+        robotics: described_robot_settings(),
         working_clock: true,
         ..Pics::default()
     }
 }
 
+/// The controller sample, without the Working Clock: what the
+/// controller-no-working-clock fault is tried on.
+fn controller_without_working_clock_pics() -> Pics {
+    Pics {
+        working_clock: false,
+        gptp: GptpPics::default(),
+        ..controller_pics()
+    }
+}
+
+/// A hot-swappable gripper: an actuator that takes its state stream's
+/// address with MAAP each time its link comes up.
+pub(crate) fn tool_pics() -> Pics {
+    let mut pics = actuator_pics();
+    pics.robotics.hot_swappable = true;
+    pics.robotics.state_stream.destination = String::new();
+    pics.device.name = "simulated hot-swappable gripper".to_owned();
+    pics
+}
+
 pub(crate) fn sample_pics() -> Vec<Pics> {
-    vec![controller_pics(), actuator_pics()]
+    vec![controller_pics(), actuator_pics(), tool_pics()]
 }
 
 /// The entity model ID of the robotics samples.
@@ -352,6 +454,22 @@ const REBOOT_TIME: Nanos = 300 * MILLISECOND;
 /// The most by which a command's `t_exec` may lie in the past: the
 /// relaxed `max_lateness_ns` (§5.3).
 const MAX_LATENESS: Nanos = 50 * MICROSECOND;
+
+/// How long the state frames keep `tu` set after the Working Clock locks
+/// again.
+const UNCERTAIN_AFTER_LOCK: Nanos = 250 * MILLISECOND;
+
+/// The least change of the robot time against the simulated time that
+/// counts as a jump of the Working Clock.
+const TIME_JUMP: Nanos = 100 * MICROSECOND;
+
+/// A reserved bit of `command_flags`, which the
+/// command-reserved-flags-set fault sets.
+const RESERVED_COMMAND_FLAG: u8 = 0x80;
+
+/// A reserved bit of `status_flags`, which the state-reserved-bits-set
+/// fault sets.
+const RESERVED_STATUS_FLAG: u16 = 0x0100;
 
 /// A time on a 32-bit nanosecond clock, as `avtp_timestamp` carries it.
 fn low32(time: Nanos) -> u32 {
@@ -438,6 +556,177 @@ struct Actuator {
     next_state: Nanos,
     state_counter: u32,
     sequence: u8,
+    /// Whether its Working Clock was locked at the last state frame.
+    locked: bool,
+    /// When its Working Clock last locked, or its time last jumped.
+    settled_since: Option<Nanos>,
+    /// The offset of its robot time from the simulated time at the last
+    /// state frame, to see the Working Clock jump.
+    last_offset: Option<Nanos>,
+}
+
+/// Where a MAAP claim stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    /// Probing its block, with `left` probes still to send.
+    Probing { left: u32, next: Nanos },
+    /// Holding its block, announcing it again at `next`.
+    Holding { next: Nanos },
+}
+
+/// A hot-swappable tool's claim on its state stream's address with MAAP
+/// (IEEE 1722-2016, Annex B).
+struct MaapTool {
+    /// The first address it tries, as an offset into the pool, from its
+    /// own MAC address.
+    seed: u64,
+    /// How many blocks it gave up, which moves the next one it tries.
+    moves: u64,
+    /// The address it claims or holds.
+    block: MacAddress,
+    state: Option<ClaimState>,
+    /// The address it holds, once acquired, while its link stays up.
+    address: Option<MacAddress>,
+    /// The address it held before its link last went down.
+    persisted: Option<MacAddress>,
+    /// When it starts claiming again: at power-on and on link-up.
+    restart_at: Option<Nanos>,
+    /// A pseudo-random state for the probe interval's variation.
+    random: u64,
+    outgoing: Vec<(MacAddress, maap::Message)>,
+}
+
+impl MaapTool {
+    fn new(mac: MacAddress) -> Self {
+        let [_, _, _, d, e, f] = mac.0;
+        let seed = u64::from_be_bytes([0, 0, 0, 0, 0, d, e, f]);
+        Self {
+            seed,
+            moves: 0,
+            block: maap::pool_address(0),
+            state: None,
+            address: None,
+            persisted: None,
+            restart_at: None,
+            random: seed | 1,
+            outgoing: Vec::new(),
+        }
+    }
+
+    /// The next block to try: from its own MAC address, moved on by each
+    /// block it gave up.
+    fn pick(&mut self) {
+        self.block = maap::pool_address(self.seed + self.moves * 0x0101);
+        self.moves += 1;
+    }
+
+    /// The probe interval: 500 ms and up to 100 ms more.
+    fn probe_interval(&mut self) -> Nanos {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        let steps = (maap::PROBE_VARIATION / MILLISECOND + 1) as u64;
+        maap::PROBE_INTERVAL + Nanos::from(self.random % steps) * MILLISECOND
+    }
+
+    fn send(&mut self, destination: MacAddress, message_type: maap::MessageType) {
+        self.outgoing
+            .push((destination, maap::Message::new(message_type, self.block, 1)));
+    }
+
+    /// Probes the block from its first probe.
+    fn probe(&mut self, now: Nanos) {
+        self.address = None;
+        self.send(maap::DESTINATION, maap::MessageType::Probe);
+        let next = now + self.probe_interval();
+        self.state = Some(ClaimState::Probing {
+            left: maap::PROBE_RETRANSMITS - 1,
+            next,
+        });
+    }
+
+    /// Announces the block and holds it.
+    fn hold(&mut self, now: Nanos) {
+        self.address = Some(self.block);
+        self.send(maap::DESTINATION, maap::MessageType::Announce);
+        self.state = Some(ClaimState::Holding {
+            next: now + maap::ANNOUNCE_INTERVAL,
+        });
+    }
+
+    /// Starts claiming on link-up: its persisted block again, from its
+    /// first probe, or with the fault, announced at once.
+    fn restart(&mut self, now: Nanos, reuse: bool) {
+        match self.persisted {
+            Some(persisted) if reuse => {
+                self.block = persisted;
+                self.hold(now);
+            }
+            Some(persisted) => {
+                self.block = persisted;
+                self.probe(now);
+            }
+            None => {
+                self.pick();
+                self.probe(now);
+            }
+        }
+    }
+
+    /// When its claim has something to do.
+    fn due(&self) -> Option<Nanos> {
+        let claim = match self.state {
+            Some(ClaimState::Probing { next, .. } | ClaimState::Holding { next }) => Some(next),
+            None => None,
+        };
+        crate::earliest(self.restart_at, claim)
+    }
+
+    fn handle_timeout(&mut self, now: Nanos) {
+        match self.state {
+            Some(ClaimState::Probing { left, next }) if next <= now => {
+                if left == 0 {
+                    self.hold(now);
+                } else {
+                    self.send(maap::DESTINATION, maap::MessageType::Probe);
+                    let next = now + self.probe_interval();
+                    self.state = Some(ClaimState::Probing {
+                        left: left - 1,
+                        next,
+                    });
+                }
+            }
+            Some(ClaimState::Holding { next }) if next <= now => self.hold(now),
+            _ => {}
+        }
+    }
+
+    /// Takes another device's MAAP message: a block it probes is
+    /// defended, and one it holds is given up for another.
+    fn handle_message(&mut self, now: Nanos, source: MacAddress, message: &maap::Message) {
+        if !message.overlaps(self.block, 1) {
+            return;
+        }
+        match (self.state, message.message_type) {
+            (Some(ClaimState::Holding { .. }), maap::MessageType::Probe) => {
+                self.outgoing.push((
+                    source,
+                    maap::Message {
+                        message_type: maap::MessageType::Defend,
+                        conflict_start: self.block,
+                        conflict_count: 1,
+                        ..*message
+                    },
+                ));
+            }
+            (Some(ClaimState::Probing { .. }), maap::MessageType::Probe) => {}
+            (Some(_), _) => {
+                self.pick();
+                self.probe(now);
+            }
+            (None, _) => {}
+        }
+    }
 }
 
 /// The DUT's robotics roles, from its PICS.
@@ -466,6 +755,8 @@ pub(crate) struct RoboticsNode {
     /// The controller and address of the last AECP command.
     last_sender: Option<(EntityId, MacAddress)>,
     unsolicited_sequence: u16,
+    /// Its MAAP claim, if it is a hot-swappable tool.
+    tool: Option<MaapTool>,
 }
 
 impl RoboticsNode {
@@ -479,7 +770,10 @@ impl RoboticsNode {
             local_gpc_msg_id: crate::tscf::local_gpc_msg_id(fault),
             presentation_at_departure: crate::tscf::presentation_at_departure(fault),
             working_clock: pics.working_clock,
-            streams: Streams::from_pics(&pics.robotics),
+            streams: Streams {
+                cycle: crate::tscf::control_cycle(pics, fault),
+                ..Streams::from_pics(&pics.robotics)
+            },
             controller_role: (robotics || tscf) && pics.has_role(Role::MotionController),
             supervisor_role: robotics && pics.has_role(Role::SafetySupervisor),
             actuator_role: robotics && pics.has_role(Role::Actuator),
@@ -492,6 +786,8 @@ impl RoboticsNode {
             registered: Vec::new(),
             last_sender: None,
             unsolicited_sequence: 0,
+            tool: (robotics && pics.has_role(Role::Actuator) && pics.robotics.hot_swappable)
+                .then(|| MaapTool::new(mac)),
         }
     }
 
@@ -502,6 +798,39 @@ impl RoboticsNode {
     fn has(&self, fault: RoboticsFault) -> bool {
         self.fault == Some(fault)
     }
+}
+
+/// Whether the actuator's state frames set `tu`: while its Working Clock
+/// is not locked, and for a while after it locks again or its time
+/// jumps.
+fn timestamp_uncertain(
+    actuator: &mut Actuator,
+    now: Nanos,
+    robot_time: Option<Nanos>,
+    status: &WorkingClockStatus,
+    fault: Option<RoboticsFault>,
+) -> bool {
+    if status.flags.contains(StatusFlags::GRANDMASTER) {
+        return false;
+    }
+    let locked = status.locked();
+    let offset = robot_time.map(|time| time - now);
+    let jumped = matches!(
+        (actuator.last_offset, offset),
+        (Some(before), Some(after)) if (after - before).abs() > TIME_JUMP
+    );
+    if (locked && !actuator.locked) || jumped {
+        actuator.settled_since = Some(now);
+    }
+    actuator.locked = locked;
+    actuator.last_offset = offset;
+    if status.holdover() {
+        return fault != Some(RoboticsFault::NoTuInHoldover);
+    }
+    !locked
+        || actuator
+            .settled_since
+            .is_some_and(|since| now - since < UNCERTAIN_AFTER_LOCK)
 }
 
 /// Pushes a frame from the DUT's port, `delay` after now.
@@ -522,7 +851,7 @@ impl FaultyDut {
 
     /// The robot's time when the DUT's own clock reads `local`: its
     /// Working Clock's if it runs one and has a time, else `local`.
-    fn robot_time_at_local(&self, local: Nanos) -> Nanos {
+    pub(crate) fn robot_time_at_local(&self, local: Nanos) -> Nanos {
         if !self.robotics.working_clock {
             return local;
         }
@@ -572,7 +901,13 @@ impl FaultyDut {
             next_state: now,
             state_counter: 0,
             sequence: 0,
+            locked: false,
+            settled_since: None,
+            last_offset: None,
         });
+        if let Some(tool) = node.tool.as_mut() {
+            tool.restart_at = Some(now);
+        }
     }
 
     pub(crate) fn robotics_poll_timeout(&self) -> Option<Nanos> {
@@ -587,10 +922,12 @@ impl FaultyDut {
             // Not started yet: start at once.
             return Some(0);
         }
+        let tool = node.tool.as_ref().and_then(MaapTool::due);
         [
             node.controller.as_ref().map(|controller| controller.next),
             node.supervisor.as_ref().map(|supervisor| supervisor.next),
             node.actuator.as_ref().map(|actuator| actuator.next_state),
+            tool,
         ]
         .into_iter()
         .flatten()
@@ -613,6 +950,7 @@ impl FaultyDut {
             None if !started => self.start_robotics(now),
             None => {}
         }
+        self.handle_tool_timeout(now, out);
         if self
             .robotics
             .controller
@@ -661,11 +999,17 @@ impl FaultyDut {
         let counter = controller
             .first_counter
             .wrapping_add(controller.index as u32);
+        let command_flags = if fault == Some(RoboticsFault::CommandReservedFlagsSet) {
+            RESERVED_COMMAND_FLAG
+        } else {
+            0
+        };
         let slots = vec![
             JointCommand {
                 kp: 30.0,
                 kd: 0.8,
                 command_mode: command::MODE_IMPEDANCE,
+                command_flags,
                 max_torque_q12_4: 16 * 12,
                 ..JointCommand::default()
             };
@@ -722,7 +1066,7 @@ impl FaultyDut {
     fn send_heartbeat(&mut self, now: Nanos, out: &mut Vec<Emission>) {
         let streams = self.robotics.streams;
         let fault = self.robotics.fault;
-        let local = self.local(now);
+        let sent_by = self.robot_time_at_local(self.local(now)) + STATE_TRANSIT;
         let Some(supervisor) = self.robotics.supervisor.as_mut() else {
             return;
         };
@@ -734,11 +1078,8 @@ impl FaultyDut {
                 estop_reason: estop::NOMINAL,
             },
         );
-        let header = ControlHeader::tscf(
-            streams.heartbeat.0,
-            supervisor.counter as u8,
-            Some(low32(local + STATE_TRANSIT)),
-        );
+        let timestamp = (fault != Some(RoboticsFault::HeartbeatTvClear)).then_some(low32(sent_by));
+        let header = ControlHeader::tscf(streams.heartbeat.0, supervisor.counter as u8, timestamp);
         let group = if fault == Some(RoboticsFault::HeartbeatGroupDataId) {
             streams.group_id
         } else {
@@ -875,13 +1216,27 @@ impl FaultyDut {
     fn send_state(&mut self, now: Nanos, out: &mut Vec<Emission>) {
         let streams = self.robotics.streams;
         let fault = self.robotics.fault;
-        let observed = self.actuator_time(now).unwrap_or(now) - 50 * MICROSECOND;
+        let robot_time = self.actuator_time(now);
+        let observed = robot_time.unwrap_or(now) - 50 * MICROSECOND;
+        let clock = self
+            .robotics
+            .working_clock
+            .then(|| self.working_clock_status(now));
+        let destination = match self.robotics.tool.as_ref() {
+            Some(tool) => tool.address,
+            None => Some(streams.state.1),
+        };
         let Some(actuator) = self.robotics.actuator.as_mut() else {
             return;
         };
+        let uncertain = clock
+            .is_some_and(|status| timestamp_uncertain(actuator, now, robot_time, &status, fault));
         let mut status_flags = actuator.state.code() | status::HOMED | status::CALIBRATION_VALID;
         if actuator.state == SafetyState::SafeTorqueOff {
             status_flags |= status::BRAKE_ENGAGED;
+        }
+        if fault == Some(RoboticsFault::StateReservedBitsSet) {
+            status_flags |= RESERVED_STATUS_FLAG;
         }
         let slot = JointState {
             position_rad: 0.25,
@@ -900,8 +1255,18 @@ impl FaultyDut {
         } else {
             observed + STATE_TRANSIT
         };
-        let header =
+        let mut header =
             ControlHeader::tscf(streams.state.0, actuator.sequence, Some(low32(timestamp)));
+        header.timestamp_uncertain = uncertain;
+        if fault == Some(RoboticsFault::StateStreamNtscf) {
+            header = ControlHeader {
+                format: ControlFormat::Ntscf,
+                timestamp_valid: false,
+                timestamp_uncertain: false,
+                avtp_timestamp: 0,
+                ..header
+            };
+        }
         let direction = if fault == Some(RoboticsFault::StateCrcWrongDataId) {
             Direction::Command
         } else {
@@ -918,17 +1283,76 @@ impl FaultyDut {
         if actuator.next_state <= now {
             actuator.next_state = now + streams.cycle;
         }
+        let Some(destination) = destination else {
+            return;
+        };
         let tag = Tag {
             priority: 6,
             vid: 2,
         };
-        let frame = robotics::avtp_frame(
-            streams.state.1,
-            self.mac,
-            Some(tag),
-            framing.avtpdu(&message),
-        );
+        let frame =
+            robotics::avtp_frame(destination, self.mac, Some(tag), framing.avtpdu(&message));
         push(out, frame, 0);
+    }
+
+    /// A hot-swappable tool's MAAP: starts claiming at power-on and on
+    /// link-up, and sends what its claim has to send.
+    fn handle_tool_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+        let reuse = self.robotics.has(RoboticsFault::MaapReusesPersistedAddress);
+        let Some(tool) = self.robotics.tool.as_mut() else {
+            return;
+        };
+        if tool.restart_at.is_some_and(|at| at <= now) {
+            tool.restart_at = None;
+            tool.restart(now, reuse);
+        }
+        tool.handle_timeout(now);
+        self.send_maap(out);
+    }
+
+    /// Sends the tool's queued MAAP messages.
+    fn send_maap(&mut self, out: &mut Vec<Emission>) {
+        let Some(tool) = self.robotics.tool.as_mut() else {
+            return;
+        };
+        for (destination, message) in std::mem::take(&mut tool.outgoing) {
+            push(out, message.frame(destination, self.mac), 0);
+        }
+    }
+
+    /// Takes a MAAP PDU from another device.
+    pub(crate) fn handle_robotics_maap(
+        &mut self,
+        now: Nanos,
+        frame: &Frame,
+        out: &mut Vec<Emission>,
+    ) {
+        let Some(message) = maap::Message::decode(&frame.payload) else {
+            return;
+        };
+        let Some(tool) = self.robotics.tool.as_mut() else {
+            return;
+        };
+        if frame.source != self.mac {
+            tool.handle_message(now, frame.source, &message);
+        }
+        self.send_maap(out);
+    }
+
+    /// A hot-swappable tool stops using its address when its link goes
+    /// down, and claims one again when it comes up.
+    pub(crate) fn set_robotics_link(&mut self, now: Nanos, up: bool) {
+        let Some(tool) = self.robotics.tool.as_mut() else {
+            return;
+        };
+        if up {
+            tool.restart_at = Some(now);
+        } else {
+            tool.persisted = tool.address.or(tool.persisted);
+            tool.address = None;
+            tool.state = None;
+            tool.restart_at = None;
+        }
     }
 
     /// Takes a TSCF AVTPDU: a command or heartbeat for the actuator.
@@ -1382,12 +1806,28 @@ fn entity_model(
     use ::atdecc::DescriptorType;
     let robotics = pics.claims("robotics");
     let mut descriptors: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    let gpc = tslan_cert_engine::tscf::TscfFormat::single(robotics::ACF_GPC);
+    let output = DescriptorType::STREAM_OUTPUT.0;
+    if robotics && pics.has_role(Role::MotionController) && !pics.claims("robotics_tscf") {
+        let index = pics.robotics.command_stream.descriptor_index;
+        descriptors.push((
+            output,
+            index,
+            stream_descriptor(output, index, "commands", gpc),
+        ));
+    }
+    if robotics && pics.has_role(Role::SafetySupervisor) {
+        let index = pics.robotics.heartbeat_stream.descriptor_index;
+        descriptors.push((
+            output,
+            index,
+            stream_descriptor(output, index, "heartbeat", gpc),
+        ));
+    }
     if robotics && pics.has_role(Role::Actuator) {
-        let gpc = tslan_cert_engine::tscf::TscfFormat::single(robotics::ACF_GPC);
         let input = DescriptorType::STREAM_INPUT.0;
         descriptors.push((input, 0, stream_descriptor(input, 0, "commands", gpc)));
         descriptors.push((input, 1, stream_descriptor(input, 1, "heartbeat", gpc)));
-        let output = DescriptorType::STREAM_OUTPUT.0;
         descriptors.push((output, 0, stream_descriptor(output, 0, "joint state", gpc)));
         descriptors.push((
             DescriptorType::CONTROL.0,

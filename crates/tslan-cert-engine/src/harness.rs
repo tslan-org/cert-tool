@@ -44,6 +44,42 @@ pub enum OperatorTask {
     AnswerCall,
     /// Say whether the tone plays from audio output `output`, counted from 1, alone.
     ConfirmTone { output: u16 },
+    /// Place a call from the DUT to tslan-cert, with pictures or with sound
+    /// only, and with a preview allowed or not.
+    PlaceCall { pictures: bool, preview: bool },
+    /// End the call in progress on the DUT.
+    EndCall,
+    /// Decline the call from tslan-cert that rings on the DUT.
+    DeclineCall,
+    /// Restart the DUT: power it off, then on.
+    RestartDut,
+    /// Set the DUT's AVB Lite media VLAN to `vlan`.
+    SetMediaVlan { vlan: u16 },
+    /// Make the DUT's Wi-Fi station leave its access point and associate again.
+    ReassociateStation,
+    /// Make the DUT detect a voice event, such as its wake word.
+    CauseVoiceEvent,
+    /// Make the DUT play a sound of its own, such as an alarm.
+    PlayLocalSound,
+    /// Say whether the DUT's own sound is now quieter (`stopped` false) or
+    /// has stopped.
+    ConfirmLocalSound { stopped: bool },
+    /// Say whether the DUT's indicator shows `state`, as Voice Assistant
+    /// numbers the indicator states.
+    ConfirmIndicator { state: u8 },
+}
+
+/// The name of a Voice Assistant indicator state.
+fn indicator_name(state: u8) -> &'static str {
+    match state {
+        0 => "idle",
+        1 => "listening",
+        2 => "thinking",
+        3 => "speaking",
+        4 => "muted",
+        5 => "attention",
+        _ => "a reserved state",
+    }
 }
 
 impl OperatorTask {
@@ -59,12 +95,58 @@ impl OperatorTask {
                     _ => "",
                 }
             ),
+            Self::PlaceCall { pictures, preview } => format!(
+                "place a call from the DUT to tslan-cert, {}{}",
+                if pictures {
+                    "with pictures"
+                } else {
+                    "with sound only"
+                },
+                if preview {
+                    ", allowing a preview"
+                } else {
+                    ", allowing no preview"
+                }
+            ),
+            Self::EndCall => "end the call in progress on the DUT".to_owned(),
+            Self::DeclineCall => {
+                "decline the call from tslan-cert that rings on the DUT".to_owned()
+            }
+            Self::RestartDut => "restart the DUT: power it off, then on".to_owned(),
+            Self::SetMediaVlan { vlan } => {
+                format!("set the DUT's AVB Lite media VLAN to {vlan}")
+            }
+            Self::ReassociateStation => {
+                "make the DUT's Wi-Fi station leave its access point and associate again".to_owned()
+            }
+            Self::CauseVoiceEvent => {
+                "make the DUT detect a voice event, such as its wake word".to_owned()
+            }
+            Self::PlayLocalSound => {
+                "make the DUT play a sound of its own, such as an alarm, and keep it playing"
+                    .to_owned()
+            }
+            Self::ConfirmLocalSound { stopped: false } => {
+                "is the DUT's own sound quieter now than it was?".to_owned()
+            }
+            Self::ConfirmLocalSound { stopped: true } => {
+                "has the DUT's own sound stopped?".to_owned()
+            }
+            Self::ConfirmIndicator { state } => format!(
+                "does the DUT's indicator show the state {}?",
+                indicator_name(state)
+            ),
         }
     }
 
     /// Whether it is answered through [`Harness::operator_answer`].
     pub fn is_question(self) -> bool {
-        matches!(self, Self::ConfirmTone { .. })
+        matches!(
+            self,
+            Self::ConfirmTone { .. }
+                | Self::ConfirmLocalSound { .. }
+                | Self::ConfirmIndicator { .. }
+        )
     }
 }
 
@@ -89,6 +171,8 @@ pub trait Harness {
 
     /// Sends a frame, and gives back the time it left, as the port stamped
     /// it.
+    /// A frame from an address other than the port's own, as from an
+    /// endpoint the tester emulates, gives the tester's time as it went.
     fn send(&mut self, port: PortIndex, frame: &Frame) -> Result<Nanos, HarnessError>;
 
     /// Waits for the next frame on any port until `deadline`, and gives it

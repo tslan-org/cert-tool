@@ -9,14 +9,31 @@ use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, milliseconds,
 };
 
-use crate::{Observes, Pics, TestCase, UntestedRequirement, any_device};
+use crate::{Observes, Pics, TestCase, Untested, UntestedRequirement, any_device};
 use tslan_cert_engine::domain1::{TimeEvent, TimePeer};
 use tslan_cert_engine::gptp_grandmaster::{Domain0Grandmaster, Sent, is_domain0_time};
 
 /// The AVB Core requirements covered without a test.
-pub const UNTESTED: &[UntestedRequirement] = &[];
+pub const UNTESTED: &[UntestedRequirement] = &[
+    UntestedRequirement {
+        requirement: "CORE-38",
+        how: Untested::Declared(
+            "CORE-16.1 checks the TSpec a talker declares against its frames; the bandwidth it \
+             computes from that TSpec, with the 68-octet minimum and the extra octet of a \
+             stream paced by a media clock, shows on the wire only when frames queue behind its \
+             shaper, which a single link with no other traffic does not make happen",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "CORE-39",
+        how: Untested::Declared(
+            "a listener's recovered media clock shows only at its media outputs; a phase check \
+             of a recorded output while tu is set, through --audio-in, could come later",
+        ),
+    },
+];
 
-pub static TESTS: [TestCase; 5] = [
+pub static TESTS: [TestCase; 7] = [
     TestCase {
         id: "CORE-01.1",
         requirement: "CORE-01",
@@ -80,6 +97,37 @@ pub static TESTS: [TestCase; 5] = [
         applies: any_device,
         ports: 1,
         run: several_responders,
+    },
+    TestCase {
+        id: "CORE-34.1",
+        requirement: "CORE-34",
+        title: "Pdelay_Req resumes after the stop",
+        purpose: "Answers each of the DUT's Pdelay_Req from two clocks until it stops, as \
+            CORE-06.1 does, then takes the link down and up: the DUT's first Pdelay_Req must \
+            arrive within 2 of its intervals of the link coming up. Once it has stopped again, \
+            keeps the link up: its next Pdelay_Req must arrive by 300 s after its last, plus an \
+            interval and 2 s; resuming sooner is no fault. Disabling and enabling the DUT's own \
+            port, the third way to resume, is not checked, as the tester cannot reach it. A DUT \
+            that never stops has nothing to resume (CORE-06.1 judges that).",
+        observes: Observes::Wire,
+        duration_seconds: 330,
+        applies: gptp_endpoints,
+        ports: 1,
+        run: pdelay_resumes,
+    },
+    TestCase {
+        id: "CORE-35.1",
+        requirement: "CORE-35",
+        title: "asCapable with late responses",
+        purpose: "Once the DUT is asCapable, delays tslan-cert's answers to its Pdelay_Req by \
+            15 ms, then 100 ms, then 0.6 of the DUT's Pdelay interval, each for 8 exchanges, and \
+            checks after every exchange that asCapable stays TRUE: a response later than 10 ms \
+            but before the next request still counts.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 40,
+        applies: any_device,
+        ports: 1,
+        run: late_responses,
     },
 ];
 
@@ -660,6 +708,256 @@ fn several_responders(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
         format!(
             "sent {} more Pdelay_Req after the one it had to stop at",
             after.len()
+        ),
+        evidence,
+    ))
+}
+
+/// A test for devices that stop asking for several responders and stay
+/// in gPTP: not those that claim AVB Lite, which fall back to it instead
+/// and come back to gPTP as LITE-10.1 checks.
+fn gptp_endpoints(pics: &Pics) -> Option<&'static str> {
+    pics.avb_lite.then_some(
+        "the DUT claims AVB Lite, which falls back to it for several responders instead of \
+         stopping (see LITE-10.1)",
+    )
+}
+
+/// The length of a Pdelay interval at logMessageInterval `log`.
+fn pdelay_interval(log: i8) -> Nanos {
+    if log >= 0 {
+        SECOND << log.min(16)
+    } else {
+        SECOND >> (-i32::from(log)).min(16)
+    }
+}
+
+/// Runs the peer until the DUT has sent no `Pdelay_Req` for `quiet`, or
+/// until `deadline`: the requests it sent, and whether it went quiet.
+fn until_quiet(
+    peer: &mut GptpPeer,
+    harness: &mut dyn Harness,
+    deadline: Nanos,
+    quiet: Nanos,
+) -> Result<(Vec<(Nanos, i8)>, bool), HarnessError> {
+    let start = harness.now();
+    let mut requests: Vec<(Nanos, i8)> = Vec::new();
+    loop {
+        let since = requests.last().map_or(start, |(time, _)| *time);
+        let wake = (since + quiet).min(deadline);
+        let more = collect_requests(peer, harness, wake)?;
+        let heard = !more.is_empty();
+        requests.extend(more);
+        if !heard && harness.now() >= since + quiet {
+            return Ok((requests, true));
+        }
+        if harness.now() >= deadline {
+            return Ok((requests, false));
+        }
+    }
+}
+
+fn pdelay_resumes(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+    // How long the DUT is given to stop, and the silence that shows it has.
+    const STOP_WAIT: Nanos = 25 * SECOND;
+    const QUIET: Nanos = 5 * SECOND;
+    // The stop's length, and what is allowed past it.
+    const CEASE: Nanos = 300 * SECOND;
+    const SLACK: Nanos = 2 * SECOND;
+
+    let mut peer = GptpPeer::new(harness, 0);
+    peer.faults.extra_responders = vec![SECOND_RESPONDER];
+    peer.cycle_link(harness, 2 * SECOND)?;
+    let up = harness.now();
+    let mut evidence = vec![note(
+        up,
+        format!("link up; every Pdelay_Req answered by tslan-cert and {SECOND_RESPONDER}"),
+    )];
+    let (requests, stopped) = until_quiet(&mut peer, harness, up + STOP_WAIT, QUIET)?;
+    let Some(&(last, log)) = requests.last() else {
+        return Ok(Outcome::inconclusive(
+            "the DUT sent no Pdelay_Req in 25 s (see CORE-01)",
+            evidence,
+        ));
+    };
+    if !stopped {
+        evidence.push(note(
+            last,
+            format!("{} Pdelay_Req, still coming", requests.len()),
+        ));
+        return Ok(Outcome::pass(
+            format!(
+                "never stopped for several responders in {} Pdelay_Req, so had nothing to \
+                 resume (CORE-06.1 judges the stop)",
+                requests.len()
+            ),
+            evidence,
+        ));
+    }
+    let interval = pdelay_interval(log);
+    evidence.push(note(
+        last,
+        format!(
+            "stopped after {} Pdelay_Req at a {:.0} ms interval",
+            requests.len(),
+            milliseconds(interval)
+        ),
+    ));
+
+    peer.cycle_link(harness, 2 * SECOND)?;
+    let up = harness.now();
+    evidence.push(note(up, "link down for 2 s, and up again"));
+    let quiet = QUIET.max(3 * interval);
+    let (requests, stopped) = until_quiet(&mut peer, harness, up + STOP_WAIT, quiet)?;
+    let Some(&(first, _)) = requests.first() else {
+        return Ok(Outcome::fail(
+            "sent no Pdelay_Req in 25 s after the link came up, after stopping for several \
+             responders",
+            evidence,
+        ));
+    };
+    evidence.push(note(first, "the first Pdelay_Req after the link came up"));
+    if first - up > 2 * interval {
+        return Ok(Outcome::fail(
+            format!(
+                "resumed Pdelay_Req {:.0} ms after the link came up, later than 2 intervals",
+                milliseconds(first - up)
+            ),
+            evidence,
+        ));
+    }
+    let Some(&(last, log)) = requests.last().filter(|_| stopped) else {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "resumed {:.0} ms after the link came up, but did not stop again for several \
+                 responders, so the 5-minute timer could not be checked",
+                milliseconds(first - up)
+            ),
+            evidence,
+        ));
+    };
+    let interval = pdelay_interval(log);
+    evidence.push(note(
+        last,
+        format!("stopped again after {} Pdelay_Req", requests.len()),
+    ));
+
+    let latest = last + CEASE + interval + SLACK;
+    let mut resumed = None;
+    peer.run_until(harness, latest, &mut |event| {
+        if let PeerEvent::Message { message, time } = event
+            && message.message_type() == MessageType::PdelayReq
+            && message.header.major_sdo_id == 1
+        {
+            resumed = Some(*time);
+            return Control::Stop;
+        }
+        Control::Continue
+    })?;
+    let Some(resumed) = resumed else {
+        return Ok(Outcome::fail(
+            format!(
+                "sent no Pdelay_Req in the {:.0} s after the stop, with the link up all along",
+                milliseconds(latest - last) / 1000.0
+            ),
+            evidence,
+        ));
+    };
+    evidence.push(note(resumed, "Pdelay_Req again, the link up all along"));
+    Ok(Outcome::pass(
+        format!(
+            "resumed {:.0} ms after a link cycle, and {:.1} s after the next stop with the link up",
+            milliseconds(first - up),
+            milliseconds(resumed - last) / 1000.0
+        ),
+        evidence,
+    ))
+}
+
+fn late_responses(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+    const EXCHANGES: u32 = 8;
+    // Intervals allowed beyond the exchanges, for requests not answered.
+    const SPARE_INTERVALS: Nanos = 4;
+
+    let mut atdecc = Atdecc::new(harness);
+    let entity = match check_readable(&mut atdecc, harness) {
+        Ok(entity) => entity,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut peer = GptpPeer::new(harness, 0);
+    peer.cycle_link(harness, 2 * SECOND)?;
+    let settled = harness.now() + 10 * SECOND;
+    let requests = collect_requests(&mut peer, harness, settled)?;
+    let mut evidence = vec![entity];
+    if atdecc.as_capable(harness, 0) != Ok(true) {
+        return Ok(Outcome::inconclusive(
+            "the DUT was not asCapable 10 s after the link came up with a conformant neighbor \
+             (see CORE-03)",
+            evidence,
+        ));
+    }
+    let log = requests.last().map_or(0, |(_, log)| *log);
+    let interval = pdelay_interval(log);
+    evidence.push(note(
+        harness.now(),
+        format!(
+            "asCapable TRUE; the DUT asks every {:.0} ms",
+            milliseconds(interval)
+        ),
+    ));
+    let delays = [15 * MILLISECOND, 100 * MILLISECOND, interval * 6 / 10];
+    for delay in delays {
+        peer.faults.response_delay = delay;
+        evidence.push(note(
+            harness.now(),
+            format!("answers now {:.0} ms late", milliseconds(delay)),
+        ));
+        let deadline = harness.now() + (Nanos::from(EXCHANGES) + SPARE_INTERVALS) * interval;
+        let mut exchanges = 0;
+        while exchanges < EXCHANGES && next_exchange(&mut peer, harness, deadline)? {
+            exchanges += 1;
+            match atdecc.as_capable(harness, 0) {
+                Ok(true) => {}
+                Ok(false) => {
+                    evidence.push(note(
+                        harness.now(),
+                        format!("asCapable FALSE after exchange {exchanges}"),
+                    ));
+                    return Ok(Outcome::new(
+                        Verdict::Warn,
+                        format!(
+                            "asCapable FALSE with responses {:.0} ms late, before the next \
+                             request",
+                            milliseconds(delay)
+                        ),
+                        evidence,
+                    ));
+                }
+                Err(error) => {
+                    return Ok(Outcome::inconclusive(
+                        unreadable_as_capable(&error),
+                        evidence,
+                    ));
+                }
+            }
+        }
+        if exchanges < EXCHANGES {
+            return Ok(Outcome::inconclusive(
+                format!(
+                    "the DUT made only {exchanges} exchanges with responses {:.0} ms late, too \
+                     few to tell",
+                    milliseconds(delay)
+                ),
+                evidence,
+            ));
+        }
+    }
+    Ok(Outcome::pass(
+        format!(
+            "asCapable stayed TRUE through {} exchanges each with responses 15 ms, 100 ms and \
+             {:.0} ms late",
+            EXCHANGES,
+            milliseconds(interval * 6 / 10)
         ),
         evidence,
     ))

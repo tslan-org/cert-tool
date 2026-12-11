@@ -27,6 +27,11 @@ use tslan_cert_engine::{
 
 use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 
+mod modes;
+mod transport;
+
+pub use modes::OPERATOR_TESTS;
+
 /// A test for endpoints that claim AVB Lite and are talkers.
 pub fn lite_talkers(pics: &Pics) -> Option<&'static str> {
     if !pics.avb_lite {
@@ -69,6 +74,12 @@ pub fn lite_grandmasters(pics: &Pics) -> Option<&'static str> {
         .or_else(|| (!pics.lite.grandmaster_capable).then_some("the DUT cannot be grandmaster"))
 }
 
+/// A test for endpoints that claim AVB Lite and can be restarted during
+/// the run.
+pub fn lite_restartable(pics: &Pics) -> Option<&'static str> {
+    lite_endpoints(pics).or_else(|| tslan_cert_engine::restart::restartable(pics.restart))
+}
+
 /// The AVB Lite requirements covered without a test.
 pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
@@ -89,7 +100,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     },
 ];
 
-pub static TESTS: [TestCase; 7] = [
+pub static TESTS: [TestCase; 17] = [
     TestCase {
         id: "LITE-01.1",
         requirement: "LITE-01",
@@ -202,6 +213,157 @@ pub static TESTS: [TestCase; 7] = [
         applies: lite_grandmasters,
         ports: 1,
         run: grandmaster_link,
+    },
+    TestCase {
+        id: "LITE-09.1",
+        requirement: "LITE-09",
+        title: "Endpoint TLV in every Pdelay message",
+        purpose: "Plays a gPTP neighbor for 4 s and checks that each Pdelay_Req, Pdelay_Resp and \
+        Pdelay_Resp_Follow_Up the DUT sends carries the Endpoint Declaration TLV with type \
+        0x8000. Then sends one beacon whose TLV has the older type, 0x0003, which the DUT must \
+        recognize: GET_LITE_STATUS must report AVB Lite active for reason 1 within 1.5 s. Where \
+        it does not report AVB Lite, the DUT's Pdelay_Req over the next 4 s must come no faster \
+        than beacons, 2 at most, against gPTP's one a second.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 9,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::endpoint_tlv,
+    },
+    TestCase {
+        id: "LITE-10.1",
+        requirement: "LITE-10",
+        title: "When it falls back, and how long",
+        purpose: "Leaves the DUT's Pdelay_Req unanswered and reads GET_LITE_STATUS after each: it \
+        must not fall back before 9 have gone unanswered, and must fall back by the 14th. Then \
+        plays a gPTP neighbor for 8 s: the DUT must stay in AVB Lite, and declare no MSRP \
+        Talker or Listener from the fallback on (Domains and withdrawals may go). The link then \
+        goes down and up with the neighbor on it: 3 s later the DUT must be in standard AVB, \
+        and a beacon 12 s after link-up must still make it fall back, for reason 1. Where \
+        GET_LITE_STATUS does not report AVB Lite, the wire shows the fallback: a 2 s gap in its \
+        Pdelay_Req, no answer to the neighbor, and no more than 2 Pdelay_Req in 4 s.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 40,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::fallback_conditions,
+    },
+    TestCase {
+        id: "LITE-11.1",
+        requirement: "LITE-11",
+        title: "Stays in AVB beside a gPTP neighbor",
+        purpose: "Plays a gPTP neighbor that answers every Pdelay_Req and asks for its own, \
+        without the Endpoint Declaration TLV, for 55 s from link-up, then reads GET_LITE_STATUS. \
+        A DUT in standard AVB passes, as does one in AVB Lite for reason 4, configured; one that \
+        fell back for another reason gets WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 58,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::stays_standard,
+    },
+    TestCase {
+        id: "LITE-12.1",
+        requirement: "LITE-12",
+        title: "Beacon after the fallback",
+        purpose: "Leaves the DUT's first Pdelay_Req unanswered, then sends the beacon. For 10.5 s \
+        unanswered, and 10.5 s more with each answered as a gPTP neighbor would, the DUT's \
+        beacons must go to 01:80:C2:00:00:0E every 3 s, give or take 0.5 s, with the Endpoint \
+        Declaration TLV, their sequenceId going on by one from its last gPTP Pdelay_Req.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 28,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::beacons,
+    },
+    TestCase {
+        id: "LITE-13.1",
+        requirement: "LITE-13",
+        title: "Unsolicited GET_LITE_STATUS",
+        purpose: "Registers tslan-cert's controller with REGISTER_UNSOLICITED_NOTIFICATION, then \
+        checks that it is sent GET_LITE_STATUS unsolicited within 2 s of the DUT falling back, \
+        and within 2 s of a second controller changing escalation with SET_LITE_CONFIG. Then \
+        plays the grandmaster the DUT follows and steps its time 200 µs: an unsolicited status \
+        must report the offset beyond 50 µs within 3 s, and another the offset back within \
+        50 µs within 10 s.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 28,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::unsolicited,
+    },
+    TestCase {
+        id: "LITE-14.1",
+        requirement: "LITE-14",
+        title: "Configuration kept across a restart",
+        purpose: "Allows escalation with SET_LITE_CONFIG, restarts the DUT as its PICS says, with \
+        REBOOT or by asking the operator, and once its Pdelay_Req come back after a pause, \
+        checks that GET_LITE_STATUS still allows escalation. Sets escalation back as it was.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 70,
+        applies: lite_restartable,
+        ports: 1,
+        run: modes::config_kept,
+    },
+    TestCase {
+        id: "LITE-15.1",
+        requirement: "LITE-15",
+        title: "Unicast copies and escalation",
+        purpose: "Allows escalation, makes the DUT fall back, and declares as many listeners as \
+        its unicast fan-out limit, each from an address of its own: each must get frames of the \
+        stream at its own address. One listener more must make the DUT declare a multicast \
+        address and then, within 1 s and not before, send the stream there. Once two leave, it \
+        must send unicast again within 1 s, and then, within 1 s, declare the unicast address.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 14,
+        applies: lite_talkers,
+        ports: 1,
+        run: transport::talker_transport,
+    },
+    TestCase {
+        id: "LITE-16.1",
+        requirement: "LITE-16",
+        title: "Listener follows unicast and multicast",
+        purpose: "Makes the DUT fall back, binds its stream input 0 to a stream tslan-cert \
+        declares unicast, and sends 50 frames of it to the DUT's address; then declares a \
+        multicast address for it and, a second later, sends 50 more there. STREAM_INPUT 0's \
+        frames_rx must count each lot, and the DUT must keep its Listener declaration through \
+        the change.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 12,
+        applies: lite_listeners,
+        ports: 1,
+        run: transport::listener_transport,
+    },
+    TestCase {
+        id: "LITE-17.1",
+        requirement: "LITE-17",
+        title: "Media VLAN set to 0 and 2",
+        purpose: "Asks the operator to set the DUT's media VLAN to 0, then to 2. After each, \
+        GET_LITE_STATUS must report it, and, after the beacon makes the DUT fall back, its CVU \
+        SRP must be tagged to match: untagged or priority-tagged for 0.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 12,
+        applies: lite_endpoints,
+        ports: 1,
+        run: modes::media_vlan,
+    },
+    TestCase {
+        id: "LITE-18.1",
+        requirement: "LITE-18",
+        title: "Listener hears its media VLAN",
+        purpose: "Makes the DUT fall back and advertises a stream in its media VLAN while its \
+        stream input is unbound, then 1.5 s later binds the input with nothing declared after: \
+        the DUT must declare Listener Ready within 3 s, having heard the advertisement. Then asks \
+        the operator to set the media VLAN to 0, advertises a stream untagged and binds the input \
+        to it: the DUT must declare Listener Ready within 3 s and take 50 untagged frames of the \
+        stream, as frames_rx counts where it reports it. Last, asks the operator to set the media \
+        VLAN back.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 19,
+        applies: lite_listeners,
+        ports: 1,
+        run: transport::media_vlan_reception,
     },
 ];
 
@@ -362,8 +524,9 @@ fn pacing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessErr
         Ok(entity) => entity,
         Err(error) => return unreadable(error, evidence),
     };
+    // A reported 0 is media VLAN 0: priority tags alone.
     let media_vlan = match controller.status(&mut atdecc, harness, 0) {
-        Ok(status) => Some(status.media_vlan_id).filter(|vlan| *vlan != 0),
+        Ok(status) => Some(status.media_vlan_id),
         Err(AtdeccError::Harness(error)) => return Err(error),
         Err(_) => None,
     }
@@ -681,8 +844,9 @@ fn listener_cvu_srp(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, 
         Ok(entity) => entity,
         Err(error) => return unreadable(error, evidence),
     };
+    // A reported 0 is media VLAN 0: priority tags alone.
     let media_vlan = match controller.status(&mut atdecc, harness, 0) {
-        Ok(status) => Some(status.media_vlan_id).filter(|vlan| *vlan != 0),
+        Ok(status) => Some(status.media_vlan_id),
         Err(AtdeccError::Harness(error)) => return Err(error),
         Err(error) => {
             evidence.push(note(
@@ -725,6 +889,9 @@ fn listener_cvu_srp(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, 
     if let Some(outcome) = not_bound(answer, "CONNECT_RX for its stream input 0", &evidence) {
         return Ok(outcome);
     }
+    // Declared again now the input is bound, for a DUT that hears the
+    // media VLAN only then (LITE-18.1 judges that).
+    peer.advertise(harness, 0, small, tag)?;
     peer.run_until(harness, bound + DECLARE_WAIT, &mut |event| {
         watch.take(event)
     })?;

@@ -380,6 +380,9 @@ pub struct LitePtpPeer {
     pub grandmaster: Option<LiteGrandmaster>,
     /// The tag the grandmaster's messages carry, if any.
     pub tag: Option<VlanTag>,
+    /// How far the grandmaster's time runs ahead of the tester's clock,
+    /// in nanoseconds: a test steps it to move the DUT's offset.
+    pub step: Nanos,
     /// The follower's identity, for its `Delay_Req`.
     follower: PortIdentity,
     /// Measures the DUT's time when the DUT is the grandmaster.
@@ -404,6 +407,7 @@ impl LitePtpPeer {
             mac,
             grandmaster: None,
             tag: None,
+            step: 0,
             follower: PortIdentity {
                 clock: crate::peer::clock_identity(mac),
                 port: 1,
@@ -450,7 +454,7 @@ impl LitePtpPeer {
                 match self.send_ptp(harness, transmit.destination, &transmit.payload) {
                     Ok(sent) => {
                         if let Some((MessageType::Sync, sequence)) = transmit.stamp {
-                            grandmaster.handle_sync_sent(sequence, sent);
+                            grandmaster.handle_sync_sent(sequence, sent + self.step);
                         }
                     }
                     Err(error) => {
@@ -504,12 +508,13 @@ impl LitePtpPeer {
         let time = seen.received.time;
         match seen.message.body {
             Body::DelayReq { .. } => {
+                let step = self.step;
                 let answered = self.grandmaster.as_mut().is_some_and(|grandmaster| {
                     grandmaster.handle_delay_req(
                         seen.received.frame.source,
                         unicast,
                         seen.payload,
-                        time,
+                        time + step,
                     )
                 });
                 (answered, None)

@@ -3,7 +3,8 @@
 # tester acts as its controller and safety supervisor:
 #
 #   DUT=sim PICS=scripts/pics/robotics-actuator.toml scripts/try-on-veth.sh -- \
-#       ROBO-13.1 ROBO-14.1 ROBO-15.1 ROBO-16.1 ROBO-17.1 ROBO-18.1
+#       ROBO-13.1 ROBO-14.1 ROBO-15.1 ROBO-16.1 ROBO-17.1 ROBO-18.1 \
+#       ROBO-24.1 ROBO-25.1 CORE-42.1
 roles = ["actuator"]
 working_clock = true
 
@@ -16,6 +17,7 @@ key = "robotics"
 version = "1.0-draft"
 
 [robotics]
+tier = 1
 cycle_period_us = 4000
 group_id = 2
 slot_index = 1
@@ -31,6 +33,7 @@ descriptor_index = 0
 stream_id = "02005e1000010002"
 destination = "03:00:5e:52:00:02"
 descriptor_index = 0
+described = true
 
 [robotics.heartbeat_stream]
 stream_id = "02005e1000010003"

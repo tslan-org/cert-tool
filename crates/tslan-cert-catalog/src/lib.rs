@@ -306,7 +306,7 @@ mod tests {
             .iter()
             .find(|profile| profile.key == "avb_core")
             .unwrap();
-        assert_eq!(core.requirements.len(), 33);
+        assert_eq!(core.requirements.len(), 43);
         assert_eq!(core.requirement("CORE-04").unwrap().reference, "§2.2");
         assert_eq!(core.requirement("CORE-33").unwrap().reference, "§2.5");
 
@@ -316,9 +316,9 @@ mod tests {
                 .find(|profile| profile.key == key)
                 .map(|profile| profile.requirements.len())
         };
-        assert_eq!(count("audio_basic"), Some(7));
+        assert_eq!(count("audio_basic"), Some(8));
         assert_eq!(count("audio_extended"), Some(4));
-        assert_eq!(count("video_basic"), Some(27));
+        assert_eq!(count("video_basic"), Some(30));
 
         let video = profiles
             .iter()

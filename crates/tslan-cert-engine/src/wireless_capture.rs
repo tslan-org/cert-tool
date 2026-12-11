@@ -97,6 +97,10 @@ pub enum FrameType {
 
 /// Management subtypes the checks use.
 pub mod subtype {
+    /// An Association Response.
+    pub const ASSOCIATION_RESPONSE: u8 = 1;
+    /// A Reassociation Response.
+    pub const REASSOCIATION_RESPONSE: u8 = 3;
     /// A Probe Response.
     pub const PROBE_RESPONSE: u8 = 5;
     /// A Beacon.
@@ -890,6 +894,26 @@ pub mod build {
         frame.extend_from_slice(&100u16.to_le_bytes());
         frame.extend_from_slice(&0x0401u16.to_le_bytes());
         frame.extend_from_slice(elements);
+        frame
+    }
+
+    /// An Association Response, or with `again` a Reassociation Response,
+    /// from the access point `bssid` to `station`: success, AID 1.
+    pub fn association_response(
+        station: MacAddress,
+        bssid: MacAddress,
+        again: bool,
+        sequence: u16,
+    ) -> Vec<u8> {
+        let kind = if again {
+            super::subtype::REASSOCIATION_RESPONSE
+        } else {
+            super::subtype::ASSOCIATION_RESPONSE
+        };
+        let mut frame = management_header(kind, station, bssid, bssid, sequence);
+        frame.extend_from_slice(&0x0401u16.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&0xc001u16.to_le_bytes());
         frame
     }
 

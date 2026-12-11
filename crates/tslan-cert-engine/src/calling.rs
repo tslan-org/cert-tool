@@ -9,6 +9,11 @@
 //! response, three times in all. Every call message it sees from the DUT
 //! goes into its log, with its time, its addresses and its header, for
 //! the tests to examine.
+//!
+//! As a callee, the peer also has a call entity of its own: it advertises
+//! the entity in ADP, answers CALL_PROBE and CALL_RING addressed to it as
+//! its [`EntityPolicy`] says, and sends CALL_RINGING, CALL_PREVIEW and
+//! CALL_ACCEPT from a controller of its own.
 
 use atdecc::acmp::Acmpdu;
 use atdecc::call::{CALL_PROTOCOL_ID, CallMessageType, CallStatus, CallStreams};
@@ -343,7 +348,54 @@ pub struct AnswerPolicy {
     pub preview: u8,
     /// Its streams, in its response to CALL_RINGING.
     pub streams: SideStreams,
+    /// The commands it leaves unanswered.
+    pub ignore: Vec<CallMessageType>,
+    /// The commands it answers late, and how late.
+    pub delay: Vec<(CallMessageType, Nanos)>,
 }
+
+/// What the tester's call entity answers, when the peer plays a callee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityPolicy {
+    /// Its entity ID, which it advertises in ADP.
+    pub id: EntityId,
+    /// The name it answers CALL_PROBE with.
+    pub name: String,
+    /// The flags it answers CALL_PROBE with.
+    pub flags: u8,
+    /// The status it answers CALL_PROBE with, or none.
+    pub probe: Option<u8>,
+    /// The status it answers CALL_RING with, or none.
+    pub ring: Option<u8>,
+}
+
+impl EntityPolicy {
+    /// A call entity named tslan-cert that takes calls in Class B, with
+    /// pictures and preview, and answers every probe and ring SUCCESS.
+    pub fn callee() -> Self {
+        Self {
+            id: CALLEE_ENTITY,
+            name: TESTER_NAME.to_owned(),
+            flags: probe_flags::TAKES_CALLS
+                | probe_flags::APP_OPEN
+                | probe_flags::PICTURES
+                | probe_flags::PREVIEW,
+            probe: Some(CallStatus::SUCCESS.0),
+            ring: Some(CallStatus::SUCCESS.0),
+        }
+    }
+
+    /// Its answer to CALL_PROBE after the common fields: its flags and
+    /// name.
+    pub fn probe_data(&self) -> Vec<u8> {
+        let mut data = vec![self.flags];
+        data.extend(ring_data(&self.name, None));
+        data
+    }
+}
+
+/// How often the peer advertises its call entity in ADP.
+pub const ADVERTISE_EVERY: Nanos = 2 * SECOND;
 
 /// A command of the tester's own that waits for its response.
 #[derive(Debug, Clone)]
@@ -455,6 +507,14 @@ pub struct CallPeer {
     /// A stream neighbor that runs beside it on the same port, for the
     /// tests of a call's streams.
     pub streams: Option<StreamSide>,
+    /// Its call entity, when it plays a callee.
+    pub entity: Option<EntityPolicy>,
+    /// Responses it holds back, each with when it sends it, where to,
+    /// and the call it is for.
+    held: Vec<(Nanos, MacAddress, Vec<u8>, u64)>,
+    /// When it next advertises its call entity, and the available_index
+    /// it gives.
+    advertise: Option<(Nanos, u32)>,
 }
 
 /// A stream neighbor that runs beside a [`CallPeer`] on its port: it
@@ -534,6 +594,16 @@ pub const SECOND_CALLER: EntityId = EntityId(0x0274_736c_ca11_0002);
 /// The entity the tester states as the one with its call outputs.
 pub const TESTER_ENTITY: EntityId = EntityId(0x0274_736c_ca11_0000);
 
+/// The tester's call entity, when it plays a callee.
+pub const CALLEE_ENTITY: EntityId = EntityId(0x0274_736c_ca11_0010);
+
+/// The controller of the tester's call application, when it plays a
+/// callee.
+pub const CALLEE_CONTROLLER: EntityId = EntityId(0x0274_736c_ca11_0011);
+
+/// The name the tester calls by, and answers CALL_PROBE with.
+pub const TESTER_NAME: &str = "tslan-cert";
+
 impl CallPeer {
     /// A caller on `port` whose controller is `controller`, which answers
     /// every command with SUCCESS and states sound in Class B.
@@ -560,6 +630,8 @@ impl CallPeer {
                     stream_classes: Some(0),
                     accept_flags: None,
                 },
+                ignore: Vec::new(),
+                delay: Vec::new(),
             },
             log: Vec::new(),
             sent: Vec::new(),
@@ -567,7 +639,26 @@ impl CallPeer {
             pending: Vec::new(),
             alive: None,
             streams: None,
+            entity: None,
+            held: Vec::new(),
+            advertise: None,
         }
+    }
+
+    /// A callee on `port`: the tester's call entity, with `entity`'s
+    /// policy, advertised in ADP from now, and its call application's
+    /// controller.
+    pub fn callee(port: PortIndex, entity: EntityPolicy) -> Self {
+        Self {
+            entity: Some(entity),
+            advertise: Some((0, 0)),
+            ..Self::new(port, CALLEE_CONTROLLER)
+        }
+    }
+
+    /// Stops advertising its call entity.
+    pub fn depart(&mut self) {
+        self.advertise = None;
     }
 
     fn next_sequence(&mut self) -> u16 {
@@ -658,10 +749,11 @@ impl CallPeer {
     }
 
     /// Stops sending CALL_ALIVE, and drops its own commands still waiting
-    /// to be sent again.
+    /// to be sent again and the responses it holds back.
     pub fn fall_silent(&mut self) {
         self.alive = None;
         self.pending.clear();
+        self.held.clear();
     }
 
     fn transmit(
@@ -684,18 +776,47 @@ impl CallPeer {
 
     /// The time the peer next has something to do on its own.
     pub fn next_due(&self) -> Option<Nanos> {
-        let retries = self.pending.iter().map(|pending| pending.next_try).min();
+        let retries = self.pending.iter().map(|pending| pending.next_try);
         let alive = self.alive.map(|alive| alive.next);
-        match (retries, alive) {
-            (Some(retry), Some(alive)) => Some(retry.min(alive)),
-            (retry, None) => retry,
-            (None, alive) => alive,
+        let held = self.held.iter().map(|(due, _, _, _)| *due);
+        let advertise = self.advertise.map(|(next, _)| next);
+        retries.chain(alive).chain(held).chain(advertise).min()
+    }
+
+    /// Sends the held responses now due, and the ADP advertisement of its
+    /// call entity when it is due.
+    fn send_due(&mut self, harness: &mut dyn Harness) -> Result<(), HarnessError> {
+        let now = harness.now();
+        let mut index = 0;
+        while index < self.held.len() {
+            if self.held[index].0 > now {
+                index += 1;
+                continue;
+            }
+            let (_, destination, bytes, call_id) = self.held.remove(index);
+            let sent = self.transmit(harness, destination, bytes)?;
+            self.sent.push((sent, call_id));
         }
+        if let (Some((next, available_index)), Some(entity)) = (self.advertise, &self.entity)
+            && next <= now
+        {
+            let id = entity.id;
+            self.advertise = Some((now + ADVERTISE_EVERY, available_index + 1));
+            advertise_entity(
+                harness,
+                self.port,
+                id,
+                EntityCapabilities::AEM_SUPPORTED | EntityCapabilities::VENDOR_UNIQUE_SUPPORTED,
+                available_index,
+            )?;
+        }
+        Ok(())
     }
 
     /// Sends what is due: retries and CALL_ALIVE. Gives back the commands
     /// that have now gone unanswered three times.
     fn tick(&mut self, harness: &mut dyn Harness) -> Result<Vec<u16>, HarnessError> {
+        self.send_due(harness)?;
         let now = harness.now();
         let mut unanswered = Vec::new();
         let mut index = 0;
@@ -744,18 +865,39 @@ impl CallPeer {
         harness: &mut dyn Harness,
         command: &CallFrame,
     ) -> Result<(), HarnessError> {
-        if !self.policy.answer {
-            return Ok(());
-        }
-        let (status, data) = match command.message {
-            CallMessageType::RINGING if self.policy.ringing == CallStatus::SUCCESS.0 => {
+        let to_entity = self
+            .entity
+            .as_ref()
+            .filter(|entity| entity.id == command.header.target_entity_id);
+        let (status, data) = match (to_entity, command.message) {
+            (Some(entity), CallMessageType::PROBE) => {
+                let Some(status) = entity.probe else {
+                    return Ok(());
+                };
+                let data = if status == CallStatus::SUCCESS.0 {
+                    entity.probe_data()
+                } else {
+                    Vec::new()
+                };
+                (status, data)
+            }
+            (Some(entity), CallMessageType::RING) => {
+                let Some(status) = entity.ring else {
+                    return Ok(());
+                };
+                (status, Vec::new())
+            }
+            _ if !self.policy.answer || self.policy.ignore.contains(&command.message) => {
+                return Ok(());
+            }
+            (_, CallMessageType::RINGING) if self.policy.ringing == CallStatus::SUCCESS.0 => {
                 (self.policy.ringing, self.policy.streams.encode())
             }
-            CallMessageType::RINGING => (self.policy.ringing, Vec::new()),
-            CallMessageType::ACCEPT => (self.policy.accept, Vec::new()),
-            CallMessageType::ALIVE => (self.policy.alive, Vec::new()),
-            PREVIEW => (self.policy.preview, Vec::new()),
-            CallMessageType::PROBE | CallMessageType::RING => {
+            (_, CallMessageType::RINGING) => (self.policy.ringing, Vec::new()),
+            (_, CallMessageType::ACCEPT) => (self.policy.accept, Vec::new()),
+            (_, CallMessageType::ALIVE) => (self.policy.alive, Vec::new()),
+            (_, PREVIEW) => (self.policy.preview, Vec::new()),
+            (_, CallMessageType::PROBE | CallMessageType::RING) => {
                 (CallStatus::NOT_IMPLEMENTED.0, Vec::new())
             }
             _ => (CallStatus::SUCCESS.0, Vec::new()),
@@ -772,6 +914,21 @@ impl CallPeer {
             command.call_id,
             &data,
         );
+        let late = self
+            .policy
+            .delay
+            .iter()
+            .find(|(message, _)| *message == command.message)
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = late {
+            self.held.push((
+                harness.now() + delay,
+                command.source,
+                bytes,
+                command.call_id,
+            ));
+            return Ok(());
+        }
         let sent = self.transmit(harness, command.source, bytes)?;
         self.sent.push((sent, command.call_id));
         Ok(())

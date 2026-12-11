@@ -7,6 +7,7 @@ use atdecc::EntityId;
 use atdecc::acmp::AcmpStatus;
 
 use crate::pics::{Pics, SrClass};
+use crate::restart::Restarting;
 use crate::srp::{
     AAF_HEADER_LEN, AafHeader, ListenerState, SrpPeer, StreamFrame, TalkerDeclaration, class_domain,
 };
@@ -131,9 +132,6 @@ pub fn carries_sound(avtpdu: &[u8]) -> bool {
 /// the longest periodic interval.
 pub const RESTART_SILENCE: Nanos = 3 * SECOND;
 
-/// The longest the tester waits for the DUT to come back after REBOOT.
-pub const RESTART_LIMIT: Nanos = 60 * SECOND;
-
 /// When the DUT came back from a restart asked for at `asked`, from the
 /// times of its MRPDUs: its first MRPDU after a silence of
 /// [`RESTART_SILENCE`].
@@ -153,17 +151,17 @@ pub fn back_from_restart(times: &[Nanos], asked: Nanos) -> Option<Nanos> {
     None
 }
 
-/// Runs `peer` until the DUT is back from a restart asked for at
-/// `asked`, as its MRP shows, or for [`RESTART_LIMIT`]: when it came
+/// Runs `peer` until the DUT is back from `restarting`, as its MRP
+/// shows, or until the time it had to come back has passed: when it came
 /// back.
 pub fn wait_for_restart(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
-    asked: Nanos,
+    restarting: &Restarting,
 ) -> Result<Option<Nanos>, HarnessError> {
-    let deadline = asked + RESTART_LIMIT;
+    let asked = restarting.asked;
     let mut back = None;
-    peer.wait_for(harness, deadline, &mut |peer| {
+    peer.wait_for(harness, restarting.back_by, &mut |peer| {
         let times: Vec<Nanos> = peer.records.iter().map(|record| record.time).collect();
         back = back_from_restart(&times, asked);
         back.is_some()

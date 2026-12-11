@@ -31,7 +31,7 @@ use crate::{Observes, Pics, TestCase, UntestedRequirement};
 pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The Working Clock's tests.
-pub static TESTS: [TestCase; 12] = [
+pub static TESTS: [TestCase; 14] = [
     TestCase {
         id: "CORE-26.1",
         requirement: "CORE-26",
@@ -194,18 +194,53 @@ pub static TESTS: [TestCase; 12] = [
         title: "Working Clock status query",
         purpose: "Brings the link up as the DUT's Working Clock grandmaster, or as its \
             neighbor when the DUT is the grandmaster, and sends GET_WORKING_CLOCK_STATUS for \
-            the DUT's AVB_INTERFACE and for one it does not have. The answer must follow \
-            §2.5: protocol_version 1 or later, RUNNING set and bit 7 clear, at most one of \
-            LOCKED, HOLDOVER and LOST and none from a grandmaster, GRANDMASTER as the PICS \
-            says, and NO_SUCH_DESCRIPTOR for the other interface. The query is recommended, \
-            so a DUT that does not answer, or answers NOT_IMPLEMENTED, gets WARN.",
+            the DUT's AVB_INTERFACE. The answer must follow §2.5: protocol_version 1 or later, \
+            RUNNING set and bit 7 clear, and GRANDMASTER as the PICS says. The state flags and \
+            an interface the DUT does not have are CORE-43.1's. The query is recommended, so a \
+            DUT that does not answer, or answers NOT_IMPLEMENTED, gets WARN.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: crate::working_clock,
         ports: 1,
         run: status_query,
     },
+    TestCase {
+        id: "CORE-43.1",
+        requirement: "CORE-43",
+        title: "Working Clock status states",
+        purpose: "Brings the link up as in CORE-33.1 and sends GET_WORKING_CLOCK_STATUS for \
+            the DUT's AVB_INTERFACE at once and again 1 s later. Each status must set at most \
+            one of LOCKED, HOLDOVER and LOST, and none of them where the DUT is the \
+            grandmaster; NOT_IMPLEMENTED at first and a status later is a fault, as \
+            NOT_IMPLEMENTED is for a device with no Working Clock. Then it asks for an \
+            AVB_INTERFACE the DUT does not have, which must give NO_SUCH_DESCRIPTOR. A DUT that \
+            gives no status at all is left to CORE-33.1.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 3,
+        applies: crate::working_clock,
+        ports: 1,
+        run: status_states,
+    },
+    TestCase {
+        id: "CORE-43.2",
+        requirement: "CORE-43",
+        title: "Status query without the Working Clock",
+        purpose: "Sends GET_WORKING_CLOCK_STATUS to a DUT whose PICS says it does not run the \
+            Working Clock: it has no status to give, so it must answer NOT_IMPLEMENTED, or not \
+            take the query at all and send nothing.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 2,
+        applies: without_working_clock,
+        ports: 1,
+        run: status_without_working_clock,
+    },
 ];
+
+/// A test for devices that do not run the Working Clock.
+fn without_working_clock(pics: &Pics) -> Option<&'static str> {
+    pics.working_clock
+        .then_some("the DUT runs the Working Clock (see CORE-43.1)")
+}
 
 /// The time a Working Clock endpoint has to lock, or a grandmaster to start
 /// sending: generous, so a DUT that is slow at something else is not
@@ -1667,21 +1702,7 @@ fn status_problems(
     if !flags.contains(StatusFlags::RUNNING) {
         problems.push("it says domain 1 does not run on the interface that carries it".to_owned());
     }
-    let states = [
-        StatusFlags::LOCKED,
-        StatusFlags::HOLDOVER,
-        StatusFlags::LOST,
-    ]
-    .into_iter()
-    .filter(|state| flags.contains(*state))
-    .count();
-    if states > 1 {
-        problems.push("it sets more than one of LOCKED, HOLDOVER and LOST".to_owned());
-    }
     let says_grandmaster = flags.contains(StatusFlags::GRANDMASTER);
-    if says_grandmaster && states > 0 {
-        problems.push("it sets GRANDMASTER, and LOCKED, HOLDOVER or LOST beside it".to_owned());
-    }
     if says_grandmaster != grandmaster {
         problems.push(
             if grandmaster {
@@ -1690,6 +1711,38 @@ fn status_problems(
                 "it follows the tester's Working Clock, and sets GRANDMASTER"
             }
             .to_owned(),
+        );
+    }
+    problems
+}
+
+/// What is wrong with the state flags of a status the DUT gave, by §2.5:
+/// at most one of LOCKED, HOLDOVER and LOST, and none from a grandmaster,
+/// `grandmaster` being whether its PICS says it leads the clock.
+fn state_problems(
+    status: &tslan_cert_engine::domain1_status::WorkingClockStatus,
+    grandmaster: bool,
+) -> Vec<String> {
+    let flags = status.flags;
+    let states = [
+        StatusFlags::LOCKED,
+        StatusFlags::HOLDOVER,
+        StatusFlags::LOST,
+    ]
+    .into_iter()
+    .filter(|state| flags.contains(*state))
+    .count();
+    let mut problems = Vec::new();
+    if states > 1 {
+        problems.push("it sets more than one of LOCKED, HOLDOVER and LOST".to_owned());
+    }
+    if states > 0 && flags.contains(StatusFlags::GRANDMASTER) {
+        problems.push("it sets GRANDMASTER, and LOCKED, HOLDOVER or LOST beside it".to_owned());
+    } else if states > 0 && grandmaster {
+        problems.push(
+            "its PICS says it is the Working Clock grandmaster, and it sets LOCKED, HOLDOVER or \
+             LOST"
+                .to_owned(),
         );
     }
     problems
@@ -1749,7 +1802,114 @@ fn status_query(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harne
             status.protocol_version
         ),
     ));
-    let mut problems = status_problems(&status, grandmaster);
+    let problems = status_problems(&status, grandmaster);
+    if !problems.is_empty() {
+        return Ok(Outcome::fail(problems.join("; "), evidence));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "the DUT answered GET_WORKING_CLOCK_STATUS in protocol version {}: {}",
+            status.protocol_version,
+            status.describe()
+        ),
+        evidence,
+    ))
+}
+
+/// What the DUT answered to GET_WORKING_CLOCK_STATUS for its interface:
+/// a status, a refusal with its code, or nothing.
+enum StatusAnswer {
+    Status(StatusReading),
+    Refused(u8),
+    Silent,
+}
+
+/// Asks for the DUT's Working Clock status: the answer, or the outcome
+/// when the answer is malformed.
+fn ask_status(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    atdecc: &mut Atdecc,
+    evidence: &[Evidence],
+) -> Result<Result<StatusAnswer, Outcome>, HarnessError> {
+    Ok(match peer.status(harness, atdecc) {
+        Ok(reading) => Ok(StatusAnswer::Status(reading)),
+        Err(AtdeccError::Refused { status, .. }) => Ok(StatusAnswer::Refused(status)),
+        Err(AtdeccError::NoResponse(_)) => Ok(StatusAnswer::Silent),
+        Err(AtdeccError::Harness(error)) => return Err(error),
+        Err(error) => Err(Outcome::fail(
+            format!("the DUT's answer to GET_WORKING_CLOCK_STATUS for its interface: {error}"),
+            evidence.to_vec(),
+        )),
+    })
+}
+
+fn status_states(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let mut evidence = match discover(&mut atdecc, harness) {
+        Ok(found) => vec![found],
+        Err(outcome) => return Ok(outcome),
+    };
+    let grandmaster = pics.gptp.working_clock_grandmaster;
+    let mut peer = if grandmaster {
+        TimePeer::working_clock_neighbor(harness, 0)
+    } else {
+        TimePeer::working_clock_grandmaster(harness, 0, -7)
+    };
+    peer.cycle_link(harness, LINK_DOWN)?;
+    let up = harness.now();
+    evidence.push(note(up, "the link came up"));
+    let early = match ask_status(&mut peer, harness, &mut atdecc, &evidence)? {
+        Ok(answer) => answer,
+        Err(outcome) => return Ok(outcome),
+    };
+    peer.run_until(harness, up + STATUS_SETTLE, &mut |_| Control::Continue)?;
+    let settled = match ask_status(&mut peer, harness, &mut atdecc, &evidence)? {
+        Ok(answer) => answer,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut problems = Vec::new();
+    let mut statuses = 0;
+    for (when, answer) in [("at once", &early), ("1 s later", &settled)] {
+        match answer {
+            StatusAnswer::Status(reading) => {
+                statuses += 1;
+                evidence.push(note(
+                    reading.sent,
+                    format!(
+                        "{when}: {}, flags {:#04x}",
+                        reading.status.describe(),
+                        reading.status.flags.0
+                    ),
+                ));
+                for problem in state_problems(&reading.status, grandmaster) {
+                    problems.push(format!("{when}, {problem}"));
+                }
+            }
+            StatusAnswer::Refused(status) => {
+                evidence.push(note(harness.now(), format!("{when}: status {status}")))
+            }
+            StatusAnswer::Silent => {
+                evidence.push(note(harness.now(), format!("{when}: no answer")))
+            }
+        }
+    }
+    if statuses == 0 {
+        return Ok(Outcome::pass(
+            "the DUT gave no Working Clock status, so it sets no state flags; CORE-33.1 judges \
+             the query, which is recommended",
+            evidence,
+        ));
+    }
+    if matches!(early, StatusAnswer::Refused(NOT_IMPLEMENTED))
+        && matches!(settled, StatusAnswer::Status(_))
+    {
+        problems.push(
+            "it answered NOT_IMPLEMENTED as the link came up and a status 1 s later, though \
+             NOT_IMPLEMENTED is for a device with no Working Clock"
+                .to_owned(),
+        );
+    }
     match peer.status_of(harness, &mut atdecc, NO_INTERFACE) {
         Err(AtdeccError::Refused {
             status: NO_SUCH_DESCRIPTOR,
@@ -1776,11 +1936,76 @@ fn status_query(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harne
     }
     Ok(Outcome::pass(
         format!(
-            "the DUT answered GET_WORKING_CLOCK_STATUS in protocol version {}: {}; and \
-             NO_SUCH_DESCRIPTOR for an interface it does not have",
-            status.protocol_version,
-            status.describe()
+            "{} with at most one of LOCKED, HOLDOVER and LOST{}, and NO_SUCH_DESCRIPTOR for an \
+             interface it does not have",
+            if statuses == 1 {
+                "one status"
+            } else {
+                "two statuses"
+            },
+            if grandmaster {
+                " and none as grandmaster"
+            } else {
+                ""
+            }
         ),
         evidence,
     ))
+}
+
+fn status_without_working_clock(
+    harness: &mut dyn Harness,
+    _pics: &Pics,
+) -> Result<Outcome, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let mut evidence = match discover(&mut atdecc, harness) {
+        Ok(found) => vec![found],
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut peer = TimePeer::new(harness, 0);
+    peer.cycle_link(harness, LINK_DOWN)?;
+    let up = harness.now();
+    peer.run_until(harness, up + STATUS_SETTLE, &mut |_| Control::Continue)?;
+    evidence.push(note(up, "the link came up"));
+    let answer = match ask_status(&mut peer, harness, &mut atdecc, &evidence)? {
+        Ok(answer) => answer,
+        Err(outcome) => return Ok(outcome),
+    };
+    match answer {
+        StatusAnswer::Refused(NOT_IMPLEMENTED) => {
+            evidence.push(note(harness.now(), "NOT_IMPLEMENTED"));
+            Ok(Outcome::pass(
+                "the DUT, with no Working Clock, answered GET_WORKING_CLOCK_STATUS with \
+                 NOT_IMPLEMENTED",
+                evidence,
+            ))
+        }
+        StatusAnswer::Silent => Ok(Outcome::pass(
+            "the DUT, with no Working Clock, does not take GET_WORKING_CLOCK_STATUS and sent \
+             nothing",
+            evidence,
+        )),
+        StatusAnswer::Refused(status) => Ok(Outcome::fail(
+            format!(
+                "the DUT, with no Working Clock, answered GET_WORKING_CLOCK_STATUS with status \
+                 {status}, not NOT_IMPLEMENTED ({NOT_IMPLEMENTED})"
+            ),
+            evidence,
+        )),
+        StatusAnswer::Status(reading) => {
+            evidence.push(note(
+                reading.sent,
+                format!(
+                    "SUCCESS: {}, flags {:#04x}",
+                    reading.status.describe(),
+                    reading.status.flags.0
+                ),
+            ));
+            Ok(Outcome::fail(
+                "the DUT, whose PICS says it does not run the Working Clock, answered \
+                 GET_WORKING_CLOCK_STATUS with a status, not NOT_IMPLEMENTED",
+                evidence,
+            ))
+        }
+    }
 }

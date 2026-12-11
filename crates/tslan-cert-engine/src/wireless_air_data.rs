@@ -3,7 +3,7 @@
 //!
 //! These checks read MSDUs, so they see nothing of a protected BSS.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use atdecc::{AcmpFlags, AcmpMessageType, Acmpdu, AdpMessageType, Adpdu};
 use gptp::message::{Body, Message, Tlv};
@@ -28,6 +28,9 @@ const TALKER_FAILED: u8 = 2;
 const LISTENER: u8 = 3;
 /// The octets of a Talker Advertise's FirstValue.
 const TALKER_ADVERTISE_LENGTH: usize = 25;
+/// A Talker Failed's value: a Talker Advertise's, then the failing
+/// bridge's ID and the FailureCode.
+const TALKER_FAILED_LENGTH: usize = 34;
 
 /// How long a station must be seen before a gPTP message it never got
 /// counts as missing: a few gPTP-capable intervals of 8 s.
@@ -614,9 +617,17 @@ pub fn mrp_messages(ethertype: u16, payload: &[u8]) -> Vec<MrpMessage<'_>> {
     messages
 }
 
-/// The Talker Advertise and Talker Failed attributes an MSRP MSDU
-/// declares, each value of each vector.
-pub fn talker_advertises(msdu: &Msdu) -> Vec<TalkerAdvertise> {
+/// A Talker Advertise or Talker Failed value of an MSRP MSDU.
+struct TalkerValue {
+    advertise: TalkerAdvertise,
+    /// A Talker Failed's FailureCode; none for a Talker Advertise.
+    failure: Option<u8>,
+    /// The attribute event.
+    event: Option<u8>,
+}
+
+/// Each Talker Advertise and Talker Failed value an MSRP MSDU carries.
+fn talker_values(msdu: &Msdu) -> Vec<TalkerValue> {
     if msdu.ethertype != ETHERTYPE_MSRP {
         return Vec::new();
     }
@@ -629,6 +640,11 @@ pub fn talker_advertises(msdu: &Msdu) -> Vec<TalkerAdvertise> {
             let Some(value) = vector.first_value.get(..TALKER_ADVERTISE_LENGTH) else {
                 continue;
             };
+            let failure = if message.attribute_type == TALKER_FAILED {
+                vector.first_value.get(TALKER_FAILED_LENGTH - 1).copied()
+            } else {
+                None
+            };
             let mut stream = [0; 8];
             stream.copy_from_slice(&value[..8]);
             let mut destination = [0; 8];
@@ -639,16 +655,51 @@ pub fn talker_advertises(msdu: &Msdu) -> Vec<TalkerAdvertise> {
                 let address = (destination + index).to_be_bytes();
                 let mut mac = [0; 6];
                 mac.copy_from_slice(&address[2..]);
-                found.push(TalkerAdvertise {
-                    stream_id: stream.wrapping_add(index),
-                    destination: MacAddress(mac),
-                    vlan: u16::from_be_bytes([value[14], value[15]]) & 0x0fff,
-                    priority: value[20] >> 5,
+                found.push(TalkerValue {
+                    advertise: TalkerAdvertise {
+                        stream_id: stream.wrapping_add(index),
+                        destination: MacAddress(mac),
+                        vlan: u16::from_be_bytes([value[14], value[15]]) & 0x0fff,
+                        priority: value[20] >> 5,
+                    },
+                    failure,
+                    event: vector.attribute_event(index as usize),
                 });
             }
         }
     }
     found
+}
+
+/// The Talker Advertise and Talker Failed attributes an MSRP MSDU
+/// declares, each value of each vector.
+pub fn talker_advertises(msdu: &Msdu) -> Vec<TalkerAdvertise> {
+    talker_values(msdu)
+        .into_iter()
+        .map(|value| value.advertise)
+        .collect()
+}
+
+/// A Talker Advertise or Talker Failed that an MSRP MSDU declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TalkerDeclaration {
+    pub advertise: TalkerAdvertise,
+    /// A Talker Failed's FailureCode (IEEE 802.1Q Table 35-6); none for a
+    /// Talker Advertise.
+    pub failure: Option<u8>,
+}
+
+/// The Talker Advertises and Talker Faileds an MSRP MSDU declares with
+/// New, JoinIn or JoinMt, each value of each vector.
+pub fn talker_declarations(msdu: &Msdu) -> Vec<TalkerDeclaration> {
+    talker_values(msdu)
+        .into_iter()
+        .filter(|value| value.event.is_some_and(declares))
+        .map(|value| TalkerDeclaration {
+            advertise: value.advertise,
+            failure: value.failure,
+        })
+        .collect()
 }
 
 /// The Talker Advertises the DUT declares on the air, with the frames that
@@ -1396,6 +1447,117 @@ pub fn long_leaveall(air: &Air) -> Outcome {
     )
 }
 
+/// WL-47.1: a station talker sends a unicast copy of its stream, addressed
+/// to the listener station, to each other station of its BSS that
+/// declares Listener Ready for it.
+pub fn bss_listener_copies(air: &Air) -> Outcome {
+    let Some(station) = air.station else {
+        return Outcome::inconclusive("the DUT's address is not known", Vec::new());
+    };
+    let sent = streams(air.sent_by_dut());
+    let mut own: BTreeSet<u64> = sent.iter().map(|(_, id)| *id).collect();
+    own.extend(
+        advertised_by_dut(air)
+            .into_iter()
+            .map(|(_, advertise)| advertise.stream_id),
+    );
+    if own.is_empty() {
+        return air.nothing_seen("stream frame or Talker Advertise from the station");
+    }
+    let mut ready: BTreeMap<(MacAddress, u64), &AirFrame> = BTreeMap::new();
+    for item in air.msdus.iter().filter(|item| !item.downlink) {
+        let Some(listener) = item.frame.transmitter() else {
+            continue;
+        };
+        if listener == station {
+            continue;
+        }
+        for id in listener_ready(&item.msdu) {
+            if own.contains(&id) {
+                ready.entry((listener, id)).or_insert(item.frame);
+            }
+        }
+    }
+    if ready.is_empty() {
+        return Outcome::inconclusive(
+            format!(
+                "no other station of the BSS declared Listener Ready for the station's {}: make \
+                 another station of the BSS a listener of it",
+                plural(own.len(), "stream", "streams")
+            ),
+            Vec::new(),
+        );
+    }
+    let mut evidence = Vec::new();
+    let mut served = 0;
+    for ((listener, id), declared) in &ready {
+        let after: Vec<&(&AirMsdu, u64)> = sent
+            .iter()
+            .filter(|(item, stream)| *stream == *id && item.frame.time >= declared.time)
+            .collect();
+        if let Some((copy, _)) = after
+            .iter()
+            .find(|(item, _)| item.msdu.destination == *listener)
+        {
+            served += 1;
+            push_evidence(
+                &mut evidence,
+                seen(
+                    declared,
+                    format!(
+                        "{listener} declares Listener Ready for stream {}",
+                        stream_name(*id)
+                    ),
+                ),
+            );
+            push_evidence(
+                &mut evidence,
+                seen(
+                    copy.frame,
+                    format!("stream {} to {listener}", stream_name(*id)),
+                ),
+            );
+            continue;
+        }
+        let late: Vec<&&(&AirMsdu, u64)> = after
+            .iter()
+            .filter(|(item, _)| item.frame.time > declared.time + MAPPING_GRACE)
+            .collect();
+        if let Some((frame, _)) = late.first() {
+            return Outcome::fail(
+                format!(
+                    "{listener}, a station of the same BSS, declared Listener Ready for stream {}, \
+                     and the station sent {} of it after, none to {listener}: it sends a unicast \
+                     copy to each listener station of its BSS (§3.3)",
+                    stream_name(*id),
+                    plural(late.len(), "frame", "frames")
+                ),
+                vec![
+                    seen(declared, format!("{listener} declares Listener Ready")),
+                    seen(
+                        frame.frame,
+                        format!("the stream to {}", frame.msdu.destination),
+                    ),
+                ],
+            );
+        }
+    }
+    if served == 0 {
+        return Outcome::inconclusive(
+            "the station sent no stream frame after another station of its BSS declared \
+             Listener Ready for it",
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "the station sent a unicast copy to each of {} of its BSS that declared Listener Ready",
+            plural(served, "listener station", "listener stations")
+        ),
+        evidence,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use atdecc::{EntityId, StreamId};
@@ -1993,5 +2155,105 @@ mod tests {
         assert_eq!(verdict, Verdict::Fail);
         let (verdict, _) = leaving(40 * SECOND).verdict(&ap(), "WL-20.1");
         assert_eq!(verdict, Verdict::NotApplicable);
+    }
+
+    /// A station talker's PICS.
+    fn station_talker() -> Pics {
+        let mut pics = station(WirelessMode::ModeAFtm);
+        pics.roles.insert(Role::Talker);
+        pics
+    }
+
+    /// An uplink frame from OTHER_STATION to `destination`.
+    fn uplink_from_other(destination: MacAddress, ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let fields = Data {
+            direction: Direction::Uplink,
+            bssid: BSSID,
+            station: OTHER_STATION,
+            other: destination,
+            tid: 0,
+            power_management: false,
+            protected: false,
+            sequence: 1,
+        };
+        build::data(&fields, ethertype, None, payload)
+    }
+
+    /// The station streaming to the carrier for 5 s, another station of
+    /// its BSS declaring Listener Ready at 1 s, and, with `copies`, the
+    /// station's unicast copies to it from 1.2 s.
+    fn bss_listener(copies: bool) -> Builder {
+        let mut capture = bss(5 * SECOND);
+        capture.add(
+            ms(1),
+            uplink(
+                GPTP_GROUP,
+                0,
+                None,
+                ETHERTYPE_MSRP,
+                &talker_advertise(MAAP, 2, false),
+            ),
+        );
+        capture.add(
+            SECOND,
+            uplink_from_other(GPTP_GROUP, ETHERTYPE_MSRP, &listener_ready_pdu()),
+        );
+        for index in 0..40 {
+            let at = ms(100) * index + ms(5);
+            capture.add(at, uplink(carrier(BSSID), 2, None, ETHERTYPE_AVTP, &aaf()));
+            if copies && at > ms(1200) {
+                capture.add(
+                    at + ms(1),
+                    uplink(OTHER_STATION, 2, None, ETHERTYPE_AVTP, &aaf()),
+                );
+            }
+        }
+        capture
+    }
+
+    #[test]
+    fn a_station_talker_copies_to_listener_stations_of_its_bss() {
+        let (verdict, summary) = bss_listener(true).verdict(&station_talker(), "WL-47.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // talker-ignores-bss-listener: only the carrier.
+        let (verdict, summary) = bss_listener(false).verdict(&station_talker(), "WL-47.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("unicast copy"), "{summary}");
+        let mut alone = bss(5 * SECOND);
+        alone.add(
+            ms(5),
+            uplink(carrier(BSSID), 2, None, ETHERTYPE_AVTP, &aaf()),
+        );
+        let (verdict, _) = alone.verdict(&station_talker(), "WL-47.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+        let (verdict, _) = bss_listener(true).verdict(&sta(), "WL-47.1");
+        assert_eq!(verdict, Verdict::NotApplicable);
+    }
+
+    #[test]
+    fn reads_a_talker_failed_code() {
+        let mut payload = talker_advertise(MAAP, 3, false);
+        // Make it a Talker Failed: attribute type 2, length 34, the bridge
+        // ID and code 3 after the advertise's value.
+        payload[1] = TALKER_FAILED;
+        payload[2] = TALKER_FAILED_LENGTH as u8;
+        let value_end = 3 + 2 + 2 + TALKER_ADVERTISE_LENGTH;
+        let mut failed = payload[..value_end].to_vec();
+        failed.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1, 3]);
+        failed.extend_from_slice(&payload[value_end..]);
+        let list = (failed.len() - 7) as u16;
+        failed[3..5].copy_from_slice(&list.to_be_bytes());
+        let msdu = Msdu {
+            destination: GPTP_GROUP,
+            source: BSSID,
+            ethertype: ETHERTYPE_MSRP,
+            vlan: None,
+            payload: failed,
+        };
+        let declared = talker_declarations(&msdu);
+        assert_eq!(declared.len(), 1, "{declared:?}");
+        assert_eq!(declared[0].failure, Some(3));
+        assert_eq!(declared[0].advertise.stream_id, STREAM);
+        assert_eq!(declared[0].advertise.priority, 3);
     }
 }

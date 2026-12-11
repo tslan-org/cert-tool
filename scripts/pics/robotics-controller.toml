@@ -3,7 +3,7 @@
 # controller and supervisor tests on a virtual link:
 #
 #   DUT=sim PICS=scripts/pics/robotics-controller.toml scripts/try-on-veth.sh -- \
-#       ROBO-09.1 ROBO-10.1 ROBO-11.1 ROBO-12.1
+#       ROBO-09.1 ROBO-10.1 ROBO-11.1 ROBO-12.1 ROBO-21.1 ROBO-22.1 ROBO-23.1
 roles = ["motion-controller", "safety-supervisor"]
 restart = "atdecc-reboot"
 working_clock = true
@@ -17,6 +17,7 @@ key = "robotics"
 version = "1.0-draft"
 
 [robotics]
+tier = 1
 cycle_period_us = 4000
 group_id = 2
 slot_index = 1
@@ -27,6 +28,7 @@ heartbeat_period_us = 5000
 stream_id = "02005e1000010001"
 destination = "03:00:5e:52:00:01"
 descriptor_index = 0
+described = true
 
 [robotics.state_stream]
 stream_id = "02005e1000010002"
@@ -37,6 +39,7 @@ descriptor_index = 0
 stream_id = "02005e1000010003"
 destination = "03:00:5e:52:00:03"
 descriptor_index = 1
+described = true
 
 [gptp]
 working_clock_grandmaster = true

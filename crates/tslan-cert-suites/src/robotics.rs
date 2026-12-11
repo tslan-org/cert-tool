@@ -10,13 +10,15 @@
 //! the actuator must take the tester's clock for its Working Clock: one
 //! that never arms ends its tests INCONCLUSIVE.
 
+use gptp::MessageType;
+use gptp::link::CMLDS;
 use tslan_cert_engine::atdecc::Atdecc;
-use tslan_cert_engine::domain1::{TimeEvent, TimePeer};
-use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent};
-use tslan_cert_engine::pics::{Restart, Role};
+use tslan_cert_engine::domain1::{DOMAIN, TimeEvent, TimePeer, WorkingClockEvent};
+use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent, clock_identity};
+use tslan_cert_engine::pics::{Restart, Role, StaticStream};
 use tslan_cert_engine::robotics::{
     self, ControlFormat, ControlHeader, Direction, GPC_MSG_ID, ROBOT_WIDE_GROUP, RoboticsFrame,
-    SafetyState, defaults, estop, fault, kind, status, system,
+    SafetyState, command, defaults, estop, fault, kind, maap, status, system,
 };
 use tslan_cert_engine::robotics_atdecc::{self, Side};
 use tslan_cert_engine::robotics_peer::{
@@ -24,24 +26,50 @@ use tslan_cert_engine::robotics_peer::{
 };
 use tslan_cert_engine::tscf::{TscfFormat, eui48_text};
 use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, Outcome, Received, SECOND,
+    Evidence, Harness, HarnessError, MICROSECOND, MILLISECOND, MacAddress, Nanos, Outcome,
+    Received, SECOND, Verdict,
 };
 
 use crate::{Observes, Pics, TestCase, Untested, UntestedRequirement};
 
-/// The Robotics requirements of the controller, supervisor and actuator
-/// covered without a test.
-pub const UNTESTED: &[UntestedRequirement] = &[UntestedRequirement {
-    requirement: "ROBO-08",
-    how: Untested::Declared(
-        "the grandmaster rules themselves are tested by the AVB Core Working Clock tests \
+/// The Robotics requirements of every device and of the controller,
+/// supervisor and actuator covered without a test.
+pub const UNTESTED: &[UntestedRequirement] = &[
+    UntestedRequirement {
+        requirement: "ROBO-08",
+        how: Untested::Declared(
+            "the grandmaster rules themselves are tested by the AVB Core Working Clock tests \
              (CORE-26.1, CORE-28.1, CORE-29.1, CORE-30.1 and CORE-31.1) on any DUT that is the \
              Working Clock grandmaster; that it keeps to them while an actuator is armed or \
              active needs a robot under load, so the PICS states it",
-    ),
-}];
+        ),
+    },
+    UntestedRequirement {
+        requirement: "ROBO-19",
+        how: Untested::Declared(
+            "the PICS gives the conformance tier (robotics.tier, 1 or 2), which the report shows \
+             with the rest of the PICS; a run of a Robotics PICS without one stops before its \
+             tests",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "ROBO-26",
+        how: Untested::NotTestable(
+            "when an actuator latches a command into its control loop shows only in its motion, \
+             not on the network",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "ROBO-27",
+        how: Untested::Declared(
+            "the profile gives no standard way yet to configure the safety parameters per joint \
+             or per group (§1.5), so the PICS states it; ROBO-13.1 to ROBO-16.1 check the §5.3 \
+             defaults",
+        ),
+    },
+];
 
-pub static TESTS: [TestCase; 10] = [
+pub static TESTS: [TestCase; 17] = [
     TestCase {
         id: "ROBO-09.1",
         requirement: "ROBO-09",
@@ -160,9 +188,9 @@ pub static TESTS: [TestCase; 10] = [
         id: "ROBO-17.1",
         requirement: "ROBO-17",
         title: "JointStateArray frames",
-        purpose: "Captures the actuator's state stream for 1 s and checks each frame's \
-            framing, CRC-32C, rising 64-bit reference_obs_ns, reserved bits and safety state, \
-            and in TSCF an avtp_timestamp a constant transit time after reference_obs_ns.",
+        purpose: "Captures the actuator's state stream for 1 s and checks each frame's rising \
+            64-bit reference_obs_ns, safety state and obs_offset_ns, and in TSCF an \
+            avtp_timestamp a constant transit time after reference_obs_ns.",
         observes: Observes::Wire,
         duration_seconds: 2,
         applies: actuators,
@@ -182,7 +210,122 @@ pub static TESTS: [TestCase; 10] = [
         ports: 1,
         run: atdecc_entity,
     },
+    TestCase {
+        id: "ROBO-21.1",
+        requirement: "ROBO-21",
+        title: "Working Clock of a motion controller",
+        purpose: "Cycles the link and watches domain 1 for 2 s: the first Pdelay_Req of the \
+            Common Mean Link Delay Service must say log -5. As the Working Clock grandmaster, \
+            the controller must send domain 1 Sync at log -7 or -6; otherwise the tester plays \
+            the grandmaster at log -7, then -6, and the controller's status must say it is \
+            locked at each. The finer rules of the clock are the AVB Core tests'.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 5,
+        applies: controllers,
+        ports: 1,
+        run: controller_working_clock,
+    },
+    TestCase {
+        id: "ROBO-22.1",
+        requirement: "ROBO-22",
+        title: "SafetyHeartbeat as ACF_GPC",
+        purpose: "Captures the supervisor's heartbeats for 1 s: each must be an ACF_GPC message \
+            with gpc_msg_id 8C:1F:64:36:C0:08. If the entity model describes the stream, each \
+            must be TSCF with tv set and an avtp_timestamp a steady time after it leaves: on \
+            the Working Clock, after its arrival and within 50 ms of it.",
+        observes: Observes::Wire,
+        duration_seconds: 4,
+        applies: supervisors,
+        ports: 1,
+        run: heartbeat_format,
+    },
+    TestCase {
+        id: "ROBO-23.1",
+        requirement: "ROBO-23",
+        title: "Command and heartbeat encoding",
+        purpose: "Captures the command and heartbeat streams for 500 ms each: the reserved bits \
+            of system_flags and command_flags must be 0, and no float32 value infinite or \
+            subnormal, as a value not written big-endian often reads. That the DUT ignores \
+            reserved bits it receives does not show on the wire.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: controllers_or_supervisors,
+        ports: 1,
+        run: command_encoding,
+    },
+    TestCase {
+        id: "ROBO-24.1",
+        requirement: "ROBO-24",
+        title: "JointStateArray framing and CRC",
+        purpose: "Brings the actuator to Active and captures its state stream for 1 s: each \
+            frame must be an ACF_GPC message with gpc_msg_id 8C:1F:64:36:C0:08, sv set and the \
+            CRC-32C of §5.1, and TSCF if its entity model describes the stream.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: actuators,
+        ports: 1,
+        run: state_framing,
+    },
+    TestCase {
+        id: "ROBO-25.1",
+        requirement: "ROBO-25",
+        title: "JointStateArray encoding",
+        purpose: "Brings the actuator to Active and captures its state stream for 1 s: the \
+            reserved bits of system_flags, fault_flags and status_flags must be 0, and no \
+            float32 value infinite or subnormal.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: actuators,
+        ports: 1,
+        run: state_encoding,
+    },
+    TestCase {
+        id: "ROBO-28.1",
+        requirement: "ROBO-28",
+        title: "MAAP claim of a hot-swappable tool",
+        purpose: "Waits for the tool's stream, cycles its link and watches for 6 s: its first \
+            MAAP message must be MAAP_PROBE, not MAAP_ANNOUNCE. The tester defends the first \
+            range it probes; the tool must probe another, never announce or stream into the \
+            defended one, send no stream frame before its MAAP_ANNOUNCE, and then stream into \
+            the range it announced.",
+        observes: Observes::Wire,
+        duration_seconds: 12,
+        applies: hot_swappable_tools,
+        ports: 1,
+        run: maap_after_link_up,
+    },
+    TestCase {
+        id: "CORE-42.1",
+        requirement: "CORE-42",
+        title: "tu in holdover and after a clock step",
+        purpose: "Plays the Working Clock grandmaster for a Robotics or TSCF talker and watches \
+            its stream: tu must be clear while the clock is steady, set while the tester holds \
+            Sync back long enough for holdover, and set on the first frame after the DUT takes \
+            a 1 ms step of the Working Clock. An NTSCF stream carries no tu.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: working_clock_talkers,
+        ports: 1,
+        run: uncertain_in_holdover,
+    },
 ];
+
+/// What stops a run of this PICS before its tests, if anything: a
+/// Robotics Profile claim without its conformance tier (ROBO-19).
+pub fn pics_problem(pics: &Pics) -> Option<String> {
+    let tier = pics.robotics.tier;
+    if !pics.claims("robotics") || (1..=2).contains(&tier) {
+        return None;
+    }
+    let given = if tier == 0 {
+        "gives no conformance tier".to_owned()
+    } else {
+        format!("gives tier {tier}")
+    };
+    Some(format!(
+        "the PICS claims the Robotics Profile but {given}: set robotics.tier to 1 or 2 (ROBO-19)"
+    ))
+}
 
 /// Whether the DUT claims the Robotics Profile and plays `role`.
 fn robotics_role(pics: &Pics, role: Role) -> bool {
@@ -223,6 +366,53 @@ fn working_clock_actuators(pics: &Pics) -> Option<&'static str> {
 /// A test for Robotics Profile actuators.
 fn actuators(pics: &Pics) -> Option<&'static str> {
     (!robotics_role(pics, Role::Actuator)).then_some("the DUT is not a Robotics Profile actuator")
+}
+
+/// A test for hot-swappable Robotics Profile tools.
+fn hot_swappable_tools(pics: &Pics) -> Option<&'static str> {
+    if !pics.claims("robotics") {
+        return Some("the DUT does not claim the Robotics Profile");
+    }
+    (!pics.robotics.hot_swappable)
+        .then_some("the DUT is not hot-swappable (robotics.hot_swappable)")
+}
+
+/// A test for Robotics and TSCF talkers that follow the Working Clock.
+fn working_clock_talkers(pics: &Pics) -> Option<&'static str> {
+    if !pics.claims("robotics") && !pics.claims("robotics_tscf") {
+        return Some("the DUT claims neither the Robotics nor the Robotics TSCF Streams Profile");
+    }
+    crate::working_clock(pics)
+        .or_else(|| {
+            pics.gptp.working_clock_grandmaster.then_some(
+                "the DUT is the Working Clock grandmaster, so its clock never holds over",
+            )
+        })
+        .or_else(|| {
+            talker_stream(pics)
+                .is_none()
+                .then_some("the PICS names no Robotics or TSCF stream the DUT sends")
+        })
+}
+
+/// The stream a talker test watches: an actuator's state stream, a sensor
+/// talker's first sensor stream, or a motion controller's command or
+/// first setpoint stream.
+fn talker_stream(pics: &Pics) -> Option<u64> {
+    let robotics = &pics.robotics;
+    if robotics_role(pics, Role::Actuator) {
+        return robotics.state_stream.id();
+    }
+    if pics.has_role(Role::SensorTalker) {
+        return robotics.sensor_streams.iter().find_map(StaticStream::id);
+    }
+    if pics.has_role(Role::MotionController) {
+        return robotics
+            .command_stream
+            .id()
+            .or_else(|| robotics.setpoint_streams.iter().find_map(StaticStream::id));
+    }
+    None
 }
 
 /// A time span for messages: milliseconds to the microsecond, such as
@@ -816,7 +1006,7 @@ fn core_stream_addresses(harness: &mut dyn Harness, pics: &Pics) -> Result<Outco
     }
     evidence.push(note(
         harness.now(),
-        "MAAP for dynamically bound tools applies to tool endpoints and is not tried here",
+        "MAAP for hot-swappable tools is tested by ROBO-28.1 on tools",
     ));
     Ok(Outcome::pass(
         "the core streams go to their provisioned locally administered multicast addresses",
@@ -841,6 +1031,21 @@ fn session(harness: &dyn Harness, pics: &Pics) -> Result<RoboticsSession, Outcom
 
 /// The time an actuator has to reach Active from any state.
 const SETTLE: Nanos = 2 * SECOND;
+
+/// How long a hot-swappable tool may take to claim its address with MAAP
+/// after its link comes up: three probes and an announcement, with time
+/// to spare.
+const MAAP_ACQUIRE: Nanos = 3 * SECOND;
+
+/// The time an actuator has to reach Active from any state after its
+/// link comes up, with time to claim its address if it is a tool.
+fn settle(pics: &Pics) -> Nanos {
+    if pics.robotics.hot_swappable {
+        SETTLE + MAAP_ACQUIRE
+    } else {
+        SETTLE
+    }
+}
 
 /// The outcome of an actuator that never reaches `state`.
 fn never_reached(state: SafetyState, session: &RoboticsSession) -> Outcome {
@@ -911,7 +1116,7 @@ fn command_acceptance(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
     };
     let cycle = session.cycle();
     let mut evidence = Vec::new();
-    if !session.bring_to(harness, SafetyState::Armed, SETTLE)? {
+    if !session.bring_to(harness, SafetyState::Armed, settle(pics))? {
         return Ok(never_reached(SafetyState::Armed, &session));
     }
     if let Some(outcome) = armed_timeout(harness, &mut session, &mut evidence)? {
@@ -922,7 +1127,7 @@ fn command_acceptance(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
             evidence.push(note(harness.now(), "one slot: no other slot to spoil"));
             continue;
         }
-        if !session.bring_to_active(harness, SETTLE)? {
+        if !session.bring_to_active(harness, settle(pics))? {
             return Ok(never_reached_after(
                 SafetyState::Active,
                 &session,
@@ -1082,7 +1287,7 @@ fn heartbeat_acceptance(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcom
     let cycle = session.cycle();
     let mut evidence = Vec::new();
     for change in HEARTBEAT_CHANGES {
-        if !session.bring_to_active(harness, SETTLE)? {
+        if !session.bring_to_active(harness, settle(pics))? {
             return Ok(never_reached_after(
                 SafetyState::Active,
                 &session,
@@ -1173,7 +1378,7 @@ fn safety_state_machine(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcom
         estop_reasons,
     ];
     for step in steps {
-        if !session.bring_to_active(harness, SETTLE)? {
+        if !session.bring_to_active(harness, settle(pics))? {
             return Ok(never_reached_after(
                 SafetyState::Active,
                 &session,
@@ -1493,13 +1698,12 @@ fn estop_reasons(
 }
 
 fn joint_state_frames(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    let Some(stream_id) = pics.robotics.state_stream.id() else {
+    if pics.robotics.state_stream.id().is_none() {
         return Ok(Outcome::inconclusive(
             "the PICS gives no state stream ID ([robotics] state_stream)",
             Vec::new(),
         ));
-    };
-    let data_id = robotics::data_id(stream_id, Direction::State, pics.robotics.group_id);
+    }
     let frames = match active_state_frames(harness, pics)? {
         Ok(frames) => frames,
         Err(outcome) => return Ok(outcome),
@@ -1524,7 +1728,7 @@ fn joint_state_frames(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
                 vec![note(received.time, text)],
             ))
         };
-        if let Some(problem) = state_problem(&frame, data_id) {
+        if let Some(problem) = state_problem(&frame) {
             return fail(problem);
         }
         let Some((observation, _)) = frame.message.state_slots() else {
@@ -1581,10 +1785,14 @@ fn joint_state_frames(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
     } else {
         "TSCF with a constant presentation offset"
     };
+    evidence.push(note(
+        harness.now(),
+        "framing and CRC-32C are tested by ROBO-24.1, reserved bits by ROBO-25.1",
+    ));
     Ok(Outcome::pass(
         format!(
-            "{} state frames: CRC-32C with data_id {data_id:08x}, rising reference_obs_ns, \
-             reserved bits clear, {format}",
+            "{} state frames: rising reference_obs_ns, valid safety states and obs_offset_ns, \
+             {format}",
             frames.len()
         ),
         evidence,
@@ -1601,7 +1809,7 @@ fn active_state_frames(
         Ok(session) => session,
         Err(outcome) => return Ok(Err(outcome)),
     };
-    if !session.bring_to_active(harness, SETTLE)? {
+    if !session.bring_to_active(harness, settle(pics))? {
         return Ok(Err(never_reached(SafetyState::Active, &session)));
     }
     session.keep_state_frames = true;
@@ -1611,36 +1819,18 @@ fn active_state_frames(
     Ok(Ok(std::mem::take(&mut session.kept)))
 }
 
-/// What is wrong with a state frame apart from its timing, if anything.
-fn state_problem(frame: &RoboticsFrame, data_id: u32) -> Option<String> {
+/// What is wrong with a state frame's content apart from its timing, if
+/// anything.
+fn state_problem(frame: &RoboticsFrame) -> Option<String> {
     let header = frame.message.header;
     if header.message_kind != kind::JOINT_STATE_ARRAY {
         return Some(format!("has message_kind {}", header.message_kind));
-    }
-    if !frame.header.stream_valid {
-        return Some("has sv clear".to_owned());
-    }
-    if frame.gpc_msg_id != GPC_MSG_ID {
-        return Some(format!("has gpc_msg_id {}", eui48_text(frame.gpc_msg_id)));
-    }
-    if !frame.crc_matches(data_id) {
-        return Some(format!(
-            "has CRC-32C {:08x}, not {:08x} (data_id {data_id:08x})",
-            frame.crc,
-            frame.expected_crc(data_id)
-        ));
-    }
-    if header.system_flags & system::RESERVED != 0 {
-        return Some("sets reserved system_flags".to_owned());
     }
     let (_, slots) = frame.message.state_slots()?;
     if slots.is_empty() {
         return Some("has no slots".to_owned());
     }
     for slot in slots {
-        if slot.fault_flags & fault::RESERVED != 0 || slot.status_flags & status::RESERVED != 0 {
-            return Some("sets reserved fault_flags or status_flags bits".to_owned());
-        }
         if slot.safety_state().is_none() {
             return Some(format!(
                 "has safety_state {}",
@@ -1769,7 +1959,7 @@ fn state_change_notified(
         Err(outcome) => return Ok(Err(outcome)),
     };
     session.keep_other_frames = true;
-    if !session.bring_to_active(harness, SETTLE)? {
+    if !session.bring_to_active(harness, settle(pics))? {
         return Ok(Err(never_reached(SafetyState::Active, &session)));
     }
     session.send_commands(harness, false);
@@ -1930,14 +2120,14 @@ fn clock_loss(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harness
         (SafetyState::Active, SafetyState::Damping),
         (SafetyState::Armed, SafetyState::SafeTorqueOff),
     ] {
-        if !session.bring_to(harness, from, SETTLE)? {
+        if !session.bring_to(harness, from, settle(pics))? {
             return Ok(never_reached(from, &session));
         }
         // A second for the actuator's Working Clock to lock and settle, if
         // it armed before it did.
         let settled = harness.now() + SECOND;
         session.states_until(harness, settled)?;
-        if !session.bring_to(harness, from, SETTLE)? {
+        if !session.bring_to(harness, from, settle(pics))? {
             return Ok(never_reached(from, &session));
         }
         let held = harness.now();
@@ -2076,4 +2266,1018 @@ fn judge_clock_loss(
         ),
     ));
     Ok(())
+}
+
+/// How long ROBO-21.1 watches domain 1 after the link comes up.
+const DOMAIN1_WATCH: Nanos = 2 * SECOND;
+
+/// How long ROBO-21.1 gives a controller to lock at each Sync interval.
+const LOCK_AT_INTERVAL: Nanos = 2 * SECOND;
+
+fn controller_working_clock(
+    harness: &mut dyn Harness,
+    pics: &Pics,
+) -> Result<Outcome, HarnessError> {
+    let grandmaster = pics.gptp.working_clock_grandmaster;
+    let mut atdecc = Atdecc::new(harness);
+    // Found before the clock starts, as finding it stops the clock.
+    let entity = if grandmaster {
+        None
+    } else {
+        atdecc.entity(harness, 0).ok()
+    };
+    let mut peer = if grandmaster {
+        TimePeer::working_clock_neighbor(harness, 0)
+    } else {
+        TimePeer::working_clock_grandmaster(harness, 0, -7)
+    };
+    let tester = clock_identity(harness.mac(0));
+    peer.cycle_link(harness, 100 * MILLISECOND)?;
+    let up = harness.now();
+    let mut requests: Vec<(Nanos, i8)> = Vec::new();
+    let mut syncs: Vec<(Nanos, i8)> = Vec::new();
+    peer.run_until(harness, up + DOMAIN1_WATCH, &mut |event| {
+        if let TimeEvent::Message { message, time } = event {
+            let header = &message.header;
+            match message.message_type() {
+                MessageType::PdelayReq if header.major_sdo_id == CMLDS => {
+                    requests.push((*time, header.log_interval));
+                }
+                MessageType::Sync if header.domain == DOMAIN && header.source.clock != tester => {
+                    syncs.push((*time, header.log_interval));
+                }
+                _ => {}
+            }
+        }
+        Control::Continue
+    })?;
+    let mut evidence = vec![note(up, "the link came up")];
+    let Some(&(first, log_interval)) = requests.first() else {
+        return Ok(Outcome::fail(
+            format!(
+                "sent no Pdelay_Req of the Common Mean Link Delay Service in {} after the link \
+                 came up: it runs no Working Clock",
+                duration_text(DOMAIN1_WATCH)
+            ),
+            evidence,
+        ));
+    };
+    evidence.push(note(
+        first,
+        format!("the first CMLDS Pdelay_Req, logMessageInterval {log_interval}"),
+    ));
+    if log_interval != -5 {
+        return Ok(Outcome::fail(
+            format!("the first CMLDS Pdelay_Req says logMessageInterval {log_interval}, not -5"),
+            evidence,
+        ));
+    }
+    if grandmaster {
+        let Some(&(first_sync, _)) = syncs.first() else {
+            return Ok(Outcome::fail(
+                format!(
+                    "sent no domain 1 Sync in {} as the Working Clock grandmaster",
+                    duration_text(DOMAIN1_WATCH)
+                ),
+                evidence,
+            ));
+        };
+        if let Some(&(time, interval)) = syncs
+            .iter()
+            .find(|(_, interval)| *interval != -7 && *interval != -6)
+        {
+            evidence.push(note(time, format!("Sync at logMessageInterval {interval}")));
+            return Ok(Outcome::fail(
+                format!("sends domain 1 Sync at logMessageInterval {interval}, not -7 or -6"),
+                evidence,
+            ));
+        }
+        evidence.push(note(first_sync, format!("{} domain 1 Sync", syncs.len())));
+        return Ok(Outcome::pass(
+            format!(
+                "runs the Working Clock: CMLDS Pdelay from log -5, Sync at log {}",
+                syncs[0].1
+            ),
+            evidence,
+        ));
+    }
+    if entity.is_none() {
+        return Ok(Outcome::inconclusive(
+            "CMLDS Pdelay from log -5, but the controller's Working Clock status cannot be read: \
+             no ATDECC entity",
+            evidence,
+        ));
+    }
+    for log_sync_interval in [-7, -6] {
+        if let Some(clock) = peer.working_clock() {
+            clock.set_log_sync_interval(log_sync_interval);
+        }
+        let deadline = harness.now() + LOCK_AT_INTERVAL;
+        peer.run_until(harness, deadline, &mut |_| Control::Continue)?;
+        let reading = match peer.status(harness, &mut atdecc) {
+            Ok(reading) => reading,
+            Err(error) => {
+                return Ok(Outcome::inconclusive(
+                    format!("the controller's Working Clock status cannot be read: {error}"),
+                    evidence,
+                ));
+            }
+        };
+        evidence.push(note(
+            harness.now(),
+            format!(
+                "at Sync log {log_sync_interval}: {}",
+                reading.status.describe()
+            ),
+        ));
+        if !reading.status.locked() {
+            return Ok(Outcome::fail(
+                format!(
+                    "did not lock to the tester's Working Clock at Sync log {log_sync_interval} \
+                     in {}: it says {}",
+                    duration_text(LOCK_AT_INTERVAL),
+                    reading.status.describe()
+                ),
+                evidence,
+            ));
+        }
+    }
+    Ok(Outcome::pass(
+        "runs the Working Clock: CMLDS Pdelay from log -5, locked to Sync at log -7 and -6",
+        evidence,
+    ))
+}
+
+/// The most by which a heartbeat's avtp_timestamp may lie after the
+/// Working Clock at its arrival.
+const LONGEST_TRANSIT: Nanos = 50 * MILLISECOND;
+
+/// The most that a steady avtp_timestamp may wander against the frames'
+/// arrivals over a capture.
+const TIMESTAMP_WANDER: Nanos = 2 * MILLISECOND;
+
+fn heartbeat_format(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let stream = &pics.robotics.heartbeat_stream;
+    let Some(stream_id) = stream.id() else {
+        return Ok(Outcome::inconclusive(
+            "the PICS gives no heartbeat stream ID ([robotics] heartbeat_stream)",
+            Vec::new(),
+        ));
+    };
+    let frames: Vec<(Received, Option<Nanos>)> = if pics.working_clock {
+        match capture_on_working_clock(harness, pics, stream_id, SECOND)? {
+            Ok(clocked) => clocked
+                .into_iter()
+                .map(|frame| {
+                    let ahead = lead(&frame);
+                    (frame.received, Some(ahead))
+                })
+                .collect(),
+            Err(outcome) => return Ok(outcome),
+        }
+    } else {
+        capture(harness, stream_id, SECOND)?
+            .into_iter()
+            .map(|received| (received, None))
+            .collect()
+    };
+    if frames.len() < 10 {
+        return Ok(Outcome::inconclusive(
+            format!("saw {} heartbeats in 1 s", frames.len()),
+            Vec::new(),
+        ));
+    }
+    let mut decoded = Vec::new();
+    for (received, ahead) in &frames {
+        let frame = match decode(received, "heartbeat") {
+            Ok(frame) => frame,
+            Err(outcome) => return Ok(outcome),
+        };
+        let fail = |text: String| {
+            Ok(Outcome::fail(
+                format!("a heartbeat {text}"),
+                vec![note(received.time, text)],
+            ))
+        };
+        if frame.gpc_msg_id != GPC_MSG_ID {
+            return fail(format!(
+                "has gpc_msg_id {}, not 8C:1F:64:36:C0:08",
+                eui48_text(frame.gpc_msg_id)
+            ));
+        }
+        if frame.message.header.message_kind != kind::SAFETY_HEARTBEAT {
+            return fail(format!(
+                "has message_kind {}, not 3",
+                frame.message.header.message_kind
+            ));
+        }
+        if stream.described {
+            if frame.header.format != ControlFormat::Tscf {
+                return fail(
+                    "is NTSCF, though the entity model describes its stream \
+                     (heartbeat_stream.described)"
+                        .to_owned(),
+                );
+            }
+            if !frame.header.timestamp_valid {
+                return fail("is TSCF with tv clear, so no avtp_timestamp".to_owned());
+            }
+            if let Some(ahead) = ahead
+                && (*ahead <= 0 || *ahead > LONGEST_TRANSIT)
+            {
+                return fail(format!(
+                    "has an avtp_timestamp {} from the Working Clock at its arrival: not its \
+                     sending time plus a transit time",
+                    duration_text(*ahead)
+                ));
+            }
+        }
+        decoded.push((received.time, frame.header.avtp_timestamp));
+    }
+    if !stream.described {
+        return Ok(Outcome::pass(
+            format!(
+                "{} heartbeats: ACF_GPC with gpc_msg_id 8C:1F:64:36:C0:08; the stream is not \
+                 described, so NTSCF may carry it",
+                frames.len()
+            ),
+            Vec::new(),
+        ));
+    }
+    let (first_arrival, first_timestamp) = decoded[0];
+    let offsets: Vec<Nanos> = decoded
+        .iter()
+        .map(|(arrival, timestamp)| {
+            Nanos::from(robotics::wrapping_difference(*timestamp, first_timestamp))
+                - (arrival - first_arrival)
+        })
+        .collect();
+    let low = offsets.iter().copied().min().unwrap_or(0);
+    let high = offsets.iter().copied().max().unwrap_or(0);
+    let clock = if pics.working_clock {
+        "the Working Clock"
+    } else {
+        "its own clock"
+    };
+    let evidence = vec![note(
+        harness.now(),
+        format!(
+            "avtp_timestamp against arrival wanders {} over 1 s, on {clock}",
+            duration_text(high - low)
+        ),
+    )];
+    if high - low > TIMESTAMP_WANDER {
+        return Ok(Outcome::fail(
+            format!(
+                "the heartbeats' avtp_timestamp wanders {} against their arrivals: not their \
+                 sending times plus a constant transit time",
+                duration_text(high - low)
+            ),
+            evidence,
+        ));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{} heartbeats: ACF_GPC with gpc_msg_id 8C:1F:64:36:C0:08, TSCF with tv set and a \
+             steady avtp_timestamp on {clock}",
+            frames.len()
+        ),
+        evidence,
+    ))
+}
+
+/// Whether a float32 read big-endian is one no sender means: infinite,
+/// or subnormal, as a value written little-endian often reads.
+fn implausible_float(value: f32) -> bool {
+    value.is_infinite() || (value != 0.0 && value.is_finite() && !value.is_normal())
+}
+
+/// What is wrong with the encoding of a command frame, if anything.
+fn command_encoding_problem(frame: &RoboticsFrame) -> Option<String> {
+    let reserved = frame.message.header.system_flags & system::RESERVED;
+    if reserved != 0 {
+        return Some(format!("sets reserved system_flags bits 0x{reserved:04x}"));
+    }
+    let Some(slots) = frame.message.command_slots() else {
+        return Some("carries no command slots".to_owned());
+    };
+    for (index, slot) in slots.iter().enumerate() {
+        let reserved = slot.command_flags & command::RESERVED;
+        if reserved != 0 {
+            return Some(format!(
+                "sets reserved command_flags bits 0x{reserved:02x} in slot {index}"
+            ));
+        }
+        let values = [
+            slot.position_rad,
+            slot.velocity_rad_s,
+            slot.torque_ff_nm,
+            slot.kp,
+            slot.kd,
+        ];
+        if let Some(value) = values.into_iter().find(|value| implausible_float(*value)) {
+            return Some(format!(
+                "has the float32 {value:e} in slot {index}: is it big-endian binary32?"
+            ));
+        }
+    }
+    None
+}
+
+fn command_encoding(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let robotics = &pics.robotics;
+    let mut streams = Vec::new();
+    if robotics_role(pics, Role::MotionController) {
+        streams.push(("command", robotics.command_stream.id()));
+    }
+    if robotics_role(pics, Role::SafetySupervisor) {
+        streams.push(("heartbeat", robotics.heartbeat_stream.id()));
+    }
+    let mut evidence = Vec::new();
+    for (name, stream_id) in streams {
+        let Some(stream_id) = stream_id else {
+            return Ok(Outcome::inconclusive(
+                format!("the PICS gives no {name} stream ID"),
+                evidence,
+            ));
+        };
+        let frames = capture(harness, stream_id, 500 * MILLISECOND)?;
+        if frames.len() < 10 {
+            return Ok(Outcome::inconclusive(
+                format!("saw {} {name} frames in 500 ms", frames.len()),
+                evidence,
+            ));
+        }
+        for received in &frames {
+            let frame = match decode(received, name) {
+                Ok(frame) => frame,
+                Err(outcome) => return Ok(outcome),
+            };
+            let problem = if frame.message.header.message_kind == kind::JOINT_COMMAND_ARRAY {
+                command_encoding_problem(&frame)
+            } else {
+                let reserved = frame.message.header.system_flags & system::RESERVED;
+                (reserved != 0).then(|| format!("sets reserved system_flags bits 0x{reserved:04x}"))
+            };
+            if let Some(problem) = problem {
+                return Ok(Outcome::fail(
+                    format!("a {name} frame {problem}"),
+                    vec![note(received.time, problem)],
+                ));
+            }
+        }
+        evidence.push(note(
+            harness.now(),
+            format!("{} {name} frames", frames.len()),
+        ));
+    }
+    evidence.push(note(
+        harness.now(),
+        "that the DUT ignores reserved bits of fault_flags and status_flags it receives does \
+         not show on the wire",
+    ));
+    Ok(Outcome::pass(
+        "reserved bits of system_flags and command_flags clear, no float32 value infinite or \
+         subnormal",
+        evidence,
+    ))
+}
+
+/// What is wrong with a state frame's framing, if anything: its ACF_GPC
+/// message, sv, CRC-32C, and TSCF for a described stream.
+fn state_framing_problem(frame: &RoboticsFrame, data_id: u32, described: bool) -> Option<String> {
+    let header = frame.message.header;
+    if header.message_kind != kind::JOINT_STATE_ARRAY {
+        return Some(format!("has message_kind {}", header.message_kind));
+    }
+    if !frame.header.stream_valid {
+        return Some("has sv clear".to_owned());
+    }
+    if frame.gpc_msg_id != GPC_MSG_ID {
+        return Some(format!(
+            "has gpc_msg_id {}, not 8C:1F:64:36:C0:08",
+            eui48_text(frame.gpc_msg_id)
+        ));
+    }
+    if !frame.crc_matches(data_id) {
+        return Some(format!(
+            "has CRC-32C {:08x}, not {:08x} (data_id {data_id:08x})",
+            frame.crc,
+            frame.expected_crc(data_id)
+        ));
+    }
+    if described && frame.header.format != ControlFormat::Tscf {
+        return Some(
+            "is NTSCF, though the entity model describes its stream (state_stream.described)"
+                .to_owned(),
+        );
+    }
+    None
+}
+
+fn state_framing(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let stream = &pics.robotics.state_stream;
+    let Some(stream_id) = stream.id() else {
+        return Ok(Outcome::inconclusive(
+            "the PICS gives no state stream ID ([robotics] state_stream)",
+            Vec::new(),
+        ));
+    };
+    let data_id = robotics::data_id(stream_id, Direction::State, pics.robotics.group_id);
+    let frames = match active_state_frames(harness, pics)? {
+        Ok(frames) => frames,
+        Err(outcome) => return Ok(outcome),
+    };
+    if frames.len() < 10 {
+        return Ok(Outcome::inconclusive(
+            format!("saw {} state frames in 1 s", frames.len()),
+            Vec::new(),
+        ));
+    }
+    for received in &frames {
+        let frame = match decode(received, "state") {
+            Ok(frame) => frame,
+            Err(outcome) => return Ok(outcome),
+        };
+        if let Some(problem) = state_framing_problem(&frame, data_id, stream.described) {
+            return Ok(Outcome::fail(
+                format!("a state frame {problem}"),
+                vec![note(received.time, problem)],
+            ));
+        }
+    }
+    let format = if stream.described {
+        "TSCF, as its stream is described"
+    } else {
+        "the stream not described, so NTSCF may carry it"
+    };
+    Ok(Outcome::pass(
+        format!(
+            "{} state frames: ACF_GPC with gpc_msg_id 8C:1F:64:36:C0:08, sv set, CRC-32C with \
+             data_id {data_id:08x}, {format}",
+            frames.len()
+        ),
+        Vec::new(),
+    ))
+}
+
+/// What is wrong with the encoding of a state frame, if anything.
+fn state_encoding_problem(frame: &RoboticsFrame) -> Option<String> {
+    let reserved = frame.message.header.system_flags & system::RESERVED;
+    if reserved != 0 {
+        return Some(format!("sets reserved system_flags bits 0x{reserved:04x}"));
+    }
+    let Some((_, slots)) = frame.message.state_slots() else {
+        return Some("carries no state slots".to_owned());
+    };
+    for (index, slot) in slots.iter().enumerate() {
+        let reserved_fault = slot.fault_flags & fault::RESERVED;
+        if reserved_fault != 0 {
+            return Some(format!(
+                "sets reserved fault_flags bits 0x{reserved_fault:04x} in slot {index}"
+            ));
+        }
+        let reserved_status = slot.status_flags & status::RESERVED;
+        if reserved_status != 0 {
+            return Some(format!(
+                "sets reserved status_flags bits 0x{reserved_status:04x} in slot {index}"
+            ));
+        }
+        let values = [slot.position_rad, slot.velocity_rad_s, slot.torque_meas_nm];
+        if let Some(value) = values.into_iter().find(|value| implausible_float(*value)) {
+            return Some(format!(
+                "has the float32 {value:e} in slot {index}: is it big-endian binary32?"
+            ));
+        }
+    }
+    None
+}
+
+fn state_encoding(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    if pics.robotics.state_stream.id().is_none() {
+        return Ok(Outcome::inconclusive(
+            "the PICS gives no state stream ID ([robotics] state_stream)",
+            Vec::new(),
+        ));
+    }
+    let frames = match active_state_frames(harness, pics)? {
+        Ok(frames) => frames,
+        Err(outcome) => return Ok(outcome),
+    };
+    if frames.len() < 10 {
+        return Ok(Outcome::inconclusive(
+            format!("saw {} state frames in 1 s", frames.len()),
+            Vec::new(),
+        ));
+    }
+    for received in &frames {
+        let frame = match decode(received, "state") {
+            Ok(frame) => frame,
+            Err(outcome) => return Ok(outcome),
+        };
+        if let Some(problem) = state_encoding_problem(&frame) {
+            return Ok(Outcome::fail(
+                format!("a state frame {problem}"),
+                vec![note(received.time, problem)],
+            ));
+        }
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{} state frames: reserved bits of system_flags, fault_flags and status_flags clear, \
+             no float32 value infinite or subnormal",
+            frames.len()
+        ),
+        Vec::new(),
+    ))
+}
+
+/// How long ROBO-28.1 watches a tool claim its address after its link
+/// comes up.
+const CLAIM_WATCH: Nanos = 6 * SECOND;
+
+/// The stream ROBO-28.1 watches: an actuator's state stream, or else the
+/// first sensor stream.
+fn tool_stream(pics: &Pics) -> Option<u64> {
+    if pics.has_role(Role::Actuator) {
+        return pics.robotics.state_stream.id();
+    }
+    pics.robotics
+        .sensor_streams
+        .iter()
+        .find_map(StaticStream::id)
+}
+
+/// The MAAP message a frame from the DUT carries, if it carries one.
+fn maap_message(received: &Received) -> Option<maap::Message> {
+    let (_, avtpdu) = robotics::avtpdu(&received.frame)?;
+    maap::Message::decode(avtpdu)
+}
+
+/// What ROBO-28.1 sees next from the tool.
+enum ToolFrame {
+    Maap(maap::Message),
+    Stream,
+}
+
+/// What ROBO-28.1 learned of the tool's claim.
+#[derive(Default)]
+struct Claim {
+    /// The first MAAP message after link-up, and when.
+    first: Option<(Nanos, maap::MessageType)>,
+    /// The range the tester defended.
+    defended: Option<maap::Message>,
+    /// The range the tool announced.
+    announced: Option<maap::Message>,
+    /// Its probes after the tester defended.
+    later_probes: u32,
+    /// Its stream frames into the announced range.
+    frames: u32,
+}
+
+impl Claim {
+    /// Judges one MAAP message from the tool: the failure, if it is one.
+    fn take_maap(&mut self, time: Nanos, message: &maap::Message) -> Option<String> {
+        if message.message_type == maap::MessageType::Defend {
+            return None;
+        }
+        let first = *self.first.get_or_insert((time, message.message_type));
+        if first.1 == maap::MessageType::Announce {
+            return Some(format!(
+                "sent MAAP_ANNOUNCE for {} first after link-up, without a MAAP_PROBE: it reuses \
+                 an address without acquiring it again",
+                message.requested_start
+            ));
+        }
+        let in_defended = self.defended.is_some_and(|defended| {
+            defended.overlaps(message.requested_start, message.requested_count)
+        });
+        match message.message_type {
+            maap::MessageType::Probe if in_defended => Some(format!(
+                "probed {} again after the tester defended it",
+                message.requested_start
+            )),
+            maap::MessageType::Probe => {
+                if self.defended.is_some() {
+                    self.later_probes += 1;
+                }
+                None
+            }
+            maap::MessageType::Announce if in_defended => Some(format!(
+                "announced {}, which the tester defended",
+                message.requested_start
+            )),
+            _ => {
+                self.announced = Some(*message);
+                None
+            }
+        }
+    }
+
+    /// Judges one stream frame to `destination`: the failure, if it is one.
+    fn take_stream(&mut self, destination: MacAddress) -> Option<String> {
+        if self
+            .defended
+            .is_some_and(|defended| defended.covers(destination))
+        {
+            return Some(format!(
+                "sent its stream to {destination}, in the range the tester defended"
+            ));
+        }
+        match self.announced {
+            None if robotics::is_maap_dynamic(destination) => Some(format!(
+                "sent its stream to the MAAP address {destination} before announcing it"
+            )),
+            None => Some(format!(
+                "sent its stream to {destination} after link-up, an address it did not acquire \
+                 with MAAP"
+            )),
+            Some(announced) if !announced.covers(destination) => Some(format!(
+                "sent its stream to {destination}, outside the {} it announced",
+                announced.requested_start
+            )),
+            Some(_) => {
+                self.frames += 1;
+                None
+            }
+        }
+    }
+}
+
+fn maap_after_link_up(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let Some(stream_id) = tool_stream(pics) else {
+        return Ok(Outcome::inconclusive(
+            "the PICS gives no stream ID for the tool's stream ([robotics] state_stream or \
+             sensor_streams)",
+            Vec::new(),
+        ));
+    };
+    let mut peer = GptpPeer::new(harness, 0);
+    let ready_by = harness.now() + MAAP_ACQUIRE + SECOND;
+    let mut streaming = false;
+    peer.run_until(harness, ready_by, &mut |event| {
+        if let PeerEvent::Other { received } = event
+            && stream_of(received) == Some(stream_id)
+        {
+            streaming = true;
+            return Control::Stop;
+        }
+        Control::Continue
+    })?;
+    if !streaming {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "saw no frame of stream {stream_id:016x} in {}, so the tool held no address to \
+                 keep across a link cycle",
+                duration_text(MAAP_ACQUIRE + SECOND)
+            ),
+            Vec::new(),
+        ));
+    }
+    peer.cycle_link(harness, 100 * MILLISECOND)?;
+    let up = harness.now();
+    let end = up + CLAIM_WATCH;
+    let tester = harness.mac(0);
+    let mut evidence = vec![note(up, "the link came up")];
+    let mut claim = Claim::default();
+    loop {
+        let mut next: Option<(Received, ToolFrame)> = None;
+        peer.run_until(harness, end, &mut |event| {
+            let PeerEvent::Other { received } = event else {
+                return Control::Continue;
+            };
+            if received.frame.source == tester {
+                return Control::Continue;
+            }
+            if let Some(message) = maap_message(received) {
+                next = Some(((*received).clone(), ToolFrame::Maap(message)));
+                return Control::Stop;
+            }
+            if stream_of(received) == Some(stream_id) {
+                next = Some(((*received).clone(), ToolFrame::Stream));
+                return Control::Stop;
+            }
+            Control::Continue
+        })?;
+        let Some((received, frame)) = next else {
+            break;
+        };
+        let failure = match frame {
+            ToolFrame::Maap(message) => {
+                let failure = claim.take_maap(received.time, &message);
+                if failure.is_none()
+                    && message.message_type == maap::MessageType::Probe
+                    && claim.defended.is_none()
+                {
+                    let defend = maap::Message {
+                        message_type: maap::MessageType::Defend,
+                        conflict_start: message.requested_start,
+                        conflict_count: message.requested_count,
+                        ..message
+                    };
+                    harness.send(0, &defend.frame(received.frame.source, tester))?;
+                    claim.defended = Some(message);
+                    evidence.push(note(
+                        received.time,
+                        format!(
+                            "the tool probed {}; the tester defended it",
+                            message.requested_start
+                        ),
+                    ));
+                } else if message.message_type == maap::MessageType::Announce {
+                    evidence.push(note(
+                        received.time,
+                        format!("the tool announced {}", message.requested_start),
+                    ));
+                }
+                failure
+            }
+            ToolFrame::Stream => claim.take_stream(received.frame.destination),
+        };
+        if let Some(failure) = failure {
+            evidence.push(note(received.time, failure.clone()));
+            return Ok(Outcome::fail(failure, evidence));
+        }
+    }
+    let Some(announced) = claim.announced else {
+        let seen = if claim.first.is_some() {
+            "probed, but announced no address"
+        } else {
+            "sent neither MAAP nor stream frames"
+        };
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the tool {seen} in {} after link-up",
+                duration_text(CLAIM_WATCH)
+            ),
+            evidence,
+        ));
+    };
+    if claim.frames == 0 {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the tool announced {} but sent no stream frame into it",
+                announced.requested_start
+            ),
+            evidence,
+        ));
+    }
+    Ok(Outcome::pass(
+        format!(
+            "probed first after link-up, gave way to the tester's MAAP_DEFEND with {} more \
+             probes, announced {} and sent {} stream frames into it",
+            claim.later_probes, announced.requested_start, claim.frames
+        ),
+        evidence,
+    ))
+}
+
+/// How long CORE-42.1 watches the stream with the clock steady.
+const STEADY_WATCH: Nanos = 500 * MILLISECOND;
+
+/// The step CORE-42.1 gives the tester's Working Clock.
+const CLOCK_STEP: Nanos = MILLISECOND;
+
+/// How long CORE-42.1 waits for the DUT to take the step.
+const STEP_WATCH: Nanos = 800 * MILLISECOND;
+
+/// How near the lead it had before the step a frame's lead comes once the
+/// DUT has taken the step.
+const STEP_TAKEN: Nanos = 100 * MICROSECOND;
+
+/// How long after its holdover begins a frame must leave to be judged as
+/// sent in holdover.
+const HOLDOVER_MARGIN: Nanos = 2 * MILLISECOND;
+
+/// Runs `peer` until `deadline`, giving each frame of stream `stream_id`
+/// with the Working Clock's time at its arrival, and keeping in
+/// `last_sync` when the tester's last Working Clock Sync left.
+fn clocked_frames(
+    peer: &mut TimePeer,
+    harness: &mut dyn Harness,
+    stream_id: u64,
+    deadline: Nanos,
+    last_sync: &mut Option<Nanos>,
+) -> Result<Vec<ClockedFrame>, HarnessError> {
+    let mut frames = Vec::new();
+    while harness.now() < deadline {
+        let slice_end = (harness.now() + 50 * MILLISECOND).min(deadline);
+        let mut slice = Vec::new();
+        peer.run_until(harness, slice_end, &mut |event| {
+            match event {
+                TimeEvent::Other { received, .. } => {
+                    if let Some((_, avtpdu)) = robotics::avtpdu(&received.frame)
+                        && let Ok((header, _)) = ControlHeader::decode(avtpdu)
+                        && header.stream_id == stream_id
+                    {
+                        slice.push(((*received).clone(), header));
+                    }
+                }
+                TimeEvent::WorkingClock(WorkingClockEvent::Sync { time, .. }) => {
+                    *last_sync = Some(*time);
+                }
+                _ => {}
+            }
+            Control::Continue
+        })?;
+        let Some(clock) = peer.working_clock() else {
+            break;
+        };
+        for (received, header) in slice {
+            if let Some(working_time) = clock.time(received.time) {
+                frames.push(ClockedFrame {
+                    received,
+                    header,
+                    working_time,
+                });
+            }
+        }
+    }
+    Ok(frames)
+}
+
+/// The outcome of a talker that leaves out the recommendation.
+fn warn(summary: impl Into<String>, evidence: Vec<Evidence>) -> Outcome {
+    Outcome::new(Verdict::Warn, summary, evidence)
+}
+
+fn uncertain_in_holdover(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let Some(stream_id) = talker_stream(pics) else {
+        return Ok(Outcome::inconclusive(
+            "the PICS names no stream the DUT sends",
+            Vec::new(),
+        ));
+    };
+    let log_interval = pics.gptp.working_clock_log_sync_interval;
+    let holdover_after =
+        Nanos::from(pics.gptp.working_clock_sync_receipt_timeout) * sync_interval(log_interval);
+    let loss_after = Nanos::from(pics.gptp.max_clock_holdover_ns);
+    if loss_after <= holdover_after + 2 * HOLDOVER_MARGIN {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "max_clock_holdover_ns ({}) leaves no time in holdover after the Sync receipt \
+                 timeout ({})",
+                duration_text(loss_after),
+                duration_text(holdover_after)
+            ),
+            Vec::new(),
+        ));
+    }
+    let mut peer = TimePeer::working_clock_grandmaster(harness, 0, log_interval);
+    peer.cycle_link(harness, 100 * MILLISECOND)?;
+    let mut last_sync = None;
+    let steady = harness.now() + settle(pics) + SECOND;
+    peer.run_until(harness, steady, &mut |_| Control::Continue)?;
+    let end = harness.now() + STEADY_WATCH;
+    let baseline = clocked_frames(&mut peer, harness, stream_id, end, &mut last_sync)?;
+    if baseline.len() < 5 {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "saw {} frames of stream {stream_id:016x} in {} with the Working Clock steady",
+                baseline.len(),
+                duration_text(STEADY_WATCH)
+            ),
+            Vec::new(),
+        ));
+    }
+    if baseline
+        .iter()
+        .all(|frame| frame.header.format == ControlFormat::Ntscf)
+    {
+        return Ok(Outcome::pass(
+            format!("stream {stream_id:016x} is NTSCF: it carries no timestamp, so no tu is due"),
+            Vec::new(),
+        ));
+    }
+    if let Some(frame) = baseline.iter().find(|frame| !frame.header.timestamp_valid) {
+        return Ok(Outcome::inconclusive(
+            "a frame has tv clear, so its timestamp cannot be judged",
+            vec![note(frame.received.time, "tv clear")],
+        ));
+    }
+    if let Some(frame) = baseline
+        .iter()
+        .find(|frame| frame.header.timestamp_uncertain)
+    {
+        return Ok(Outcome::inconclusive(
+            "the DUT sets tu with its Working Clock locked and steady, so a change cannot be seen",
+            vec![note(frame.received.time, "tu set while steady")],
+        ));
+    }
+    let leads: Vec<Nanos> = baseline.iter().map(lead).collect();
+    let low = leads.iter().copied().min().unwrap_or(0);
+    let high = leads.iter().copied().max().unwrap_or(0);
+    if high - low > STEP_TAKEN {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the timestamps' lead over the Working Clock varies by {}, too much to see a \
+                 {} step",
+                duration_text(high - low),
+                duration_text(CLOCK_STEP)
+            ),
+            Vec::new(),
+        ));
+    }
+    let steady_lead = leads.iter().sum::<Nanos>() / leads.len() as Nanos;
+    let mut evidence = vec![note(
+        harness.now(),
+        format!(
+            "{} frames with tu clear while steady, timestamps {} ahead",
+            baseline.len(),
+            duration_text(steady_lead)
+        ),
+    )];
+
+    let Some(last) = last_sync else {
+        return Ok(Outcome::inconclusive(
+            "the tester sent no Working Clock Sync",
+            evidence,
+        ));
+    };
+    let hold_end = last + (holdover_after + loss_after) / 2;
+    if let Some(clock) = peer.working_clock() {
+        clock.faults.hold_syncs_until = Some(hold_end);
+    }
+    let held = clocked_frames(&mut peer, harness, stream_id, hold_end, &mut last_sync)?;
+    let in_holdover: Vec<&ClockedFrame> = held
+        .iter()
+        .filter(|frame| frame.received.time >= last + holdover_after + HOLDOVER_MARGIN)
+        .collect();
+    if in_holdover.is_empty() {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "saw no frame from {} to {} after the last Sync, while the DUT holds over",
+                duration_text(holdover_after + HOLDOVER_MARGIN),
+                duration_text(hold_end - last)
+            ),
+            evidence,
+        ));
+    }
+    if let Some(frame) = in_holdover
+        .iter()
+        .find(|frame| !frame.header.timestamp_uncertain)
+    {
+        let since = duration_text(frame.received.time - last);
+        evidence.push(note(
+            frame.received.time,
+            format!("tu clear {since} after the last Sync"),
+        ));
+        return Ok(warn(
+            format!("a frame {since} after the last Sync, with the DUT in holdover, has tu clear"),
+            evidence,
+        ));
+    }
+    evidence.push(note(
+        hold_end,
+        format!("{} frames in holdover, all with tu set", in_holdover.len()),
+    ));
+
+    let relocked = harness.now() + SECOND;
+    peer.run_until(harness, relocked, &mut |_| Control::Continue)?;
+    let stepped = harness.now();
+    if let Some(clock) = peer.working_clock() {
+        clock.step(stepped, CLOCK_STEP);
+    }
+    evidence.push(note(
+        stepped,
+        format!("the Working Clock stepped {}", duration_text(CLOCK_STEP)),
+    ));
+    let after = clocked_frames(
+        &mut peer,
+        harness,
+        stream_id,
+        stepped + STEP_WATCH,
+        &mut last_sync,
+    )?;
+    let Some(taken) = after
+        .iter()
+        .find(|frame| (lead(frame) - steady_lead).abs() <= STEP_TAKEN)
+    else {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the DUT's timestamps did not take the step within {}",
+                duration_text(STEP_WATCH)
+            ),
+            evidence,
+        ));
+    };
+    let since = duration_text(taken.received.time - stepped);
+    if !taken.header.timestamp_uncertain {
+        evidence.push(note(taken.received.time, "tu clear"));
+        return Ok(warn(
+            format!(
+                "the first frame after the DUT took the Working Clock's step, {since} after it, \
+                 has tu clear"
+            ),
+            evidence,
+        ));
+    }
+    evidence.push(note(
+        taken.received.time,
+        format!("took the step {since} after it, with tu set"),
+    ));
+    Ok(Outcome::pass(
+        "tu clear while the Working Clock is steady, set in holdover and on taking a step of it",
+        evidence,
+    ))
 }

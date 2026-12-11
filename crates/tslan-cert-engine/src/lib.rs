@@ -24,6 +24,8 @@
 //!   supervisor, for testing an actuator.
 //! - [`robotics_atdecc`]: the robotics tests' reads of the DUT's entity
 //!   model, sensor model included.
+//! - [`restart`]: restarting the DUT as its PICS says, with REBOOT or by
+//!   the operator.
 
 pub mod atdecc;
 #[cfg(target_os = "linux")]
@@ -48,6 +50,7 @@ pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod port;
 pub mod record;
+pub mod restart;
 pub mod robotics;
 pub mod robotics_atdecc;
 pub mod robotics_peer;

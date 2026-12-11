@@ -16,13 +16,16 @@ use ::atdecc::{
     VendorUniquePdu,
 };
 use tslan_cert_engine::pics::{Pics, ProfileClaim, Restart, Role, SrClass, StreamPortPics};
+use tslan_cert_engine::playback::AudioRecording;
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::srp::{AAF_HEADER_LEN, AafLayout, aaf_format, aaf_pdu, class_intervals};
 use tslan_cert_engine::voice::{
     Capabilities, ChannelEntry, Event, PLAYOUT_DELAY_CONTROL_TYPE, PROTOCOL_ID, State, Status,
-    VoiceCommand, VoiceControls, VoiceMessage, capability, channel_kind, state,
+    VoiceCommand, VoiceControls, VoiceMessage, capability, channel_kind, event_type, state,
 };
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos};
+use tslan_cert_engine::{
+    Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, OperatorTask, SECOND, Verdict,
+};
 
 use crate::atdecc::ETHERTYPE;
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
@@ -64,10 +67,29 @@ pub enum VoiceFault {
     VoiceByteOnEveryChannel,
     /// Writes the voice activity byte at a `bit_depth` of 24 too.
     VoiceByteAt24,
-    /// Keeps sending sound in the capture stream when its gate is closed.
+    /// Sends sound in the capture stream again 30 ms after its gate
+    /// closes, with the gate still closed.
     GateNotSilent,
     /// Keeps its gates across a restart.
     GateSurvivesRestart,
+    /// Writes a voice activity byte of 0x04 while no one speaks.
+    ByteInSilence,
+    /// Sets the reserved MIX bit in its capabilities.
+    ReservedBitSet,
+    /// Keeps its own sound at full level with DUCK_LOCAL set.
+    IgnoresDuckLocal,
+    /// Answers SET_VOICE_STATE with the state it had before the command.
+    StaleStateResponse,
+    /// Closes its capture gate 20 ms after SET_VOICE_STATE.
+    SlowGate,
+    /// Numbers its events two apart.
+    EventSequenceSkips,
+    /// Sends each event 30 ms after it detects it.
+    LateEvents,
+    /// Forgets its control settings when it restarts.
+    SettingsLostOnRestart,
+    /// As an assistant, acts on a repeated event again.
+    ActsOnRepeatedEvent,
 }
 
 impl VoiceFault {
@@ -89,6 +111,15 @@ impl VoiceFault {
         Self::VoiceByteAt24,
         Self::GateNotSilent,
         Self::GateSurvivesRestart,
+        Self::ByteInSilence,
+        Self::ReservedBitSet,
+        Self::IgnoresDuckLocal,
+        Self::StaleStateResponse,
+        Self::SlowGate,
+        Self::EventSequenceSkips,
+        Self::LateEvents,
+        Self::SettingsLostOnRestart,
+        Self::ActsOnRepeatedEvent,
     ];
 }
 
@@ -112,6 +143,15 @@ impl FaultKind for VoiceFault {
             Self::VoiceByteAt24 => "voice-byte-at-24-bits",
             Self::GateNotSilent => "capture-gate-not-silent",
             Self::GateSurvivesRestart => "gate-survives-restart",
+            Self::ByteInSilence => "voice-byte-in-silence",
+            Self::ReservedBitSet => "voice-reserved-bits-set",
+            Self::IgnoresDuckLocal => "ignores-duck-local",
+            Self::StaleStateResponse => "stale-voice-state-response",
+            Self::SlowGate => "slow-voice-gate",
+            Self::EventSequenceSkips => "voice-event-sequence-skips",
+            Self::LateEvents => "late-voice-events",
+            Self::SettingsLostOnRestart => "voice-settings-lost-on-restart",
+            Self::ActsOnRepeatedEvent => "acts-on-repeated-event",
         }
     }
 
@@ -131,6 +171,15 @@ impl FaultKind for VoiceFault {
             Self::VoiceByteOnEveryChannel => "VA-07",
             Self::VoiceByteAt24 => "VA-08",
             Self::GateNotSilent | Self::GateSurvivesRestart => "VA-11",
+            Self::ByteInSilence => "VA-19",
+            Self::ReservedBitSet => "VA-20",
+            Self::IgnoresDuckLocal => "VA-21",
+            Self::StaleStateResponse => "VA-22",
+            Self::SlowGate => "VA-23",
+            Self::EventSequenceSkips => "VA-24",
+            Self::LateEvents => "VA-25",
+            Self::SettingsLostOnRestart => "VA-26",
+            Self::ActsOnRepeatedEvent => "VA-27",
         }
     }
 
@@ -151,14 +200,25 @@ impl FaultKind for VoiceFault {
             Self::NoWideCapture => "offers 8 capture channels at a bit_depth of 24 but not of 32",
             Self::VoiceByteOnEveryChannel => "writes the voice activity byte into every channel",
             Self::VoiceByteAt24 => "writes the voice activity byte at a bit_depth of 24",
-            Self::GateNotSilent => "keeps sending sound with its capture gate closed",
+            Self::GateNotSilent => "sends sound again 30 ms after its capture gate closes",
             Self::GateSurvivesRestart => "keeps its gates across a restart",
+            Self::ByteInSilence => "writes a voice activity byte of 0x04 while no one speaks",
+            Self::ReservedBitSet => "sets the reserved MIX bit in its capabilities",
+            Self::IgnoresDuckLocal => "keeps its own sound at full level with DUCK_LOCAL set",
+            Self::StaleStateResponse => "answers SET_VOICE_STATE with the state it had before",
+            Self::SlowGate => "closes its capture gate 20 ms after SET_VOICE_STATE",
+            Self::EventSequenceSkips => "numbers its voice events two apart",
+            Self::LateEvents => "sends each voice event 30 ms after it detects it",
+            Self::SettingsLostOnRestart => "forgets its control settings when it restarts",
+            Self::ActsOnRepeatedEvent => "as an assistant, acts on a repeated event again",
         }
     }
 
     fn pics(&self) -> Pics {
         match self {
-            Self::NoRegistration | Self::FastStatusPolling => assistant_pics(),
+            Self::NoRegistration | Self::FastStatusPolling | Self::ActsOnRepeatedEvent => {
+                assistant_pics()
+            }
             Self::SixChannelPlayback => {
                 let mut pics = voice_endpoint_pics();
                 if let Some(playback) = pics.streams.inputs.get_mut(usize::from(PLAYBACK_INPUT)) {
@@ -167,6 +227,13 @@ impl FaultKind for VoiceFault {
                 pics
             }
             _ => voice_endpoint_pics(),
+        }
+    }
+
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::SlowGate | Self::LateEvents => Verdict::Warn,
+            _ => Verdict::Fail,
         }
     }
 }
@@ -200,6 +267,9 @@ pub fn voice_endpoint_pics() -> Pics {
     pics.streams.inputs = vec![port];
     pics.voice.capture_output = CAPTURE_OUTPUT;
     pics.voice.playout_delay_control = Some(PLAYOUT_DELAY_CONTROL);
+    pics.voice.event_trigger = Some("say the wake word".to_owned());
+    pics.voice.mute_control = Some(MUTE_CONTROL);
+    pics.voice.local_sound = Some("start a timer of 1 s, whose alarm rings".to_owned());
     pics
 }
 
@@ -235,6 +305,31 @@ const STREAM_OUTPUTS: u16 = 2;
 
 /// The playout delay CONTROL's index.
 const PLAYOUT_DELAY_CONTROL: u16 = 6;
+
+/// The ducking level CONTROL's index, and the microphone mute's.
+const DUCK_CONTROL: u16 = 5;
+const MUTE_CONTROL: u16 = 7;
+
+/// How long the simulated operator takes to act, and to answer.
+const OPERATOR_ACTS: Nanos = SECOND;
+
+/// How long the operator's wake word lasts.
+const WAKE_WORD_SPAN: Nanos = 600 * MILLISECOND;
+
+/// How long after an event it sends it again, and how late it sends
+/// events with the late fault.
+const EVENT_REPEAT: Nanos = 20 * MILLISECOND;
+const LATE_EVENT: Nanos = 30 * MILLISECOND;
+
+/// How late the slow-gate fault closes the capture gate, and how soon
+/// the gate-not-silent fault lets sound through again: after VA-23.1
+/// stops judging the gate, and before VA-11.1 starts.
+const SLOW_GATE: Nanos = 20 * MILLISECOND;
+const GATE_LEAKS: Nanos = 30 * MILLISECOND;
+
+/// How long a grandmaster's time it heard in a Follow_Up holds without
+/// another.
+const FOLLOW_HOLDS: Nanos = 3 * SECOND;
 
 /// How long it takes to answer a voice command, and how long with the
 /// slow fault.
@@ -308,7 +403,8 @@ impl VoiceControl {
     }
 }
 
-/// The controls of §5, in index order, as the voice fault leaves them.
+/// The controls of §5 and a microphone mute, in index order, as the
+/// voice fault leaves them.
 fn controls(fault: Option<VoiceFault>) -> Vec<VoiceControl> {
     let gain = |name, minimum, maximum, default, signal_type, signal_index| VoiceControl {
         name,
@@ -391,6 +487,11 @@ fn controls(fault: Option<VoiceFault>) -> Vec<VoiceControl> {
             signal_type: DescriptorType::STREAM_INPUT,
             signal_index: PLAYBACK_INPUT,
         },
+        VoiceControl {
+            default: 0,
+            current: 0,
+            ..enable("Microphone mute", ::atdecc::control::ControlType::MUTE.0)
+        },
     ]
 }
 
@@ -410,6 +511,28 @@ pub(crate) struct VoiceUnit {
     changed_controls: Vec<u16>,
     /// The DUT's restarts it has seen, to drop its state after each.
     seen_restarts: u16,
+    /// Its latest event, which VOICE_EVENT returns.
+    latest_event: Event,
+    /// When the operator's wake word ends, once asked to cause an event.
+    wake_word_at: Option<Nanos>,
+    /// When its own sound starts, once the operator is asked to play it.
+    local_sound_at: Option<Nanos>,
+    /// Whether its own sound plays.
+    local_playing: bool,
+    /// The gain of its own sound from each time on, 1 at full level.
+    local_gains: Vec<(Nanos, f64)>,
+    /// When the slow-gate fault applies the capture gate.
+    gate_at: Option<Nanos>,
+    /// When the gate-not-silent fault lets sound through the closed gate.
+    leak_at: Option<Nanos>,
+    /// The voice question the operator was asked last, and when.
+    question: Option<(Nanos, OperatorTask)>,
+    /// The neighbor's last domain 0 Sync: its sequence ID, and its
+    /// arrival on the DUT's clock.
+    sync: Option<(u16, Nanos)>,
+    /// The grandmaster's time it follows: a Sync's arrival on its clock,
+    /// the grandmaster's time then, and until when that holds.
+    followed: Option<(Nanos, Nanos, Nanos)>,
 }
 
 impl VoiceUnit {
@@ -425,6 +548,16 @@ impl VoiceUnit {
             controls: controls(fault),
             changed_controls: Vec::new(),
             seen_restarts: 0,
+            latest_event: Event::default(),
+            wake_word_at: None,
+            local_sound_at: None,
+            local_playing: false,
+            local_gains: Vec::new(),
+            gate_at: None,
+            leak_at: None,
+            question: None,
+            sync: None,
+            followed: None,
         })
     }
 
@@ -454,17 +587,22 @@ impl VoiceUnit {
             capture_delay_ns += 1_000 * self.capability_reads;
         }
         self.capability_reads = self.capability_reads.saturating_add(1);
+        let mut flags = capability::AUX
+            | capability::DOUBLE_TALK
+            | capability::SPEECH_PROBABILITY
+            | capability::AEC
+            | capability::NOISE_SUPPRESSION
+            | capability::WAKE_WORD
+            | capability::INDICATOR
+            | capability::PLAYED_COPY
+            | capability::LOCAL_PLAYBACK;
+        if self.fault == Some(VoiceFault::ReservedBitSet) {
+            flags |= capability::MIX;
+        }
         Capabilities {
             protocol_version: 1,
             channel_count: channels.len() as u8,
-            flags: capability::AUX
-                | capability::DOUBLE_TALK
-                | capability::SPEECH_PROBABILITY
-                | capability::AEC
-                | capability::NOISE_SUPPRESSION
-                | capability::WAKE_WORD
-                | capability::INDICATOR
-                | capability::PLAYED_COPY,
+            flags,
             stream_input_index: PLAYBACK_INPUT,
             played_copy_offset: PLAYED_COPY_OFFSET,
             capture_delay_ns,
@@ -482,13 +620,66 @@ impl VoiceUnit {
     }
 
     fn status(&self) -> Status {
+        let mut state_flags = self.state.state_flags;
+        if self.local_playing {
+            state_flags |= state::LOCAL_PLAYING;
+        }
+        if self.muted() {
+            state_flags |= state::MIC_MUTED;
+        }
         Status {
-            state_flags: self.state.state_flags,
+            state_flags,
             indicator: self.state.indicator,
             erle_db: 24,
-            last_event_sequence: 0,
+            last_event_sequence: self.latest_event.event_sequence,
             playout_adjust_us: 0,
         }
+    }
+
+    /// Whether its microphone mute is on.
+    fn muted(&self) -> bool {
+        self.controls
+            .get(usize::from(MUTE_CONTROL))
+            .is_some_and(|control| control.current != 0)
+    }
+
+    /// The gain its own sound plays at in its state now: lowered by the
+    /// ducking level with DUCK_LOCAL, unless the fault ignores it.
+    fn local_gain(&self) -> f64 {
+        if self.state.state_flags & state::DUCK_LOCAL == 0
+            || self.fault == Some(VoiceFault::IgnoresDuckLocal)
+        {
+            return 1.0;
+        }
+        let tenths = self
+            .controls
+            .get(usize::from(DUCK_CONTROL))
+            .map_or(0, |control| control.current);
+        10f64.powf(tenths as f64 / 200.0)
+    }
+
+    /// Makes its own sound follow a new state at `now`: stopped for good
+    /// by STOP_LOCAL, else at the gain the state gives.
+    fn follow_local_state(&mut self, now: Nanos) {
+        if !self.local_playing {
+            return;
+        }
+        if self.state.state_flags & state::STOP_LOCAL != 0 {
+            self.local_playing = false;
+            self.local_gains.push((now, 0.0));
+        } else {
+            let gain = self.local_gain();
+            self.local_gains.push((now, gain));
+        }
+    }
+
+    /// The gain of its own sound at `time`: 0 before it starts.
+    fn local_gain_at(&self, time: Nanos) -> f64 {
+        self.local_gains
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= time)
+            .map_or(0.0, |(_, gain)| *gain)
     }
 
     fn next_unsolicited_sequence(&mut self) -> u16 {
@@ -568,7 +759,7 @@ impl FaultyDut {
     /// Answers a voice protocol command.
     pub(crate) fn handle_voice_command(
         &mut self,
-        _now: Nanos,
+        now: Nanos,
         frame: &Frame,
         out: &mut Vec<Emission>,
     ) {
@@ -623,13 +814,20 @@ impl FaultyDut {
                         if requested.state_flags & !state::SETTABLE == 0
                             && requested.indicator <= tslan_cert_engine::voice::INDICATOR_MAX =>
                     {
-                        let changed = requested != unit.state;
+                        let before = unit.state;
+                        let changed = requested != before;
                         unit.state = requested;
-                        (AemStatus::SUCCESS, requested.encode(), changed)
+                        unit.follow_local_state(now);
+                        let answered = if unit.fault == Some(VoiceFault::StaleStateResponse) {
+                            before
+                        } else {
+                            requested
+                        };
+                        (AemStatus::SUCCESS, answered.encode(), changed)
                     }
                     _ => (AemStatus::BAD_ARGUMENTS, message.data.to_vec(), false),
                 },
-                _ => (AemStatus::SUCCESS, Event::default().encode(), false),
+                _ => (AemStatus::SUCCESS, unit.latest_event.encode(), false),
             }
         };
         let reply = VoiceMessage {
@@ -640,7 +838,20 @@ impl FaultyDut {
         };
         self.emit_voice(frame.source, response_header(status), reply, out);
         if state_changed {
-            self.apply_capture_gate();
+            let slow = self
+                .voice
+                .as_mut()
+                .filter(|unit| unit.fault == Some(VoiceFault::SlowGate));
+            match slow {
+                Some(unit) => unit.gate_at = Some(now + SLOW_GATE),
+                None => self.apply_capture_gate(),
+            }
+            if let Some(unit) = self.voice.as_mut()
+                && unit.fault == Some(VoiceFault::GateNotSilent)
+            {
+                let gated = unit.state.state_flags & state::GATE_CAPTURE != 0;
+                unit.leak_at = gated.then_some(now + GATE_LEAKS);
+            }
             self.notify_voice_status(out);
         }
     }
@@ -748,6 +959,7 @@ impl FaultyDut {
     ) {
         self.handle_assistant_frame(now, frame, out);
         self.follow_restart();
+        self.follow_voice_time(now, frame);
         let entity = self.entity_id();
         let Some(unit) = self.voice.as_mut() else {
             return;
@@ -771,9 +983,10 @@ impl FaultyDut {
                 _ => {}
             }
         }
-        let changed = std::mem::take(&mut unit.changed_controls);
+        let mut changed = std::mem::take(&mut unit.changed_controls);
+        let mute_changed = changed.contains(&MUTE_CONTROL);
         if unit.fault == Some(VoiceFault::SilentControls) {
-            return;
+            changed.clear();
         }
         let mut notifications = Vec::new();
         for index in changed {
@@ -806,6 +1019,163 @@ impl FaultyDut {
                 self.emit(mac, ETHERTYPE, bytes, VOICE_TURNAROUND, None, out);
             }
         }
+        if mute_changed {
+            let muted = self.voice.as_ref().is_some_and(VoiceUnit::muted);
+            let detected = if muted {
+                event_type::MIC_MUTED
+            } else {
+                event_type::MIC_UNMUTED
+            };
+            self.raise_voice_event(now, detected, 0, out);
+        }
+    }
+
+    /// Follows the grandmaster's time in the neighbor's domain 0 Sync and
+    /// Follow_Up, to stamp its events with.
+    fn follow_voice_time(&mut self, now: Nanos, frame: &Frame) {
+        if frame.ethertype != crate::gptp::ETHERTYPE {
+            return;
+        }
+        let arrival = self.local(now);
+        let Some(unit) = self.voice.as_mut() else {
+            return;
+        };
+        let Ok(message) = ::gptp::Message::decode(&frame.payload) else {
+            return;
+        };
+        if message.header.major_sdo_id != 1 || message.header.domain != 0 {
+            return;
+        }
+        match message.body {
+            ::gptp::message::Body::Sync { .. } if message.header.flags.two_step() => {
+                unit.sync = Some((message.header.sequence_id, arrival));
+            }
+            ::gptp::message::Body::FollowUp { precise_origin } => {
+                if let Some((sequence, sync_arrival)) = unit.sync
+                    && sequence == message.header.sequence_id
+                {
+                    let time = precise_origin.nanos()
+                        + ::gptp::link::correction_nanos(message.header.correction);
+                    unit.followed = Some((sync_arrival, time, now + FOLLOW_HOLDS));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The time it stamps its events with at `now`: the grandmaster's it
+    /// follows, or its own clock while it follows none, as when it is the
+    /// grandmaster itself.
+    fn voice_time(&self, now: Nanos) -> Nanos {
+        let local = self.local(now);
+        match self.voice.as_ref().and_then(|unit| unit.followed) {
+            Some((arrival, time, holds)) if now < holds => time + (local - arrival),
+            _ => local,
+        }
+    }
+
+    /// Detects an event at `now`: numbers it one more than the latest,
+    /// stamps it, and sends it to every registered controller, then again
+    /// with the same number (§4.6).
+    fn raise_voice_event(
+        &mut self,
+        now: Nanos,
+        detected: u8,
+        span: Nanos,
+        out: &mut Vec<Emission>,
+    ) {
+        let time = self.voice_time(now);
+        let entity = self.entity_id();
+        let Some(unit) = self.voice.as_mut() else {
+            return;
+        };
+        let mut sequence = Event::next_sequence(unit.latest_event.event_sequence);
+        if unit.fault == Some(VoiceFault::EventSequenceSkips) {
+            sequence = Event::next_sequence(sequence);
+        }
+        let event = Event {
+            event_sequence: sequence,
+            event_type: detected,
+            event_detail: 0,
+            event_time: u64::try_from(time).unwrap_or(0),
+            event_span_ns: u32::try_from(span).unwrap_or(0),
+        };
+        unit.latest_event = event;
+        let delay = if unit.fault == Some(VoiceFault::LateEvents) {
+            LATE_EVENT
+        } else {
+            VOICE_TURNAROUND
+        };
+        let mut sends = Vec::new();
+        for (controller, mac) in unit.registered.clone() {
+            for repeat in [0, EVENT_REPEAT] {
+                let header = AecpHeader {
+                    message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
+                    status: AemStatus::SUCCESS.0,
+                    target_entity_id: entity,
+                    controller_entity_id: controller,
+                    sequence_id: unit.next_unsolicited_sequence(),
+                };
+                sends.push((mac, header, delay + repeat));
+            }
+        }
+        let data = event.encode();
+        for (mac, header, at) in sends {
+            let message = VoiceMessage {
+                unsolicited: true,
+                command: VoiceCommand::VOICE_EVENT,
+                stream_output_index: CAPTURE_OUTPUT,
+                data: &data,
+            };
+            let bytes = message.encode(&header);
+            if !bytes.is_empty() {
+                self.emit(mac, ETHERTYPE, bytes, at, None, out);
+            }
+        }
+        self.notify_voice_status(out);
+    }
+
+    /// When the voice unit next has something to do.
+    fn voice_unit_poll_timeout(&self) -> Option<Nanos> {
+        let unit = self.voice.as_ref()?;
+        [
+            unit.wake_word_at,
+            unit.local_sound_at,
+            unit.gate_at,
+            unit.leak_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Does what the voice unit has due: the gate faults' timers, the own
+    /// sound and the wake word the operator was asked for.
+    fn handle_voice_unit_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+        let due = |at: &mut Option<Nanos>| at.take_if(|at| *at <= now).is_some();
+        let Some(unit) = self.voice.as_mut() else {
+            return;
+        };
+        let gate = due(&mut unit.gate_at);
+        let leak = due(&mut unit.leak_at);
+        let local_sound = due(&mut unit.local_sound_at);
+        let wake_word = due(&mut unit.wake_word_at);
+        if local_sound {
+            unit.local_playing = true;
+            unit.follow_local_state(now);
+        }
+        if gate {
+            self.apply_capture_gate();
+        }
+        if leak {
+            self.leak_capture_gate();
+        }
+        if local_sound {
+            self.notify_voice_status(out);
+        }
+        if wake_word {
+            self.raise_voice_event(now, event_type::WAKE_WORD, WAKE_WORD_SPAN, out);
+        }
     }
 }
 
@@ -824,6 +1194,13 @@ const CONTACT_AFTER: Nanos = 50 * MILLISECOND;
 const POLL_EVERY: Nanos = 2 * tslan_cert_engine::SECOND;
 const FAST_POLL_EVERY: Nanos = 300 * MILLISECOND;
 
+/// How long the simulated assistant listens after a wake word.
+const LISTENING_FOR: Nanos = 500 * MILLISECOND;
+
+/// The indicator states it sets: idle, and listening.
+const INDICATOR_IDLE: u8 = 0;
+const INDICATOR_LISTENING: u8 = 1;
+
 /// A voice endpoint the simulated assistant serves.
 #[derive(Debug, Clone)]
 struct Served {
@@ -832,12 +1209,20 @@ struct Served {
     /// When it next sends the endpoint GET_VOICE_STATUS, once it has its
     /// capabilities.
     next_poll: Option<Nanos>,
+    /// The `event_sequence` of the endpoint's last event it took, 0 before
+    /// the first.
+    last_event: u16,
+    /// When it sets the endpoint's indicator back to idle after a wake
+    /// word.
+    idle_at: Option<Nanos>,
 }
 
 /// The DUT's assistant side: an ATDECC controller that serves every
 /// voice endpoint it finds in ADP. It reads the endpoint's capabilities,
 /// registers for its unsolicited notifications, and polls its status
-/// every 2 s for `erle_db`.
+/// every 2 s for `erle_db`. On a WAKE_WORD event it sets the endpoint's
+/// indicator to listening, and back to idle 500 ms later; it drops a
+/// repeated event (§4.6).
 pub(crate) struct Assistant {
     fault: Option<VoiceFault>,
     served: Vec<Served>,
@@ -864,11 +1249,13 @@ impl Assistant {
 }
 
 impl FaultyDut {
-    /// Sends a voice command for STREAM_OUTPUT 0 to an endpoint.
+    /// Sends a voice command for STREAM_OUTPUT 0 to an endpoint, with
+    /// `data` after the common fields.
     fn send_assistant_command(
         &mut self,
         endpoint: (EntityId, MacAddress),
         command: VoiceCommand,
+        data: &[u8],
         delay: Nanos,
         out: &mut Vec<Emission>,
     ) {
@@ -889,7 +1276,7 @@ impl FaultyDut {
             unsolicited: false,
             command,
             stream_output_index: 0,
-            data: &[],
+            data,
         };
         let bytes = message.encode(&header);
         if !bytes.is_empty() {
@@ -952,10 +1339,13 @@ impl FaultyDut {
                         entity: adpdu.entity_id,
                         mac: frame.source,
                         next_poll: None,
+                        last_event: 0,
+                        idle_at: None,
                     });
                     self.send_assistant_command(
                         (adpdu.entity_id, frame.source),
                         VoiceCommand::GET_VOICE_CAPABILITIES,
+                        &[],
                         CONTACT_AFTER,
                         out,
                     );
@@ -975,6 +1365,16 @@ impl FaultyDut {
         if pdu.header.message_type != AecpMessageType::VENDOR_UNIQUE_RESPONSE
             || pdu.header.controller_entity_id != entity
         {
+            return;
+        }
+        if let Ok(message) = VoiceMessage::decode(pdu.protocol_id, pdu.payload)
+            && message.unsolicited
+        {
+            if message.command == VoiceCommand::VOICE_EVENT
+                && let Ok(event) = Event::decode(message.data)
+            {
+                self.take_endpoint_event(now, pdu.header.target_entity_id, event, out);
+            }
             return;
         }
         let Some(assistant) = self.assistant.as_mut() else {
@@ -1015,16 +1415,25 @@ impl FaultyDut {
         }
     }
 
+    /// When the assistant or the voice unit next has something to do.
     pub(crate) fn assistant_poll_timeout(&self) -> Option<Nanos> {
-        let assistant = self.assistant.as_ref()?;
-        assistant
-            .served
-            .iter()
-            .filter_map(|served| served.next_poll)
+        let assistant = self.assistant.as_ref().and_then(|assistant| {
+            assistant
+                .served
+                .iter()
+                .flat_map(|served| [served.next_poll, served.idle_at])
+                .flatten()
+                .min()
+        });
+        [assistant, self.voice_unit_poll_timeout()]
+            .into_iter()
+            .flatten()
             .min()
     }
 
+    /// Does what the assistant and the voice unit have due.
     pub(crate) fn handle_assistant_timeout(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+        self.handle_voice_unit_timeout(now, out);
         let Some(assistant) = self.assistant.as_mut() else {
             return;
         };
@@ -1042,23 +1451,88 @@ impl FaultyDut {
                 due.push((served.entity, served.mac));
             }
         }
+        let mut idle = Vec::new();
+        for served in &mut assistant.served {
+            if served.idle_at.take_if(|at| *at <= now).is_some() {
+                idle.push((served.entity, served.mac));
+            }
+        }
         for endpoint in due {
             self.send_assistant_command(
                 endpoint,
                 VoiceCommand::GET_VOICE_STATUS,
+                &[],
                 VOICE_TURNAROUND,
                 out,
             );
         }
+        for endpoint in idle {
+            let state = State {
+                state_flags: 0,
+                indicator: INDICATOR_IDLE,
+            };
+            self.send_assistant_command(
+                endpoint,
+                VoiceCommand::SET_VOICE_STATE,
+                &state.encode(),
+                VOICE_TURNAROUND,
+                out,
+            );
+        }
+    }
+
+    /// Takes an event an endpoint it serves sent: drops a repeat, and
+    /// answers a new WAKE_WORD by setting the endpoint's indicator to
+    /// listening.
+    fn take_endpoint_event(
+        &mut self,
+        now: Nanos,
+        endpoint: EntityId,
+        event: Event,
+        out: &mut Vec<Emission>,
+    ) {
+        let Some(assistant) = self.assistant.as_mut() else {
+            return;
+        };
+        let drops_repeats = assistant.fault != Some(VoiceFault::ActsOnRepeatedEvent);
+        let Some(served) = assistant
+            .served
+            .iter_mut()
+            .find(|served| served.entity == endpoint)
+        else {
+            return;
+        };
+        if drops_repeats && event.event_sequence == served.last_event {
+            return;
+        }
+        served.last_event = event.event_sequence;
+        if event.event_type != event_type::WAKE_WORD {
+            return;
+        }
+        served.idle_at = Some(now + LISTENING_FOR);
+        let target = (served.entity, served.mac);
+        let state = State {
+            state_flags: 0,
+            indicator: INDICATOR_LISTENING,
+        };
+        self.send_assistant_command(
+            target,
+            VoiceCommand::SET_VOICE_STATE,
+            &state.encode(),
+            VOICE_TURNAROUND,
+            out,
+        );
     }
 }
 
 // ---------------------------------------------------------------------
 // The capture stream
 
-/// How many sample frames each burst of speech, and each pause between
-/// them, lasts in the capture stream: 100 ms.
-const SPEECH_FRAMES: u64 = 4_800;
+/// How many sample frames each burst of speech lasts in the capture
+/// stream, 500 ms, and each pause between them, 1.5 s: long enough for
+/// the voice activity byte to fall to zero (§3).
+const SPEECH_FRAMES: u64 = 24_000;
+const PAUSE_FRAMES: u64 = 72_000;
 
 /// The speech probability the voice activity byte gives during speech.
 const SPEECH_PROBABILITY: u32 = 40;
@@ -1112,10 +1586,10 @@ impl CapturePayload {
 
     /// The sample of `channel`, counting from 0, in sample frame `number`.
     fn sample(&self, number: u64, channel: u16) -> u32 {
-        if self.gated && self.fault != Some(VoiceFault::GateNotSilent) {
+        if self.gated {
             return 0;
         }
-        let speaking = (number / SPEECH_FRAMES).is_multiple_of(2);
+        let speaking = number % (SPEECH_FRAMES + PAUSE_FRAMES) < SPEECH_FRAMES;
         let audio: u32 = match (channel, speaking) {
             (0, true) => 0x0012_3456,
             (0, false) => 0x0000_0040,
@@ -1123,6 +1597,8 @@ impl CapturePayload {
         };
         let byte = if speaking {
             (SPEECH_PROBABILITY << 2) | 0x01
+        } else if self.fault == Some(VoiceFault::ByteInSilence) {
+            0x04
         } else {
             0
         };
@@ -1311,8 +1787,24 @@ impl FaultyDut {
         }
     }
 
+    /// Sends sound in the capture stream with its gate closed, as the
+    /// gate-not-silent fault does.
+    fn leak_capture_gate(&mut self) {
+        let Some(unit) = self.voice.as_ref() else {
+            return;
+        };
+        let fault = unit.fault;
+        let index = usize::from(self.pics.voice.capture_output);
+        if let Some(output) = self.srp.outputs.get_mut(index) {
+            let format = output.payload.format();
+            output.payload = Box::new(CapturePayload::new(format, false, fault));
+        }
+    }
+
     /// Drops the voice unit's state after a restart: both gates open,
-    /// nothing ducked, the indicator idle (§4.5). The fault keeps it.
+    /// nothing ducked, the indicator idle (§4.5), its own sound stopped;
+    /// it keeps its control settings (§5). The faults keep the state, or
+    /// lose the settings.
     fn follow_restart(&mut self) {
         let restarts = self.srp.restarts;
         let Some(unit) = self.voice.as_mut() else {
@@ -1325,7 +1817,85 @@ impl FaultyDut {
         if unit.fault != Some(VoiceFault::GateSurvivesRestart) {
             unit.state = State::default();
         }
+        if unit.fault == Some(VoiceFault::SettingsLostOnRestart) {
+            unit.controls = controls(unit.fault);
+        }
+        unit.local_playing = false;
+        unit.local_sound_at = None;
+        unit.wake_word_at = None;
+        unit.gate_at = None;
+        unit.leak_at = None;
+        unit.local_gains.clear();
         self.apply_capture_gate();
+    }
+}
+
+/// The frequency and level of the voice endpoint's own sound.
+const LOCAL_SOUND_HZ: f64 = 1_000.0;
+const LOCAL_SOUND_LEVEL: f64 = 0.25;
+
+/// The sample rate its speaker is recorded at.
+const LOCAL_SOUND_RATE: u32 = 48_000;
+
+impl FaultyDut {
+    /// The operator was asked at `now` to do `task` on the voice side, such
+    /// as causing a voice event: whether it plays that part. It acts a
+    /// second later.
+    pub(crate) fn ask_voice_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
+        self.follow_restart();
+        let Some(unit) = self.voice.as_mut() else {
+            return false;
+        };
+        match task {
+            OperatorTask::CauseVoiceEvent => unit.wake_word_at = Some(now + OPERATOR_ACTS),
+            OperatorTask::PlayLocalSound => unit.local_sound_at = Some(now + OPERATOR_ACTS),
+            OperatorTask::ConfirmLocalSound { .. } | OperatorTask::ConfirmIndicator { .. } => {
+                unit.question = Some((now, task));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The operator's answer by `now` to the voice question asked last, a
+    /// second after it: what the voice unit plays and shows.
+    pub(crate) fn voice_operator_answer(&mut self, now: Nanos) -> Option<bool> {
+        let unit = self.voice.as_mut()?;
+        let (asked, task) = unit.question?;
+        if now < asked + OPERATOR_ACTS {
+            return None;
+        }
+        unit.question = None;
+        match task {
+            OperatorTask::ConfirmLocalSound { stopped: false } => {
+                Some(unit.local_playing && unit.local_gain() < 1.0)
+            }
+            OperatorTask::ConfirmLocalSound { stopped: true } => {
+                Some(!unit.local_playing && !unit.local_gains.is_empty())
+            }
+            OperatorTask::ConfirmIndicator { state } => Some(unit.state.indicator == state),
+            _ => None,
+        }
+    }
+
+    /// What a voice endpoint's speaker played of its own sound from `from`
+    /// to `to`: a 1 kHz tone at the gain of each moment; `None` for
+    /// another DUT.
+    pub(crate) fn local_sound_recording(&self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
+        let unit = self.voice.as_ref()?;
+        let rate = Nanos::from(LOCAL_SOUND_RATE);
+        let count = usize::try_from((to - from).max(0) * rate / SECOND).unwrap_or(0);
+        let samples = (0..count)
+            .map(|index| {
+                let time = from + Nanos::try_from(index).unwrap_or(0) * SECOND / rate;
+                let phase = std::f64::consts::TAU * LOCAL_SOUND_HZ * time as f64 / SECOND as f64;
+                (LOCAL_SOUND_LEVEL * unit.local_gain_at(time) * phase.sin()) as f32
+            })
+            .collect();
+        Some(AudioRecording {
+            rate: LOCAL_SOUND_RATE,
+            channels: vec![samples],
+        })
     }
 }
 

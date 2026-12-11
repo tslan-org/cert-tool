@@ -3,9 +3,9 @@
 //! streams (§2), and the actuator listener's entity model (§7).
 //!
 //! The tests find the sensor streams through the PICS
-//! `[robotics] sensor_streams`, each with the index of the STREAM_OUTPUT
-//! that describes it, and a motion controller's stream through
-//! `[robotics] command_stream`. The streams are captured as the DUT sends
+//! `[robotics] sensor_streams` and `event_streams`, each with the index
+//! of the STREAM_OUTPUT that describes it, and a motion controller's
+//! streams through `[robotics] command_stream` and `setpoint_streams`. The streams are captured as the DUT sends
 //! them, without a reservation. The tests of SR classes and reservations
 //! (§5) are in [`crate::tscf_srp`].
 
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tslan_cert_engine::atdecc::Atdecc;
 use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent};
-use tslan_cert_engine::pics::Role;
+use tslan_cert_engine::pics::{Role, StaticStream};
 use tslan_cert_engine::robotics::{self, ACF_GPC, ACF_SENSOR, ControlFormat, ControlHeader};
 use tslan_cert_engine::robotics_atdecc::{self, SensorModel, Side};
 use tslan_cert_engine::tscf::{
@@ -21,7 +21,7 @@ use tslan_cert_engine::tscf::{
     is_quiet_nan, is_reserved_format, value_format,
 };
 use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, MICROSECOND, MILLISECOND, Nanos, Outcome, SECOND,
+    Evidence, Harness, HarnessError, MICROSECOND, MILLISECOND, Nanos, Outcome, SECOND, Verdict,
 };
 
 use crate::robotics::{capture_on_working_clock, duration_text, lead};
@@ -57,6 +57,20 @@ pub const UNTESTED: &[UntestedRequirement] = &[
         ),
     },
     UntestedRequirement {
+        requirement: "TSCF-29",
+        how: Untested::NotTestable(
+            "what a motion controller does with a NaN it receives in a sensor or event stream \
+             is internal to it, not seen on the network",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "TSCF-31",
+        how: Untested::NotTestable(
+            "which indices of a received cluster a motion controller uses is internal to it, \
+             not seen on the network",
+        ),
+    },
+    UntestedRequirement {
         requirement: "TSCF-22",
         how: Untested::Declared(
             "the tester cannot make a controller connect streams, so the PICS states that it \
@@ -65,7 +79,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     },
 ];
 
-pub static TESTS: [TestCase; 8] = [
+pub static TESTS: [TestCase; 18] = [
     TestCase {
         id: "TSCF-01.1",
         requirement: "TSCF-01",
@@ -112,7 +126,7 @@ pub static TESTS: [TestCase; 8] = [
         title: "One AVTPDU per instant, one stream per rate",
         purpose: "Reads the sensor model and captures each sensor stream for 1 s: each AVTPDU \
             must carry one message for every cluster mapped to its stream, the clusters of a \
-            stream must share a rate that its AVTPDUs keep, and no two streams share a rate.",
+            stream must share a rate, and no two streams share a rate.",
         observes: Observes::WireAndManagement,
         duration_seconds: 3,
         applies: sensor_talkers,
@@ -173,6 +187,130 @@ pub static TESTS: [TestCase; 8] = [
         ports: 1,
         run: listener_model,
     },
+    TestCase {
+        id: "TSCF-23.1",
+        requirement: "TSCF-23",
+        title: "A sensor stream every sample period",
+        purpose: "Reads the sensor model and captures each sensor stream for 2 s: each must send \
+            at its clusters' rate within 2%, with no gap over one and a half sample periods, \
+            whether or not its values change. That an event stream sends only on an event is \
+            the vendor's statement.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 4,
+        applies: sensor_talkers,
+        ports: 1,
+        run: every_sample_period,
+    },
+    TestCase {
+        id: "TSCF-24.1",
+        requirement: "TSCF-24",
+        title: "Sensor clusters keep their count",
+        purpose: "Captures each sensor stream for 1 s: each cluster's messages must keep one \
+            num_sensors, whatever its format, a maker's own included.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: sensor_talkers,
+        ports: 1,
+        run: sensor_counts_fixed,
+    },
+    TestCase {
+        id: "TSCF-25.1",
+        requirement: "TSCF-25",
+        title: "Sensor and event stream rates",
+        purpose: "Reads the sensor model: each cluster of a sensor stream must have a rate of \
+            1 Hz to 4 kHz, and each cluster of an event stream (robotics.event_streams) a \
+            highest event rate of at most 4 kHz.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 2,
+        applies: sensor_talkers,
+        ports: 1,
+        run: sensor_rates,
+    },
+    TestCase {
+        id: "TSCF-26.1",
+        requirement: "TSCF-26",
+        title: "Sensor AVTPDUs of 676 octets at most",
+        purpose: "Captures each sensor stream for 1 s: no AVTPDU may be over 676 octets, as is \
+            recommended.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: sensor_talkers,
+        ports: 1,
+        run: sensor_avtpdu_size,
+    },
+    TestCase {
+        id: "TSCF-27.1",
+        requirement: "TSCF-27",
+        title: "A setpoint stream every control cycle",
+        purpose: "Captures each setpoint stream for 2 s: each must send once a control cycle \
+            (robotics.cycle_period_us) within 2%, with no gap over one and a half cycles.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: setpoint_controllers,
+        ports: 1,
+        run: setpoint_every_cycle,
+    },
+    TestCase {
+        id: "TSCF-28.1",
+        requirement: "TSCF-28",
+        title: "No NaN in setpoint streams",
+        purpose: "Captures each setpoint stream for 1 s: no value may be a NaN.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: setpoint_controllers,
+        ports: 1,
+        run: setpoints_without_nan,
+    },
+    TestCase {
+        id: "TSCF-30.1",
+        requirement: "TSCF-30",
+        title: "Setpoint clusters keep their count",
+        purpose: "Captures each setpoint stream for 1 s: each cluster's messages must keep one \
+            num_sensors, whatever its format.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: setpoint_controllers,
+        ports: 1,
+        run: setpoint_counts_fixed,
+    },
+    TestCase {
+        id: "TSCF-32.1",
+        requirement: "TSCF-32",
+        title: "Setpoint and control stream rates",
+        purpose: "Captures the motion controller's control stream and each setpoint stream for \
+            2 s: each must send at 10 Hz to 4 kHz.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: tscf_controllers,
+        ports: 1,
+        run: control_rates,
+    },
+    TestCase {
+        id: "TSCF-34.1",
+        requirement: "TSCF-34",
+        title: "Control AVTPDUs of 676 octets at most",
+        purpose: "Captures the motion controller's control stream and each setpoint stream for \
+            1 s: no AVTPDU may be over 676 octets, as is recommended.",
+        observes: Observes::Wire,
+        duration_seconds: 2,
+        applies: tscf_controllers,
+        ports: 1,
+        run: control_avtpdu_size,
+    },
+    TestCase {
+        id: "TSCF-35.1",
+        requirement: "TSCF-35",
+        title: "Motion controller's stream descriptions",
+        purpose: "Reads the STREAM_OUTPUTs, STREAM_PORT_OUTPUTs, SENSOR_CLUSTERs and SENSOR_MAPs \
+            of the control and setpoint streams the PICS lists, and checks them as TSCF-07.1 \
+            does a sensor talker's; a control stream's one cluster must map to signal 0, its \
+            format naming the stream's gpc_msg_id.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 3,
+        applies: tscf_controllers,
+        ports: 1,
+        run: controller_model,
+    },
 ];
 
 /// Whether the DUT claims the Robotics TSCF Streams Profile and plays
@@ -194,6 +332,16 @@ fn tscf_controllers(pics: &Pics) -> Option<&'static str> {
 /// A test for motion controllers that run the Working Clock.
 fn tscf_working_clock_controllers(pics: &Pics) -> Option<&'static str> {
     tscf_controllers(pics).or_else(|| crate::working_clock(pics))
+}
+
+/// A test for motion controllers that send setpoint streams.
+fn setpoint_controllers(pics: &Pics) -> Option<&'static str> {
+    tscf_controllers(pics).or_else(|| {
+        pics.robotics
+            .setpoint_streams
+            .is_empty()
+            .then_some("the PICS lists no setpoint stream (robotics.setpoint_streams)")
+    })
 }
 
 /// A test for actuator listeners.
@@ -378,7 +526,6 @@ fn sensor_values(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
     let model = step!(sensor_model(harness, Side::Output));
     let ids: Vec<u64> = streams.iter().map(|stream| stream.id).collect();
     let captured = step!(capture(harness, &ids, SECOND)?);
-    let mut counts: BTreeMap<(u64, u8), u16> = BTreeMap::new();
     let mut values = 0;
     let mut makers = BTreeSet::new();
     for stream in &streams {
@@ -410,17 +557,6 @@ fn sensor_values(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
                             "{} values, where its format has {expected}",
                             message.num_sensors
                         ));
-                    }
-                    Some(ValueCount::Variable) => {
-                        let first = *counts
-                            .entry((stream.id, message.sensor_group))
-                            .or_insert(message.num_sensors);
-                        if first != message.num_sensors {
-                            return fail(format!(
-                                "{} values, then {}: the count changed while it ran",
-                                first, message.num_sensors
-                            ));
-                        }
                     }
                     _ => {}
                 }
@@ -636,30 +772,20 @@ fn sample_packing(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Har
                     evidence,
                 ));
             }
-            if frames.len() >= 2 && rate > 0 {
-                let span = frames[frames.len() - 1].time - frames[0].time;
-                let measured = (frames.len() - 1) as f64 * 1e9 / span.max(1) as f64;
-                if (measured - f64::from(rate)).abs() > f64::from(rate) * 0.02 {
-                    return Ok(Outcome::fail(
-                        format!(
-                            "stream {:016x} sends {measured:.1} AVTPDUs a second; its clusters' \
-                             rate is {rate} Hz",
-                            stream.id
-                        ),
-                        evidence,
-                    ));
-                }
-                evidence.push(note(
-                    harness.now(),
-                    format!(
-                        "stream {:016x}: {rate} Hz, {measured:.1} AVTPDUs/s, {} clusters each",
-                        stream.id,
-                        mapped.len()
-                    ),
-                ));
-            }
+            evidence.push(note(
+                harness.now(),
+                format!(
+                    "stream {:016x}: {rate} Hz, {} clusters each",
+                    stream.id,
+                    mapped.len()
+                ),
+            ));
         }
     }
+    evidence.push(note(
+        harness.now(),
+        "whether each stream keeps its rate is tested by TSCF-23.1",
+    ));
     Ok(Outcome::pass(
         "every AVTPDU carries all of its stream's clusters, and each stream has a rate of its own",
         evidence,
@@ -728,9 +854,6 @@ fn check_model(model: &SensorModel, side: Side, listed: &[u16]) -> Result<String
                 eui48_text(format.eui48)
             ));
         }
-        if !(1..=4_000).contains(&cluster.rate_hertz()) {
-            return fail(format!("{name} has a rate of {} Hz", cluster.rate_hertz()));
-        }
         if !model
             .mappings
             .iter()
@@ -776,6 +899,7 @@ fn talker_model(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harne
         .robotics
         .sensor_streams
         .iter()
+        .chain(&pics.robotics.event_streams)
         .map(|stream| stream.descriptor_index)
         .collect();
     let model = step!(sensor_model(harness, Side::Output));
@@ -894,4 +1018,488 @@ fn presentation_times(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
         ),
         Vec::new(),
     ))
+}
+
+/// The longest AVTPDU §6 recommends.
+const LONGEST_AVTPDU: usize = 676;
+
+/// The slowest and fastest a setpoint or control stream may send, in
+/// hertz.
+const CONTROL_RATES: (f64, f64) = (10.0, 4_000.0);
+
+/// How far a measured rate may stray from its nominal one.
+const RATE_TOLERANCE: f64 = 0.02;
+
+/// The rate of the clusters mapped to STREAM_OUTPUT `descriptor`, the
+/// highest if they differ.
+fn stream_rate(model: &SensorModel, descriptor: u16) -> Option<u32> {
+    model
+        .mappings_of(descriptor)
+        .iter()
+        .filter_map(|mapping| mapping.cluster)
+        .filter_map(|index| model.cluster(index))
+        .map(|cluster| cluster.rate_hertz())
+        .max()
+        .filter(|rate| *rate > 0)
+}
+
+/// The AVTPDUs a second of frames that arrived at `times`.
+fn measured_rate(times: &[Nanos]) -> Option<f64> {
+    let (Some(first), Some(last)) = (times.first(), times.last()) else {
+        return None;
+    };
+    (times.len() >= 2 && last > first)
+        .then(|| (times.len() - 1) as f64 * SECOND as f64 / (last - first) as f64)
+}
+
+/// The arrivals of a stream's sample instants, from its AVTPDUs'
+/// arrivals `times`: an AVTPDU less than a quarter `period` after the
+/// one before is of the same instant, as TSCF-06.1 judges.
+fn sample_instants(times: &[Nanos], period: Nanos) -> Vec<Nanos> {
+    let mut instants: Vec<Nanos> = Vec::new();
+    for time in times {
+        if instants
+            .last()
+            .is_none_or(|last| 4 * (time - last) >= period)
+        {
+            instants.push(*time);
+        }
+    }
+    instants
+}
+
+/// Checks that sample instants arrived every `period`: their rate within
+/// 2%, and no gap over one and a half periods. A note, or the problem.
+fn check_pace(times: &[Nanos], period: Nanos) -> Result<String, String> {
+    let times = sample_instants(times, period);
+    let times = times.as_slice();
+    let Some(measured) = measured_rate(times) else {
+        return Err(format!(
+            "sent {} sample instants, too few to pace",
+            times.len()
+        ));
+    };
+    let nominal = SECOND as f64 / period as f64;
+    if (measured - nominal).abs() > nominal * RATE_TOLERANCE {
+        return Err(format!(
+            "sends {measured:.1} sample instants a second, not one each {} ({nominal:.1} a \
+             second)",
+            duration_text(period)
+        ));
+    }
+    let longest = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or(0);
+    if 2 * longest > 3 * period {
+        return Err(format!(
+            "left {} between two sample instants, over one and a half periods of {}",
+            duration_text(longest),
+            duration_text(period)
+        ));
+    }
+    Ok(format!(
+        "{measured:.1} sample instants a second, the longest gap {}",
+        duration_text(longest)
+    ))
+}
+
+fn every_sample_period(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let streams = step!(pics_streams(pics));
+    let model = step!(sensor_model(harness, Side::Output));
+    let ids: Vec<u64> = streams.iter().map(|stream| stream.id).collect();
+    let captured = step!(capture(harness, &ids, 2 * SECOND)?);
+    let mut evidence = Vec::new();
+    for stream in &streams {
+        let Some(rate) = stream_rate(&model, stream.descriptor) else {
+            return Ok(Outcome::inconclusive(
+                format!(
+                    "no cluster with a rate is mapped to STREAM_OUTPUT {}, stream {:016x}",
+                    stream.descriptor, stream.id
+                ),
+                evidence,
+            ));
+        };
+        let times: Vec<Nanos> = captured
+            .get(&stream.id)
+            .into_iter()
+            .flatten()
+            .map(|frame| frame.time)
+            .collect();
+        match check_pace(&times, SECOND / Nanos::from(rate)) {
+            Ok(text) => evidence.push(note(
+                harness.now(),
+                format!("stream {:016x} at {rate} Hz: {text}", stream.id),
+            )),
+            Err(problem) => {
+                return Ok(Outcome::fail(
+                    format!(
+                        "sensor stream {:016x}, of clusters at {rate} Hz, {problem}",
+                        stream.id
+                    ),
+                    evidence,
+                ));
+            }
+        }
+    }
+    evidence.push(note(
+        harness.now(),
+        "that an event stream sends only when it detects an event, with the values that \
+         triggered it, is the vendor's statement",
+    ));
+    Ok(Outcome::pass(
+        format!("{} sensor streams send every sample period", streams.len()),
+        evidence,
+    ))
+}
+
+/// Checks that each cluster's messages keep one `num_sensors` in every
+/// stream captured: the count of messages, or the failure.
+fn check_fixed_counts(captured: &BTreeMap<u64, Vec<SensorFrame>>) -> Result<usize, Outcome> {
+    let mut counts: BTreeMap<(u64, u8), u16> = BTreeMap::new();
+    let mut messages = 0;
+    for (stream_id, frames) in captured {
+        for frame in frames {
+            for message in &frame.sensors {
+                messages += 1;
+                let first = *counts
+                    .entry((*stream_id, message.sensor_group))
+                    .or_insert(message.num_sensors);
+                if first != message.num_sensors {
+                    let text = format!(
+                        "signal {} of stream {stream_id:016x} carried {first} values, then {}: \
+                         its count changed while the stream ran",
+                        message.sensor_group, message.num_sensors
+                    );
+                    return Err(Outcome::fail(text.clone(), vec![note(frame.time, text)]));
+                }
+            }
+        }
+    }
+    Ok(messages)
+}
+
+fn sensor_counts_fixed(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let streams = step!(pics_streams(pics));
+    let ids: Vec<u64> = streams.iter().map(|stream| stream.id).collect();
+    let captured = step!(capture(harness, &ids, SECOND)?);
+    let messages = step!(check_fixed_counts(&captured));
+    Ok(Outcome::pass(
+        format!("{messages} messages: each cluster keeps its num_sensors"),
+        Vec::new(),
+    ))
+}
+
+fn sensor_rates(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let model = step!(sensor_model(harness, Side::Output));
+    let events: BTreeSet<u16> = pics
+        .robotics
+        .event_streams
+        .iter()
+        .map(|stream| stream.descriptor_index)
+        .collect();
+    if model.clusters.is_empty() {
+        return Ok(Outcome::inconclusive(
+            "its stream ports have no SENSOR_CLUSTER",
+            Vec::new(),
+        ));
+    }
+    let mut event_clusters = 0;
+    for cluster in &model.clusters {
+        let rate = cluster.rate_hertz();
+        let name = format!("SENSOR_CLUSTER {} ({})", cluster.index, cluster.object_name);
+        let event = model.mappings.iter().any(|mapping| {
+            mapping.cluster == Some(cluster.index) && events.contains(&mapping.stream_index)
+        });
+        if event {
+            event_clusters += 1;
+            if rate > 4_000 {
+                return Ok(Outcome::fail(
+                    format!(
+                        "{name} of an event stream has a highest event rate of {rate} Hz, over 4 kHz"
+                    ),
+                    Vec::new(),
+                ));
+            }
+        } else if !(1..=4_000).contains(&rate) {
+            return Ok(Outcome::fail(
+                format!("{name} of a sensor stream has a rate of {rate} Hz, not 1 Hz to 4 kHz"),
+                Vec::new(),
+            ));
+        }
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{} clusters of sensor streams at 1 Hz to 4 kHz, {event_clusters} of event streams \
+             at 4 kHz at most",
+            model.clusters.len() - event_clusters
+        ),
+        Vec::new(),
+    ))
+}
+
+/// The outcome of AVTPDUs against §6's recommended 676 octets: WARN for
+/// a longer one.
+fn judge_avtpdu_size(captured: &BTreeMap<u64, Vec<SensorFrame>>) -> Outcome {
+    let longest = captured
+        .iter()
+        .flat_map(|(stream_id, frames)| frames.iter().map(move |frame| (*stream_id, frame)))
+        .max_by_key(|(_, frame)| frame.length);
+    let Some((stream_id, frame)) = longest else {
+        return Outcome::inconclusive("saw no AVTPDU", Vec::new());
+    };
+    let evidence = vec![note(
+        frame.time,
+        format!(
+            "the longest AVTPDU, {} octets, of stream {stream_id:016x}",
+            frame.length
+        ),
+    )];
+    if frame.length > LONGEST_AVTPDU {
+        return Outcome::new(
+            Verdict::Warn,
+            format!(
+                "stream {stream_id:016x} sends AVTPDUs of {} octets, over the 676 recommended",
+                frame.length
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "every AVTPDU of 676 octets or less, the longest {}",
+            frame.length
+        ),
+        evidence,
+    )
+}
+
+fn sensor_avtpdu_size(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let streams = step!(pics_streams(pics));
+    let ids: Vec<u64> = streams.iter().map(|stream| stream.id).collect();
+    let captured = step!(capture(harness, &ids, SECOND)?);
+    Ok(judge_avtpdu_size(&captured))
+}
+
+/// The IDs of the PICS's setpoint streams.
+fn setpoint_ids(pics: &Pics) -> Vec<u64> {
+    pics.robotics
+        .setpoint_streams
+        .iter()
+        .filter_map(StaticStream::id)
+        .collect()
+}
+
+/// The IDs of the motion controller's control and setpoint streams, or
+/// the inconclusive outcome of none.
+fn controller_ids(pics: &Pics) -> Result<Vec<u64>, Outcome> {
+    let mut ids: Vec<u64> = pics.robotics.command_stream.id().into_iter().collect();
+    ids.extend(setpoint_ids(pics));
+    if ids.is_empty() {
+        return Err(Outcome::inconclusive(
+            "the PICS gives no control or setpoint stream ID ([robotics] command_stream or \
+             setpoint_streams)",
+            Vec::new(),
+        ));
+    }
+    Ok(ids)
+}
+
+fn setpoint_every_cycle(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let ids = setpoint_ids(pics);
+    let captured = step!(capture(harness, &ids, 2 * SECOND)?);
+    let cycle = pics.robotics.cycle_period();
+    let mut evidence = Vec::new();
+    for (stream_id, frames) in &captured {
+        let times: Vec<Nanos> = frames.iter().map(|frame| frame.time).collect();
+        match check_pace(&times, cycle) {
+            Ok(text) => evidence.push(note(
+                harness.now(),
+                format!("setpoint stream {stream_id:016x}: {text}"),
+            )),
+            Err(problem) => {
+                return Ok(Outcome::fail(
+                    format!(
+                        "setpoint stream {stream_id:016x}, with a control cycle of {}, {problem}",
+                        duration_text(cycle)
+                    ),
+                    evidence,
+                ));
+            }
+        }
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{} setpoint streams send every control cycle of {}",
+            captured.len(),
+            duration_text(cycle)
+        ),
+        evidence,
+    ))
+}
+
+fn setpoints_without_nan(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let ids = setpoint_ids(pics);
+    let captured = step!(capture(harness, &ids, SECOND)?);
+    let mut values = 0;
+    for (stream_id, frames) in &captured {
+        for frame in frames {
+            for message in &frame.sensors {
+                let Some(decoded) = message.values() else {
+                    continue;
+                };
+                if decoded.iter().any(|value| value.is_nan()) {
+                    let text = format!(
+                        "signal {} of setpoint stream {stream_id:016x} carries a NaN",
+                        message.sensor_group
+                    );
+                    return Ok(Outcome::fail(text.clone(), vec![note(frame.time, text)]));
+                }
+                values += decoded.len();
+            }
+        }
+    }
+    if values == 0 {
+        return Ok(Outcome::inconclusive(
+            "the setpoint streams carried no binary32 values",
+            Vec::new(),
+        ));
+    }
+    Ok(Outcome::pass(
+        format!("{values} setpoint values, none a NaN"),
+        Vec::new(),
+    ))
+}
+
+fn setpoint_counts_fixed(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let ids = setpoint_ids(pics);
+    let captured = step!(capture(harness, &ids, SECOND)?);
+    let messages = step!(check_fixed_counts(&captured));
+    Ok(Outcome::pass(
+        format!("{messages} setpoint messages: each cluster keeps its num_sensors"),
+        Vec::new(),
+    ))
+}
+
+fn control_rates(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let ids = step!(controller_ids(pics));
+    let captured = step!(capture(harness, &ids, 2 * SECOND)?);
+    let (slowest, fastest) = CONTROL_RATES;
+    let mut evidence = Vec::new();
+    for (stream_id, frames) in &captured {
+        let times: Vec<Nanos> = frames.iter().map(|frame| frame.time).collect();
+        let Some(rate) = measured_rate(&times) else {
+            return Ok(Outcome::inconclusive(
+                format!(
+                    "stream {stream_id:016x} sent {} AVTPDUs in 2 s, too few to pace",
+                    times.len()
+                ),
+                evidence,
+            ));
+        };
+        evidence.push(note(
+            harness.now(),
+            format!("stream {stream_id:016x}: {rate:.1} AVTPDUs a second"),
+        ));
+        if rate < slowest * (1.0 - RATE_TOLERANCE) || rate > fastest * (1.0 + RATE_TOLERANCE) {
+            return Ok(Outcome::fail(
+                format!(
+                    "stream {stream_id:016x} sends {rate:.1} AVTPDUs a second, not 10 Hz to 4 kHz"
+                ),
+                evidence,
+            ));
+        }
+    }
+    Ok(Outcome::pass(
+        format!(
+            "{} setpoint and control streams at 10 Hz to 4 kHz",
+            captured.len()
+        ),
+        evidence,
+    ))
+}
+
+fn control_avtpdu_size(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let ids = step!(controller_ids(pics));
+    let captured = step!(capture(harness, &ids, SECOND)?);
+    Ok(judge_avtpdu_size(&captured))
+}
+
+fn controller_model(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let robotics = &pics.robotics;
+    let mut listed: Vec<u16> = Vec::new();
+    if robotics.command_stream.id().is_some() {
+        listed.push(robotics.command_stream.descriptor_index);
+    }
+    listed.extend(
+        robotics
+            .setpoint_streams
+            .iter()
+            .map(|stream| stream.descriptor_index),
+    );
+    if listed.is_empty() {
+        return Ok(Outcome::inconclusive(
+            "the PICS gives no control or setpoint stream ([robotics] command_stream or \
+             setpoint_streams)",
+            Vec::new(),
+        ));
+    }
+    let model = step!(sensor_model(harness, Side::Output));
+    let summary = step!(check_model(&model, Side::Output, &listed));
+    let gpc_msg_id = match robotics.command_stream.id() {
+        Some(stream_id) => {
+            let captured = step!(capture(harness, &[stream_id], SECOND)?);
+            captured
+                .get(&stream_id)
+                .and_then(|frames| frames.iter().find_map(|frame| frame.gpc_ids.first()))
+                .copied()
+        }
+        None => None,
+    };
+    for index in &listed {
+        let control = model
+            .stream(*index)
+            .and_then(|stream| TscfFormat::decode(stream.current_format))
+            .and_then(|format| format.profile_type())
+            == Some(ACF_GPC);
+        if !control {
+            continue;
+        }
+        let mappings = model.mappings_of(*index);
+        if mappings.len() != 1 || mappings[0].signal != 0 {
+            return Ok(Outcome::fail(
+                format!(
+                    "control STREAM_OUTPUT {index} maps {} clusters, to signals {:?}: one, to \
+                     signal 0",
+                    mappings.len(),
+                    mappings
+                        .iter()
+                        .map(|mapping| mapping.signal)
+                        .collect::<Vec<_>>()
+                ),
+                Vec::new(),
+            ));
+        }
+        let named = mappings[0]
+            .cluster
+            .and_then(|cluster| model.cluster(cluster))
+            .map(|cluster| ClusterFormat::decode(cluster.current_format).eui48);
+        // A gpc_msg_id that is not an assigned EUI-48 is TSCF-08.1's to judge.
+        if let (Some(named), Some(sent)) = (named, gpc_msg_id)
+            && is_assigned_eui48(sent)
+            && named != sent
+        {
+            return Ok(Outcome::fail(
+                format!(
+                    "the cluster of control STREAM_OUTPUT {index} names {}, but the stream \
+                     carries gpc_msg_id {}",
+                    eui48_text(named),
+                    eui48_text(sent)
+                ),
+                Vec::new(),
+            ));
+        }
+    }
+    Ok(Outcome::pass(summary, Vec::new()))
 }

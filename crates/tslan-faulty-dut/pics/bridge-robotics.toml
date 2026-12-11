@@ -1,7 +1,8 @@
 # A sample PICS: a bridge of the Robotics and Robotics TSCF profiles,
 # with SR classes A, B and C. The [bridge] items say how its class C
-# runs, what it lets in at priority 7, and the ports it relays the
-# Working Clock on: the time comes in on port 1 and goes out on 2 and 3.
+# runs, what it lets in at priority 7, the ports it relays the Working
+# Clock on (the time comes in on port 1 and goes out on 2 and 3), and
+# port 0, which faces outside the robot.
 profiles = [
     { key = "avb_core", version = "0.9-draft" },
     { key = "robotics", version = "1.0-draft" },
@@ -21,3 +22,7 @@ safety_frame_size = 128
 safety_rate_hz = 100
 safety_burst_frames = 2
 working_clock_ports = [1, 2, 3]
+external_ports = [0]
+
+[robotics]
+tier = 1

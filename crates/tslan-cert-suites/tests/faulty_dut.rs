@@ -1,6 +1,7 @@
 //! Every test against the simulated DUT: it must pass a good one of each
-//! kind it applies to, fail one with a fault that breaks its requirement,
-//! and pass one with any other fault.
+//! kind it applies to, fail one with a fault that breaks its requirement
+//! (or warn, when the fault leaves out a recommendation), and pass one
+//! with any other fault.
 
 use tslan_cert_engine::Verdict;
 use tslan_cert_engine::sim::{SimConfig, SimHarness};
@@ -62,7 +63,7 @@ fn each_fault_fails_its_own_tests_and_no_others() {
             if case.requirement == fault.requirement() {
                 assert_eq!(
                     verdict,
-                    Verdict::Fail,
+                    fault.verdict(),
                     "{} with {}: {summary}",
                     case.id,
                     fault.name()
@@ -83,6 +84,28 @@ fn each_fault_fails_its_own_tests_and_no_others() {
             "no test checks {} ({})",
             fault.requirement(),
             fault.name()
+        );
+    }
+}
+
+#[test]
+fn a_fault_that_warns_leaves_out_a_recommendation() {
+    let profiles = tslan_cert_catalog::builtin().unwrap();
+    for fault in Fault::all() {
+        if fault.verdict() == Verdict::Fail {
+            continue;
+        }
+        assert_eq!(fault.verdict(), Verdict::Warn, "{}", fault.name());
+        let text = profiles
+            .iter()
+            .find_map(|profile| profile.requirement(fault.requirement()))
+            .map(|requirement| requirement.text.as_str())
+            .unwrap_or_default();
+        assert!(
+            text.contains("(recommended)"),
+            "{} warns, and {} recommends nothing: {text}",
+            fault.name(),
+            fault.requirement()
         );
     }
 }

@@ -1,19 +1,27 @@
 //! AV Calling Profile 1.0: the call protocol (§3) and the procedure of a
 //! call (§4), as the DUT's call entity and call application answer a
-//! caller.
+//! caller, and as the DUT places calls.
 //!
-//! The tests are the caller. They probe and ring the DUT's call entity,
+//! Most tests are the caller. They probe and ring the DUT's call entity,
 //! answer the DUT's application as a caller would, or refuse it, or fall
 //! silent, and judge what the DUT sends. The stream tests run a stream
 //! neighbor beside the caller on the same port: it advertises the sound
 //! the caller states, listens to the outputs the DUT states, and sees
-//! the DUT's Listener declarations. What the DUT does as a caller is not
-//! tested here: tslan-cert has no way to make the DUT call it.
+//! the DUT's Listener declarations.
 //!
 //! A DUT that answers tslan-cert's calls without a person answers them
 //! alone. For one that does not, the tests that need an answered call ask
 //! the operator to answer it ([`OPERATOR_TESTS`]), and wait as long as a
 //! call may ring.
+//!
+//! The tests of the DUT as a caller (`caller_checks`) are the callee: a
+//! call entity named tslan-cert in ADP, which answers the DUT's probe
+//! and ring, and a call application of its own that rings, previews,
+//! answers and ends the call. The operator places, ends and declines
+//! the calls on the DUT ([`ACTION_TESTS`]).
+
+mod callee_checks;
+mod caller_checks;
 
 use atdecc::acmp::AcmpMessageType;
 use atdecc::call::{CallMessageType, CallStatus, CallStream, CallStreams};
@@ -47,13 +55,6 @@ use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 /// The AV Calling requirements covered without a test.
 pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
-        requirement: "CALL-04",
-        how: Untested::NotTestable(
-            "not tested here: the Basic Video Profile's own tests check a call endpoint's \
-             pictures, when its PICS claims that profile",
-        ),
-    },
-    UntestedRequirement {
         requirement: "CALL-05",
         how: Untested::NotTestable(
             "a stream's capture time can be seen only at the DUT's camera and microphone, with \
@@ -82,21 +83,34 @@ pub const UNTESTED: &[UntestedRequirement] = &[
         ),
     },
     UntestedRequirement {
-        requirement: "CALL-29",
+        requirement: "CALL-30",
         how: Untested::NotTestable(
-            "the DUT answers CALL_PREVIEW as a caller, and tslan-cert has no way to make it call",
+            "the indication shows to a person at the DUT, and an operator could not tell that \
+             it showed before the DUT answered CALL_PREVIEW",
         ),
     },
     UntestedRequirement {
-        requirement: "CALL-30",
-        how: Untested::NotTestable(
-            "the indication is shown to a person at the DUT, as a caller, and tslan-cert has no \
-             way to make it call or to see it",
+        requirement: "CALL-33",
+        how: Untested::Declared(
+            "that the other side's camera is off shows on the DUT's display, not on the wire",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "CALL-47",
+        how: Untested::Declared(
+            "the list of people to call shows on the DUT's screen, not on the wire",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "CALL-49",
+        how: Untested::Declared(
+            "the tester cannot give the DUT a name that is not valid; CALL-36.1 checks the name \
+             it sends",
         ),
     },
 ];
 
-pub static TESTS: [TestCase; 24] = [
+pub static TESTS: [TestCase; 59] = [
     TestCase {
         id: "CALL-01.1",
         requirement: "CALL-01",
@@ -145,8 +159,7 @@ pub static TESTS: [TestCase; 24] = [
         title: "Every call protocol version from 1",
         purpose: "Sends CALL_PROBE in protocol version 1, in version 255 and in the tester's \
             version, the last two with fields the DUT cannot know, and checks that each is \
-            answered SUCCESS with the common fields; then sends version 0 and checks that it \
-            is answered BAD_ARGUMENTS.",
+            answered SUCCESS.",
         observes: Observes::Wire,
         duration_seconds: 2,
         applies: call_entities,
@@ -204,8 +217,8 @@ pub static TESTS: [TestCase; 24] = [
         run: keep_alive_and_silence,
     },
     TestCase {
-        id: "CALL-14.1",
-        requirement: "CALL-14",
+        id: "CALL-40.1",
+        requirement: "CALL-40",
         title: "A refused call ends",
         purpose: "Rings the DUT three times: refuses its CALL_RINGING in the first call, its \
             CALL_ALIVE in the second and, once it answers, its CALL_ACCEPT in the third; checks \
@@ -274,7 +287,7 @@ pub static TESTS: [TestCase; 24] = [
         requirement: "CALL-19",
         title: "AUTO_ANSWERED set",
         purpose: "Rings the DUT, which answers tslan-cert's calls without a person, and checks \
-            that its CALL_ACCEPT sets AUTO_ANSWERED and no other accept flag.",
+            that its CALL_ACCEPT sets AUTO_ANSWERED.",
         observes: Observes::Wire,
         duration_seconds: 4,
         applies: auto_answering,
@@ -287,7 +300,9 @@ pub static TESTS: [TestCase; 24] = [
         title: "Caller's format and class used",
         purpose: "Rings the DUT once with sound in Class B and, if it sets CLASS_A, once in \
             Class A, and checks that its CALL_ACCEPT states its own outputs in the caller's \
-            format and class, or falls back to the shared Class B format.",
+            format and class, or falls back to the shared Class B format. The class of sound \
+            comes from its samples per frame, and pictures match in MJPEG of the same size or \
+            in H.264.",
         observes: Observes::Wire,
         duration_seconds: 12,
         applies: version_3_callees,
@@ -325,9 +340,9 @@ pub static TESTS: [TestCase; 24] = [
         id: "CALL-23.1",
         requirement: "CALL-23",
         title: "CALL_PROBE answered with flags, name",
-        purpose: "Sends CALL_PROBE and checks that the DUT answers SUCCESS with its flags, none \
-            of them reserved and those of protocol version 3 as its PICS states, and a valid \
-            name.",
+        purpose: "Sends CALL_PROBE and checks that the DUT answers SUCCESS with its flags, \
+            TAKES_CALLS set if it is a call endpoint, and a name field. CALL-36.1 judges the \
+            name and CALL-48.1 the other flags.",
         observes: Observes::Wire,
         duration_seconds: 1,
         applies: call_entities,
@@ -412,6 +427,462 @@ pub static TESTS: [TestCase; 24] = [
         ports: 1,
         run: silent_during_preview,
     },
+    TestCase {
+        id: "CALL-04.1",
+        requirement: "CALL-04",
+        title: "Call pictures with an IDR each second",
+        purpose: "Rings the DUT stating H.264 pictures, learns its call outputs and listens to \
+            them, then makes a second call and, if the DUT states H.264 pictures in it, \
+            captures 2.2 s of them and checks, as BV-08.1 does, that parameter sets come \
+            before every IDR picture and an IDR picture comes at least once a second.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 10,
+        applies: h264_picture_callees,
+        ports: 1,
+        run: callee_checks::call_pictures_idr,
+    },
+    TestCase {
+        id: "CALL-14.2",
+        requirement: "CALL-14",
+        title: "Caller's 20 s and 30 s timers",
+        purpose: "Has the operator place two calls to the tester. It sends no CALL_RINGING in \
+            the first, and a late one after 22 s, and checks that the DUT sends no CALL_ALIVE \
+            after it. It rings in the second and keeps it alive, and checks that the DUT sends \
+            CALL_CANCEL 28 s to 32 s after CALL_RINGING.",
+        observes: Observes::Wire,
+        duration_seconds: 62,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::caller_timers,
+    },
+    TestCase {
+        id: "CALL-29.1",
+        requirement: "CALL-29",
+        title: "CALL_PREVIEW answered as permitted",
+        purpose: "Has the operator place a call that allows a preview, if the DUT permits \
+            previews, and one that does not; sends CALL_PREVIEW in each and checks that the \
+            DUT answers SUCCESS where its ring set PREVIEW_OK and NOT_SUPPORTED where not.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: preview_callers,
+        ports: 1,
+        run: caller_checks::preview_answers,
+    },
+    TestCase {
+        id: "CALL-32.1",
+        requirement: "CALL-32",
+        title: "Same samples on both sound channels",
+        purpose: "Learns the DUT's call outputs from a call and listens to them, makes a second \
+            call, and checks that every frame of call sound in it carries the same samples on \
+            each channel. Inconclusive when the call sound is silent.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 10,
+        applies: one_microphone_callees,
+        ports: 1,
+        run: callee_checks::channels_alike,
+    },
+    TestCase {
+        id: "CALL-34.1",
+        requirement: "CALL-34",
+        title: "Responses repeat the command",
+        purpose: "Sends CALL_PROBE in versions 1, 255 and 3, and CALL_RING, and checks that each \
+            response repeats the command's message_type and call_id and carries the protocol \
+            version the DUT's PICS states.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: call_entities,
+        ports: 1,
+        run: callee_checks::response_fields,
+    },
+    TestCase {
+        id: "CALL-35.1",
+        requirement: "CALL-35",
+        title: "Unknown and bad messages refused",
+        purpose: "Sends a message_type the profile does not define, CALL_PROBE in version 0, \
+            and CALL_RING with a short name, a name of 65 octets, one that is not UTF-8 and one \
+            with a control character; checks that the first is answered NOT_IMPLEMENTED and the \
+            others BAD_ARGUMENTS, each with the common fields alone.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: call_entities,
+        ports: 1,
+        run: callee_checks::bad_commands,
+    },
+    TestCase {
+        id: "CALL-36.1",
+        requirement: "CALL-36",
+        title: "Valid name in CALL_PROBE response",
+        purpose: "Sends CALL_PROBE and checks that the name in the DUT's answer is at most 64 \
+            octets of UTF-8 with no control characters, as long as its length octet says.",
+        observes: Observes::Wire,
+        duration_seconds: 1,
+        applies: call_entities,
+        ports: 1,
+        run: callee_checks::probe_name,
+    },
+    TestCase {
+        id: "CALL-36.2",
+        requirement: "CALL-36",
+        title: "Valid name in CALL_RING",
+        purpose: "Has the operator place a call to the tester, and checks that the name in the \
+            DUT's CALL_RING is at most 64 octets of UTF-8 with no control characters.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::ring_name,
+    },
+    TestCase {
+        id: "CALL-37.1",
+        requirement: "CALL-37",
+        title: "Controller refuses probe and ring",
+        purpose: "Learns the DUT's call application controller from the CALL_RINGING of a \
+            call, then sends CALL_PROBE and CALL_RING to that controller, and checks that the \
+            DUT answers both NOT_IMPLEMENTED. Inconclusive when the controller is the call \
+            entity.",
+        observes: Observes::Wire,
+        duration_seconds: 4,
+        applies: separate_controller_callees,
+        ports: 1,
+        run: callee_checks::controller_refuses,
+    },
+    TestCase {
+        id: "CALL-38.1",
+        requirement: "CALL-38",
+        title: "A new call_id for each call",
+        purpose: "Has the operator place two calls to the tester, declining each, and checks \
+            that their CALL_RINGs carry two different call_ids, neither of them 0.",
+        observes: Observes::Wire,
+        duration_seconds: 5,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::new_call_ids,
+    },
+    TestCase {
+        id: "CALL-39.1",
+        requirement: "CALL-39",
+        title: "Silent abandon before CALL_RINGING",
+        purpose: "Has the operator place a call to the tester, sends no CALL_RINGING, has the \
+            operator end the call, and checks that the DUT sends nothing more in it for 5 s.",
+        observes: Observes::Wire,
+        duration_seconds: 8,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::silent_abandon,
+    },
+    TestCase {
+        id: "CALL-40.2",
+        requirement: "CALL-40",
+        title: "An unanswered call ends",
+        purpose: "Rings the DUT twice: leaves every command of the first call unanswered, and \
+            the CALL_ACCEPT of the second, once the DUT answers; checks that the DUT sends \
+            nothing more in a call but CALL_CANCEL or CALL_HANG_UP once its third copy has gone \
+            unanswered.",
+        observes: Observes::Wire,
+        duration_seconds: 12,
+        applies: callees,
+        ports: 1,
+        run: callee_checks::unanswered_commands,
+    },
+    TestCase {
+        id: "CALL-40.3",
+        requirement: "CALL-40",
+        title: "Caller ends a refused CALL_RING",
+        purpose: "Has the operator place two calls to the tester: refuses the first CALL_RING \
+            with NO_RESOURCES and leaves the second unanswered; then sends a late CALL_RINGING \
+            in each, and checks that the DUT sends no CALL_ALIVE after it.",
+        observes: Observes::Wire,
+        duration_seconds: 14,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::ring_refusals,
+    },
+    TestCase {
+        id: "CALL-41.1",
+        requirement: "CALL-41",
+        title: "Undefined accept and class bits zero",
+        purpose: "Makes a call the DUT answers, and checks that its CALL_ACCEPT sets no bit of \
+            accept_flags or stream_classes that the profile does not define.",
+        observes: Observes::Wire,
+        duration_seconds: 4,
+        applies: version_3_callees,
+        ports: 1,
+        run: callee_checks::callee_reserved_bits,
+    },
+    TestCase {
+        id: "CALL-41.2",
+        requirement: "CALL-41",
+        title: "Undefined ring and class bits zero",
+        purpose: "Has the operator place a call to the tester, and checks that the DUT's \
+            CALL_RING and its response to CALL_RINGING set no bit of ring_flags or \
+            stream_classes that the profile does not define.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: version_3_callers,
+        ports: 1,
+        run: caller_checks::caller_reserved_bits,
+    },
+    TestCase {
+        id: "CALL-42.1",
+        requirement: "CALL-42",
+        title: "AUDIO_ONLY in a sound-only ring",
+        purpose: "Has the operator place a call with sound only to the tester, and checks that \
+            the DUT's CALL_RING sets AUDIO_ONLY.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: version_3_callers,
+        ports: 1,
+        run: caller_checks::audio_only_flag,
+    },
+    TestCase {
+        id: "CALL-43.1",
+        requirement: "CALL-43",
+        title: "Answers alone after the caller's streams",
+        purpose: "Rings the DUT, which answers tslan-cert's calls without a person, holds back \
+            its response to CALL_RINGING for 300 ms, and checks that the DUT sent CALL_RINGING \
+            first and sends CALL_ACCEPT only after that response.",
+        observes: Observes::Wire,
+        duration_seconds: 4,
+        applies: auto_answering,
+        ports: 1,
+        run: callee_checks::accept_after_streams,
+    },
+    TestCase {
+        id: "CALL-44.1",
+        requirement: "CALL-44",
+        title: "Callee's class bits agree",
+        purpose: "Rings the DUT with sound in Class B and, if it sets CLASS_A, in Class A, and \
+            checks that each CALL_ACCEPT has stream_classes, its sound bit set where its sound \
+            format has the samples per frame of Class A and clear where of Class B.",
+        observes: Observes::Wire,
+        duration_seconds: 8,
+        applies: version_3_callees,
+        ports: 1,
+        run: callee_checks::callee_class_bits,
+    },
+    TestCase {
+        id: "CALL-44.2",
+        requirement: "CALL-44",
+        title: "Caller's class bits agree",
+        purpose: "Has the operator place a call to the tester, and checks that the DUT's \
+            response to CALL_RINGING has stream_classes, its sound bit in agreement with the \
+            samples per frame of the sound format it states.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: version_3_callers,
+        ports: 1,
+        run: caller_checks::caller_class_bits,
+    },
+    TestCase {
+        id: "CALL-45.1",
+        requirement: "CALL-45",
+        title: "Class A only when the callee offers it",
+        purpose: "Answers the DUT's CALL_PROBE with CLASS_A clear, has the operator place a call \
+            to the tester, and checks that the DUT's response to CALL_RINGING states its sound \
+            with the samples per frame of Class B and its pictures in Class B.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: version_3_callers,
+        ports: 1,
+        run: caller_checks::caller_class_choice,
+    },
+    TestCase {
+        id: "CALL-46.1",
+        requirement: "CALL-46",
+        title: "Callee binds after the caller's SUCCESS",
+        purpose: "Rings the DUT stating 8-channel sound it cannot take, holds back the response \
+            to its CALL_ACCEPT for 300 ms, and checks that the DUT, which states another \
+            format, declares no Listener for the caller's sound stream before that response, \
+            and declares Listener Ready after it.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: version_3_stream_callees,
+        ports: 1,
+        run: callee_checks::binds_after_accept,
+    },
+    TestCase {
+        id: "CALL-46.2",
+        requirement: "CALL-46",
+        title: "Caller's output follows CALL_ACCEPT",
+        purpose: "Answers the DUT's CALL_PROBE with CLASS_A set, has the operator place a call \
+            to the tester and, if the DUT states Class A sound, answers it stating Class B; \
+            reads the DUT's sound output with GET_STREAM_FORMAT as soon as it answers \
+            CALL_ACCEPT, and checks that it is in that Class B format.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 4,
+        applies: class_a_callers,
+        ports: 1,
+        run: caller_checks::caller_follows_accept,
+    },
+    TestCase {
+        id: "CALL-48.1",
+        requirement: "CALL-48",
+        title: "CALL_PROBE flags as the PICS says",
+        purpose: "Sends CALL_PROBE and checks that the DUT's PICTURES, AUTO_ANSWER and CLASS_A \
+            flags are as its PICS states, and that it sets no flag the profile does not define.",
+        observes: Observes::Wire,
+        duration_seconds: 1,
+        applies: version_3_entities,
+        ports: 1,
+        run: callee_checks::probe_flags_match,
+    },
+    TestCase {
+        id: "CALL-50.1",
+        requirement: "CALL-50",
+        title: "PREVIEW_OK when a preview is allowed",
+        purpose: "Has the operator place a call to the tester that allows a preview, and checks \
+            that the DUT's CALL_RING sets PREVIEW_OK.",
+        observes: Observes::Wire,
+        duration_seconds: 3,
+        applies: permitting_callers,
+        ports: 1,
+        run: caller_checks::preview_ok_flag,
+    },
+    TestCase {
+        id: "CALL-51.1",
+        requirement: "CALL-51",
+        title: "Rings on when a preview is refused",
+        purpose: "Rings the DUT twice with PREVIEW_OK: leaves its CALL_PREVIEW unanswered in \
+            the first and refuses it with NOT_SUPPORTED in the second, and checks that the DUT \
+            sends no CALL_ACCEPT while CALL_PREVIEW waits, and goes on with CALL_ALIVE and no \
+            CALL_CANCEL, CALL_DECLINE or CALL_HANG_UP for 5 s after.",
+        observes: Observes::Wire,
+        duration_seconds: 16,
+        applies: previewing_callees,
+        ports: 1,
+        run: callee_checks::rings_after_refused_preview,
+    },
+    TestCase {
+        id: "CALL-52.1",
+        requirement: "CALL-52",
+        title: "Unknown CALL_PREVIEW cancelled",
+        purpose: "Learns the DUT's call application controller from a call, sends it \
+            CALL_PREVIEW for a call it does not have, and checks that it answers NOT_SUPPORTED \
+            and then sends CALL_CANCEL for that call.",
+        observes: Observes::Wire,
+        duration_seconds: 4,
+        applies: preview_callers,
+        ports: 1,
+        run: callee_checks::unknown_preview,
+    },
+    TestCase {
+        id: "CALL-52.2",
+        requirement: "CALL-52",
+        title: "Caller's CALL_PREVIEW answers",
+        purpose: "Has the operator place a call that allows a preview to the tester; sends \
+            CALL_PREVIEW twice and checks the answers agree, answers the call and checks a \
+            third is answered SUCCESS, ends the call and checks a fourth is answered \
+            NOT_SUPPORTED and followed by CALL_CANCEL.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: preview_callers,
+        ports: 1,
+        run: caller_checks::caller_preview_repeats,
+    },
+    TestCase {
+        id: "CALL-53.1",
+        requirement: "CALL-53",
+        title: "Preview binds after the caller's SUCCESS",
+        purpose: "Rings the DUT with PREVIEW_OK and holds back its response to the DUT's \
+            CALL_PREVIEW for 300 ms: checks that the DUT declares no Listener for the caller's \
+            sound stream before it, and Listener Ready after. Then states 8-channel sound the \
+            DUT cannot take, and checks that the DUT asks for no preview within 4 s.",
+        observes: Observes::Wire,
+        duration_seconds: 12,
+        applies: previewing_stream_callees,
+        ports: 1,
+        run: callee_checks::binds_after_preview,
+    },
+    TestCase {
+        id: "CALL-54.1",
+        requirement: "CALL-54",
+        title: "Previewed caller keeps its formats",
+        purpose: "Answers the DUT's CALL_PROBE with CLASS_A set, has the operator place a call \
+            with pictures that allows a preview, previews it and, if the DUT states Class A sound, answers \
+            stating Class B: checks with GET_STREAM_FORMAT that the DUT's sound output keeps \
+            its format, and that the DUT declares Listener Ready for the tester's sound \
+            stream. Whether it removes the indication needs a person at the DUT.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 8,
+        applies: permitting_stream_callers,
+        ports: 1,
+        run: caller_checks::previewed_caller_keeps_formats,
+    },
+    TestCase {
+        id: "CALL-55.1",
+        requirement: "CALL-55",
+        title: "Answers when the person answers",
+        purpose: "Rings the DUT, which a person answers, and checks that it sends CALL_RINGING \
+            and no CALL_ACCEPT for 5 s; then asks the operator to answer, and checks that the \
+            DUT sends CALL_ACCEPT.",
+        observes: Observes::Wire,
+        duration_seconds: 10,
+        applies: person_callees,
+        ports: 1,
+        run: callee_checks::person_answers,
+    },
+    TestCase {
+        id: "CALL-56.1",
+        requirement: "CALL-56",
+        title: "Busy or ringing during a call",
+        purpose: "Makes a call the DUT answers, then rings it from a second caller, and checks \
+            that the DUT refuses the ring with NO_RESOURCES, or takes it and sends CALL_BUSY or \
+            CALL_RINGING within 3 s.",
+        observes: Observes::Wire,
+        duration_seconds: 8,
+        applies: callees,
+        ports: 1,
+        run: callee_checks::busy_or_ringing,
+    },
+    TestCase {
+        id: "CALL-56.2",
+        requirement: "CALL-56",
+        title: "CALL_DECLINE when declined",
+        purpose: "Rings the DUT, which a person answers, asks the operator to decline the call, \
+            and checks that the DUT sends CALL_DECLINE.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: person_callees,
+        ports: 1,
+        run: callee_checks::declined,
+    },
+    TestCase {
+        id: "CALL-57.1",
+        requirement: "CALL-57",
+        title: "CALL_CANCEL after CALL_RINGING",
+        purpose: "Has the operator place a call to the tester, sends CALL_RINGING, has the \
+            operator end the call before it is answered, and checks that the DUT sends \
+            CALL_CANCEL.",
+        observes: Observes::Wire,
+        duration_seconds: 5,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::cancel_after_ringing,
+    },
+    TestCase {
+        id: "CALL-58.1",
+        requirement: "CALL-58",
+        title: "Callee sends CALL_HANG_UP",
+        purpose: "Makes a call the DUT answers, has the operator end it on the DUT, and checks \
+            that the DUT sends CALL_HANG_UP.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: callees,
+        ports: 1,
+        run: callee_checks::callee_hangs_up,
+    },
+    TestCase {
+        id: "CALL-58.2",
+        requirement: "CALL-58",
+        title: "Caller sends CALL_HANG_UP",
+        purpose: "Has the operator place a call to the tester, answers it, has the operator end \
+            it on the DUT, and checks that the DUT sends CALL_HANG_UP.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: callers,
+        ports: 1,
+        run: caller_checks::caller_hangs_up,
+    },
 ];
 
 /// A test for call entities.
@@ -438,8 +909,17 @@ pub fn version_3_callees(pics: &Pics) -> Option<&'static str> {
 /// A test for callees that answer tslan-cert's calls without a person.
 pub fn auto_answering(pics: &Pics) -> Option<&'static str> {
     version_3_callees(pics).or_else(|| {
-        (!pics.calling.auto_answer)
+        (!pics.calling.answers_alone())
             .then_some("the DUT does not answer tslan-cert's calls without a person")
+    })
+}
+
+/// A test for callees whose calls from tslan-cert a person answers.
+pub fn person_callees(pics: &Pics) -> Option<&'static str> {
+    callees(pics).or_else(|| {
+        pics.calling
+            .answers_alone()
+            .then_some("the DUT answers tslan-cert's calls without a person")
     })
 }
 
@@ -483,6 +963,97 @@ pub fn preview_callees(pics: &Pics) -> Option<&'static str> {
         .or_else(|| (!pics.calling.preview).then_some("the DUT does not support call preview"))
 }
 
+/// The same, for those that ask to preview tslan-cert's calls.
+pub fn previewing_callees(pics: &Pics) -> Option<&'static str> {
+    preview_callees(pics).or_else(|| {
+        (!pics.calling.previews_tester)
+            .then_some("the DUT does not ask to preview tslan-cert's calls")
+    })
+}
+
+/// A test for call entities of protocol version 3.
+pub fn version_3_entities(pics: &Pics) -> Option<&'static str> {
+    call_entities(pics).or_else(|| {
+        (pics.calling.protocol_version < 3)
+            .then_some("the DUT speaks call protocol version 2, without the proposals of version 3")
+    })
+}
+
+/// A test for callees whose stream the tester can listen to, with one
+/// microphone.
+pub fn one_microphone_callees(pics: &Pics) -> Option<&'static str> {
+    call_stream_callees(pics).or_else(|| {
+        (!pics.calling.one_microphone).then_some("the DUT does not send sound from one microphone")
+    })
+}
+
+/// A test for callees whose streams the tester can listen to, that send
+/// pictures in H.264.
+pub fn h264_picture_callees(pics: &Pics) -> Option<&'static str> {
+    call_stream_callees(pics)
+        .or_else(|| (!pics.calling.pictures).then_some("the DUT takes calls with sound alone"))
+        .or_else(|| (!pics.video.h264).then_some("the DUT does not send pictures in H.264"))
+}
+
+/// A test for callees of protocol version 3 whose streams the tester can
+/// see.
+pub fn version_3_stream_callees(pics: &Pics) -> Option<&'static str> {
+    call_stream_callees(pics).or_else(|| version_3_callees(pics))
+}
+
+/// A test for callees whose call application has a controller of its
+/// own.
+pub fn separate_controller_callees(pics: &Pics) -> Option<&'static str> {
+    callees(pics).or_else(|| {
+        (!pics.calling.separate_controller).then_some(
+            "the DUT's call application uses its call entity's ID, so it has no controller of \
+             its own to address",
+        )
+    })
+}
+
+/// A test for call endpoints that place calls.
+pub fn callers(pics: &Pics) -> Option<&'static str> {
+    callees(pics).or_else(|| {
+        (!pics.calling.places_calls).then_some("the DUT takes calls but does not place them")
+    })
+}
+
+/// A test for callers of protocol version 3.
+pub fn version_3_callers(pics: &Pics) -> Option<&'static str> {
+    callers(pics).or_else(|| version_3_callees(pics))
+}
+
+/// A test for callers that support call preview.
+pub fn preview_callers(pics: &Pics) -> Option<&'static str> {
+    callers(pics).or_else(|| preview_callees(pics))
+}
+
+/// A test for callers that permit a preview of their calls.
+pub fn permitting_callers(pics: &Pics) -> Option<&'static str> {
+    preview_callers(pics).or_else(|| {
+        (!pics.calling.permits_preview).then_some("the DUT permits no preview of its calls")
+    })
+}
+
+/// A test for callers of protocol version 3 that may choose Class A, so
+/// that a callee can state another class.
+pub fn class_a_callers(pics: &Pics) -> Option<&'static str> {
+    version_3_callers(pics).or_else(|| {
+        (!pics.calling.class_a).then_some(
+            "the DUT sends no call stream in Class A, so a callee cannot state another class",
+        )
+    })
+}
+
+/// A test for callers that permit a preview, may choose Class A, and
+/// whose inputs the tester can see bound.
+pub fn permitting_stream_callers(pics: &Pics) -> Option<&'static str> {
+    permitting_callers(pics)
+        .or_else(|| class_a_callers(pics))
+        .or_else(|| call_stream_callees(pics))
+}
+
 /// The name tslan-cert's calls carry.
 const CALLER_NAME: &str = "tslan-cert";
 
@@ -495,18 +1066,59 @@ pub const OPERATOR_TESTS: &[&str] = &[
     "CALL-01.1",
     "CALL-02.1",
     "CALL-03.1",
+    "CALL-04.1",
     "CALL-11.1",
-    "CALL-14.1",
     "CALL-15.1",
     "CALL-17.1",
     "CALL-18.1",
     "CALL-20.1",
     "CALL-31.1",
+    "CALL-32.1",
+    "CALL-40.1",
+    "CALL-40.2",
+    "CALL-41.1",
+    "CALL-44.1",
+    "CALL-46.1",
+    "CALL-56.1",
+];
+
+/// The tests of a DUT that a person answers, which ask the operator to
+/// answer; they do not apply to one that answers alone.
+pub const PERSON_TESTS: &[&str] = &["CALL-55.1"];
+
+/// The tests that have the operator place, end or decline calls on the
+/// DUT, whether a person answers it or not.
+pub const ACTION_TESTS: &[&str] = &[
+    "CALL-14.2",
+    "CALL-29.1",
+    "CALL-36.2",
+    "CALL-38.1",
+    "CALL-39.1",
+    "CALL-40.3",
+    "CALL-41.2",
+    "CALL-42.1",
+    "CALL-44.2",
+    "CALL-45.1",
+    "CALL-46.2",
+    "CALL-50.1",
+    "CALL-52.2",
+    "CALL-54.1",
+    "CALL-56.2",
+    "CALL-57.1",
+    "CALL-58.1",
+    "CALL-58.2",
 ];
 
 /// Whether `test` needs the operator to answer its calls on the DUT.
 pub fn needs_operator(test: &str, pics: &Pics) -> bool {
-    !pics.calling.auto_answer && OPERATOR_TESTS.contains(&test)
+    !pics.calling.answers_alone()
+        && (OPERATOR_TESTS.contains(&test) || PERSON_TESTS.contains(&test))
+}
+
+/// Whether `test` needs the operator to place, end or decline calls on
+/// the DUT.
+pub fn needs_action(test: &str) -> bool {
+    ACTION_TESTS.contains(&test)
 }
 
 /// A call the DUT took, and its first CALL_RINGING.
@@ -547,7 +1159,7 @@ impl Caller {
             entity,
             peer: CallPeer::new(0, CALLER),
             evidence: vec![note(harness.now(), format!("call entity: {entity}"))],
-            person_answers: !pics.calling.auto_answer,
+            person_answers: !pics.calling.answers_alone(),
         })
     }
 
@@ -718,11 +1330,14 @@ impl Caller {
     }
 }
 
-/// What is wrong with the common fields of a response, if anything.
+/// What is wrong with the common fields of a response, if anything: they
+/// repeat the command's `message_type` and `call_id`, and carry the
+/// DUT's own protocol version, `version`.
 pub fn common_problem(
     response: &CallFrame,
     message: CallMessageType,
     call_id: u64,
+    version: u16,
 ) -> Option<String> {
     if response.message != message {
         return Some(format!(
@@ -738,8 +1353,12 @@ pub fn common_problem(
             response.call_id
         ));
     }
-    if response.version == 0 {
-        return Some(format!("answered {} in version 0", message_name(message)));
+    if response.version != version {
+        return Some(format!(
+            "answered {} in protocol version {}, where its own is {version}",
+            message_name(message),
+            response.version
+        ));
     }
     None
 }
@@ -776,24 +1395,8 @@ fn versions(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessEr
                     status_name(response.status())
                 )));
             }
-            if let Some(problem) = common_problem(&response, CallMessageType::PROBE, 0) {
-                return Err(caller.fail(format!("the DUT {problem}")));
-            }
         }
-        let Some(response) = caller.probe(harness, 0, &[])? else {
-            return Err(caller.fail("the DUT did not answer CALL_PROBE in version 0"));
-        };
-        caller.evidence.push(note(
-            response.time,
-            format!("CALL_PROBE in version 0: {}", response.describe()),
-        ));
-        if response.status() != CallStatus::BAD_ARGUMENTS.0 {
-            return Err(caller.fail(format!(
-                "the DUT answered CALL_PROBE in version 0 with {}, where §3.2 gives BAD_ARGUMENTS",
-                status_name(response.status())
-            )));
-        }
-        caller.pass("took versions 1, 3 and 255 and their unknown fields, and refused version 0")
+        caller.pass("took versions 1, 3 and 255 and their unknown fields")
     })())
 }
 
@@ -1217,12 +1820,6 @@ fn auto_answered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
                 "the DUT answered without a person, but left AUTO_ANSWERED clear in CALL_ACCEPT",
             ));
         }
-        if flags != accept_flags::AUTO_ANSWERED {
-            return Err(caller.fail(format!(
-                "the DUT set reserved accept flags {:#04x} in CALL_ACCEPT",
-                flags & !accept_flags::AUTO_ANSWERED
-            )));
-        }
         caller.pass("set AUTO_ANSWERED in the CALL_ACCEPT it sent without a person")
     })())
 }
@@ -1235,21 +1832,40 @@ fn mjpeg_size(stream: CallStream) -> Option<(u16, u16)> {
     }
 }
 
+/// Whether a side's sound is in Class A, from the samples per frame of
+/// its format (§4.6).
+pub fn sound_in_class_a(side: &SideStreams) -> bool {
+    side.streams.audio.is_some_and(|stream| {
+        matches!(stream.format.kind(), FormatKind::Aaf(_)) && !stream.format.is_class_b()
+    })
+}
+
+/// Whether two picture formats are the same: MJPEG of the same size, or
+/// H.264.
+fn same_pictures(theirs: CallStream, ours: CallStream) -> bool {
+    match (theirs.format.kind(), ours.format.kind()) {
+        (FormatKind::Cvf(Cvf::H264), FormatKind::Cvf(Cvf::H264)) => true,
+        _ => mjpeg_size(theirs).is_some() && mjpeg_size(theirs) == mjpeg_size(ours),
+    }
+}
+
 /// What is wrong with the callee's streams, given the caller's, if
-/// anything (§4.6). `class_a` is whether the callee set CLASS_A.
+/// anything (§4.6). `class_a` is whether the callee set CLASS_A. The
+/// class of each side's sound comes from its samples per frame.
 pub fn matching_problem(
     caller: &SideStreams,
     callee: &SideStreams,
     class_a: bool,
 ) -> Option<String> {
     let callee_classes = callee.stream_classes.unwrap_or(0);
-    let callee_sound_a = callee.sound_class_a();
+    let callee_sound_a = sound_in_class_a(callee);
+    let caller_sound_a = sound_in_class_a(caller);
     if callee_sound_a && !class_a {
         return Some("stated its sound in Class A without setting CLASS_A".to_owned());
     }
     if let (Some(theirs), Some(ours)) = (callee.streams.audio, caller.streams.audio) {
-        let same = theirs.format == ours.format && callee_sound_a == caller.sound_class_a();
-        let fallback = theirs.format == SOUND_CLASS_B && !callee_sound_a;
+        let same = theirs.format == ours.format;
+        let fallback = theirs.format == SOUND_CLASS_B;
         if !same && !fallback {
             return Some(format!(
                 "stated its sound as {:016x}{}, neither the caller's {:016x}{} nor the shared \
@@ -1257,23 +1873,18 @@ pub fn matching_problem(
                 theirs.format.0,
                 if callee_sound_a { " in Class A" } else { "" },
                 ours.format.0,
-                if caller.sound_class_a() {
-                    " in Class A"
-                } else {
-                    ""
-                },
+                if caller_sound_a { " in Class A" } else { "" },
             ));
         }
-        if !caller.sound_class_a() && callee_sound_a {
+        if !caller_sound_a && callee_sound_a {
             return Some("stated its sound in Class A, where the caller chose Class B".to_owned());
         }
     }
     if let (Some(theirs), Some(ours)) = (callee.streams.video, caller.streams.video) {
         let caller_classes = caller.stream_classes.unwrap_or(0);
         let picture_a = |classes: u8| classes & stream_classes::PICTURE_CLASS_A != 0;
-        let same = mjpeg_size(theirs).is_some()
-            && mjpeg_size(theirs) == mjpeg_size(ours)
-            && picture_a(callee_classes) == picture_a(caller_classes);
+        let same =
+            same_pictures(theirs, ours) && picture_a(callee_classes) == picture_a(caller_classes);
         let fallback = mjpeg_size(theirs)
             == mjpeg_size(CallStream {
                 output: 0,
@@ -1282,7 +1893,7 @@ pub fn matching_problem(
             && !picture_a(callee_classes);
         if !same && !fallback {
             return Some(format!(
-                "stated its pictures as {:016x}, neither the caller's size and class nor MJPEG \
+                "stated its pictures as {:016x}, neither the caller's format and class nor MJPEG \
                  at 720p in Class B",
                 theirs.format.0
             ));
@@ -1453,42 +2064,57 @@ fn vendor_unique_capability(
 }
 
 /// What is wrong with a CALL_PROBE answer's fields, if anything: its
-/// flags against its version and the PICS, and its name.
-pub fn probe_problem(version: u16, data: &[u8], pics: &Pics) -> Option<String> {
+/// flags, TAKES_CALLS set when the DUT takes calls, and a name field as
+/// long as its length octet says. CALL-36.1 judges the name.
+pub fn probe_problem(data: &[u8], takes_calls: bool) -> Option<String> {
     let Some((&flags, rest)) = data.split_first() else {
         return Some("answered CALL_PROBE with no flags".to_owned());
     };
-    let defined = if version >= 3 {
-        probe_flags::VERSION_3
-    } else {
-        probe_flags::VERSION_2
+    if takes_calls && flags & probe_flags::TAKES_CALLS == 0 {
+        return Some("left TAKES_CALLS clear in CALL_PROBE, though it takes calls".to_owned());
+    }
+    let Some((&length, name)) = rest.split_first() else {
+        return Some("answered CALL_PROBE with no name after its flags".to_owned());
     };
-    if flags & !defined != 0 {
+    if name.len() < usize::from(length) {
         return Some(format!(
-            "set flags {:#04x} in CALL_PROBE, reserved in version {version}",
-            flags & !defined
+            "answered CALL_PROBE with a name of {} octets, where its length octet says {length}",
+            name.len()
         ));
     }
-    if version >= 3 && pics.calling.protocol_version >= 3 {
-        let calling = &pics.calling;
-        for (claimed, flag, name) in [
-            (calling.pictures, probe_flags::PICTURES, "PICTURES"),
-            (calling.auto_answer, probe_flags::AUTO_ANSWER, "AUTO_ANSWER"),
-            (calling.class_a, probe_flags::CLASS_A, "CLASS_A"),
-        ] {
-            if claimed != (flags & flag != 0) {
-                return Some(format!(
-                    "{} {name} in CALL_PROBE, where its PICS says it {}",
-                    if claimed { "left clear" } else { "set" },
-                    if claimed { "does" } else { "does not" }
-                ));
-            }
-        }
+    None
+}
+
+/// The most octets a name may have (§3.2).
+const NAME_MOST: usize = 64;
+
+/// What is wrong with the name at the start of `data`, if anything
+/// (§3.2): one octet of length, then that many octets of UTF-8, at most
+/// 64, with no control characters.
+pub fn name_problem(data: &[u8]) -> Option<String> {
+    let Some((&length, rest)) = data.split_first() else {
+        return Some("sent no name".to_owned());
+    };
+    let length = usize::from(length);
+    if length > NAME_MOST {
+        return Some(format!("sent a name of {length} octets, over {NAME_MOST}"));
     }
-    match read_name(rest) {
-        Some(_) => None,
-        None => Some("answered CALL_PROBE without a valid name after its flags".to_owned()),
+    let Some(octets) = rest.get(..length) else {
+        return Some(format!(
+            "sent a name of {} octets, where its length octet says {length}",
+            rest.len()
+        ));
+    };
+    let Ok(name) = core::str::from_utf8(octets) else {
+        return Some("sent a name that is not UTF-8".to_owned());
+    };
+    if let Some(control) = name.chars().find(|character| character.is_control()) {
+        return Some(format!(
+            "sent the name {name:?}, with the control character U+{:04X}",
+            u32::from(control)
+        ));
     }
+    None
 }
 
 fn probe(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
@@ -1506,12 +2132,13 @@ fn probe(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError
                 status_name(response.status())
             )));
         }
-        if let Some(problem) = probe_problem(response.version, &response.data, pics) {
+        let takes_calls = pics.has_role(Role::CallEndpoint);
+        if let Some(problem) = probe_problem(&response.data, takes_calls) {
             return Err(caller.fail(format!("the DUT {problem}")));
         }
         let flags = response.data.first().copied().unwrap_or(0);
-        let name = read_name(&response.data[1..]).map_or("", |(name, _)| name);
-        caller.pass(format!("flags {flags:#04x}, name \"{name}\""))
+        let length = response.data.get(1).copied().unwrap_or(0);
+        caller.pass(format!("flags {flags:#04x}, a name of {length} octets"))
     })())
 }
 
@@ -2510,6 +3137,54 @@ pub fn dropped_between(changes: &[(Nanos, bool)], from: Nanos, until: Nanos) -> 
         .map(|(time, _)| *time)
 }
 
+/// How long the tester holds a response back, in the tests of what the
+/// DUT does before it comes.
+const HELD_RESPONSE: Nanos = 300 * MILLISECOND;
+
+/// A margin for a command that crosses the end of a call on the wire.
+const LATE_GRACE: Nanos = 250 * MILLISECOND;
+
+/// How long the tester watches for commands that should not come.
+const QUIET_WATCH: Nanos = 3 * SECOND;
+
+/// How long it waits for the DUT to act once the operator is asked to
+/// end or decline a call.
+const ACT_WAIT: Nanos = 10 * SECOND;
+
+/// Whether `message` ends a call.
+fn ends_call(message: CallMessageType) -> bool {
+    matches!(
+        message,
+        CallMessageType::CANCEL
+            | CallMessageType::HANG_UP
+            | CallMessageType::DECLINE
+            | CallMessageType::BUSY
+    )
+}
+
+/// The DUT's commands in `log` for the call `call_id`, sent at or after
+/// `after`.
+fn commands_since(log: &[CallFrame], call_id: u64, after: Nanos) -> Vec<CallFrame> {
+    log.iter()
+        .filter(|frame| frame.is_command() && frame.call_id == call_id && frame.time >= after)
+        .cloned()
+        .collect()
+}
+
+/// The first of the DUT's commands in `log` that ends the call
+/// `call_id`, sent at or after `after`.
+fn ending_since(log: &[CallFrame], call_id: u64, after: Nanos) -> Option<CallFrame> {
+    commands_since(log, call_id, after)
+        .into_iter()
+        .find(|frame| ends_call(frame.message))
+}
+
+/// The `ring_flags` of a CALL_RING, if it carries them after its name.
+fn ring_flags_of(ring: &CallFrame) -> Option<u8> {
+    let (&length, rest) = ring.data.split_first()?;
+    rest.get(usize::from(length)).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2587,13 +3262,37 @@ mod tests {
 
     #[test]
     fn a_probe_answer_needs_its_flags_and_a_name() {
-        let pics = Pics::default();
         let mut data = vec![probe_flags::VERSION_2, 3];
         data.extend_from_slice(b"Bob");
-        assert_eq!(probe_problem(2, &data, &pics), None);
-        assert!(probe_problem(2, &data[..1], &pics).is_some());
-        assert!(probe_problem(2, &[0x40, 0], &pics).is_some());
-        assert!(probe_problem(2, &[], &pics).is_some());
+        assert_eq!(probe_problem(&data, true), None);
+        assert!(probe_problem(&data[..1], true).is_some());
+        assert!(probe_problem(&data[..3], true).is_some());
+        assert!(probe_problem(&[probe_flags::APP_OPEN, 0], true).is_some());
+        assert_eq!(probe_problem(&[probe_flags::APP_OPEN, 0], false), None);
+        assert!(probe_problem(&[], true).is_some());
+    }
+
+    #[test]
+    fn a_name_is_short_utf_8_with_no_control_characters() {
+        assert_eq!(name_problem(&[3, b'B', b'o', b'b']), None);
+        assert_eq!(name_problem(&[0]), None);
+        assert!(name_problem(&[]).is_some());
+        assert!(name_problem(&[4, b'B', b'o', b'b']).is_some());
+        assert!(name_problem(&[2, 0xff, 0xfe]).is_some());
+        assert!(name_problem(&[3, b'a', b'\t', b'b']).is_some());
+        let mut long = vec![65];
+        long.extend([b'a'; 65]);
+        assert!(name_problem(&long).is_some());
+    }
+
+    #[test]
+    fn the_class_of_sound_comes_from_its_samples_per_frame() {
+        assert!(sound_in_class_a(&side(SOUND_CLASS_A, 0, false)));
+        assert!(!sound_in_class_a(&side(
+            SOUND_CLASS_B,
+            stream_classes::SOUND_CLASS_A,
+            false
+        )));
     }
 
     #[test]

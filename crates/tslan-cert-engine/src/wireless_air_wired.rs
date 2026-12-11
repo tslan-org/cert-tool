@@ -1,6 +1,8 @@
 //! AVB Wireless checks that compare the air with a capture of the access
 //! point's wired port taken at the same time: how stream frames leave the
-//! hop (§3.3, §3.8) and whether ADP and AECP cross it unchanged (§3.5).
+//! hop (§3.3, §3.8), whether ADP and AECP cross it unchanged (§3.5), and
+//! how the access point's admission shows on the air beside what its
+//! entity reports on the wired port (§3.2, §4, §5.2).
 //!
 //! The two captures may come from different machines, so their clocks
 //! need not agree. Frames are matched by content, and the offset between
@@ -9,9 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::verdict::{Evidence, Outcome};
-use crate::wireless_air::{Air, AirMsdu, carrier, is_group, push_evidence, seen};
-use crate::wireless_air_data::{stream_id, talker_advertises};
-use crate::wireless_capture::{Msdu, WiredCapture, WiredFrame};
+use crate::wireless::{
+    WirelessConfigFlags, WirelessFlags, WirelessStatus, config_response, status_response,
+};
+use crate::wireless_air::{Air, AirMsdu, carrier, is_group, is_local, push_evidence, seen, warn};
+use crate::wireless_air_data::{
+    TalkerAdvertise, TalkerDeclaration, listener_ready, stream_id, talker_advertises,
+    talker_declarations,
+};
+use crate::wireless_capture::{AirFrame, Msdu, WiredCapture, WiredFrame};
 use crate::{MacAddress, Nanos, SECOND, plural};
 
 const ETHERTYPE_AVTP: u16 = 0x22f0;
@@ -95,9 +103,43 @@ fn wired_streams(wired: &WiredCapture) -> BTreeMap<u64, Vec<&WiredFrame>> {
     found
 }
 
-/// WL-17.1: no frame leaves on the wired port with the carrier destination,
-/// and the streams stations send to the carrier leave with the destination
-/// their talker advertised.
+/// The streams stations send to the carrier, each with its first frame
+/// there.
+fn carrier_streams<'b, 'a: 'b>(
+    air: &'b Air<'a>,
+    carrier_address: MacAddress,
+) -> BTreeMap<u64, &'b AirMsdu<'a>> {
+    uplink_streams(air)
+        .into_iter()
+        .filter_map(|(id, items)| {
+            items
+                .into_iter()
+                .find(|item| item.msdu.destination == carrier_address)
+                .map(|item| (id, item))
+        })
+        .collect()
+}
+
+/// A stream's copies on the wired port from `source`.
+fn copies_from<'b>(
+    on_wire: &BTreeMap<u64, Vec<&'b WiredFrame>>,
+    id: u64,
+    source: MacAddress,
+) -> Vec<&'b WiredFrame> {
+    on_wire
+        .get(&id)
+        .map(|frames| {
+            frames
+                .iter()
+                .copied()
+                .filter(|frame| frame.ethernet.source == source)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// WL-17.1: no frame leaves on the wired port with the carrier
+/// destination, while streams that stations send to the carrier cross.
 pub fn carrier_restored(air: &Air) -> Outcome {
     let wired = match wired_capture(air) {
         Ok(wired) => wired,
@@ -127,15 +169,71 @@ pub fn carrier_restored(air: &Air) -> Outcome {
             )],
         );
     }
-    let carried: BTreeMap<u64, &AirMsdu> = uplink_streams(air)
-        .into_iter()
-        .filter_map(|(id, items)| {
-            items
-                .into_iter()
-                .find(|item| item.msdu.destination == carrier_address)
-                .map(|item| (id, item))
-        })
-        .collect();
+    let carried = carrier_streams(air, carrier_address);
+    if carried.is_empty() {
+        return air.nothing_seen("stream frame from a station to the carrier");
+    }
+    let on_wire = wired_streams(wired);
+    let mut evidence = Vec::new();
+    let mut crossed = 0;
+    for (id, item) in &carried {
+        let copies = copies_from(&on_wire, *id, item.msdu.source);
+        let Some(copy) = copies.first() else {
+            continue;
+        };
+        crossed += 1;
+        push_evidence(
+            &mut evidence,
+            seen(
+                item.frame,
+                format!("stream {} to the carrier", stream_name(*id)),
+            ),
+        );
+        push_evidence(
+            &mut evidence,
+            seen_wired(
+                copy,
+                format!(
+                    "stream {} to {}",
+                    stream_name(*id),
+                    copy.ethernet.destination
+                ),
+            ),
+        );
+    }
+    if crossed == 0 {
+        return Outcome::inconclusive(
+            format!(
+                "the wired capture holds none of the {} stations sent to the carrier: connect a \
+                 station talker to a wired listener while both captures run",
+                plural(carried.len(), "stream", "streams")
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "no frame on the wired port keeps the carrier {carrier_address}, and {} sent to it \
+             {} with another destination",
+            plural(crossed, "stream", "streams"),
+            if crossed == 1 { "crosses" } else { "cross" }
+        ),
+        evidence,
+    )
+}
+
+/// WL-45.1: each stream that stations send to the carrier leaves the
+/// wired port with the destination its talker advertised, looked up by
+/// its stream_id.
+pub fn destination_restored(air: &Air) -> Outcome {
+    let wired = match wired_capture(air) {
+        Ok(wired) => wired,
+        Err(outcome) => return outcome,
+    };
+    let Some(bssid) = air.bssid else {
+        return Outcome::inconclusive("the DUT's BSSID is not known", Vec::new());
+    };
+    let carried = carrier_streams(air, carrier(bssid));
     if carried.is_empty() {
         return air.nothing_seen("stream frame from a station to the carrier");
     }
@@ -143,19 +241,24 @@ pub fn carrier_restored(air: &Air) -> Outcome {
     let on_wire = wired_streams(wired);
     let mut evidence = Vec::new();
     let mut restored = 0;
+    let mut unadvertised = 0;
     for (id, item) in &carried {
-        let Some(copies) = on_wire.get(id) else {
+        let copies = copies_from(&on_wire, *id, item.msdu.source);
+        if copies.is_empty() {
+            continue;
+        }
+        let Some((destination, _)) = advertised.get(id) else {
+            unadvertised += 1;
             continue;
         };
-        if let Some((destination, _)) = advertised.get(id)
-            && let Some(other) = copies
-                .iter()
-                .find(|frame| frame.ethernet.destination != *destination)
+        if let Some(other) = copies
+            .iter()
+            .find(|frame| frame.ethernet.destination != *destination)
         {
             return Outcome::fail(
                 format!(
                     "the access point forwards stream {} to {}, not to {destination}, the \
-                     destination its talker advertised, which wired listeners must see (§3.3)",
+                     destination its talker advertised for that stream_id",
                     stream_name(*id),
                     other.ethernet.destination
                 ),
@@ -171,39 +274,636 @@ pub fn carrier_restored(air: &Air) -> Outcome {
         restored += 1;
         push_evidence(
             &mut evidence,
-            seen(
-                item.frame,
-                format!("stream {} to the carrier", stream_name(*id)),
-            ),
-        );
-        push_evidence(
-            &mut evidence,
             seen_wired(
                 copies[0],
                 format!(
-                    "stream {} to {}",
-                    stream_name(*id),
-                    copies[0].ethernet.destination
+                    "stream {} to {destination}, as advertised",
+                    stream_name(*id)
                 ),
             ),
         );
     }
     if restored == 0 {
-        return Outcome::inconclusive(
+        let reason = if unadvertised > 0 {
+            format!(
+                "neither capture holds the Talker Advertise of the {} that crossed: start the \
+                 captures before the talker advertises",
+                plural(unadvertised, "stream", "streams")
+            )
+        } else {
             format!(
                 "the wired capture holds none of the {} stations sent to the carrier: connect a \
                  station talker to a wired listener while both captures run",
                 plural(carried.len(), "stream", "streams")
+            )
+        };
+        return Outcome::inconclusive(reason, evidence);
+    }
+    Outcome::pass(
+        format!(
+            "{} sent to the carrier {} the wired port with the destination advertised for its \
+             stream_id",
+            plural(restored, "stream", "streams"),
+            if restored == 1 { "leaves" } else { "leave" }
+        ),
+        evidence,
+    )
+}
+
+/// WL-46.1: an access point that takes stream frames addressed to its
+/// BSSID as carrier frames goes by their stream_id and the station that
+/// advertised the stream: those it restores to the advertised destination,
+/// and no other frame to the BSSID leaves with an advertised destination.
+pub fn bssid_carrier_by_stream(air: &Air) -> Outcome {
+    let wired = match wired_capture(air) {
+        Ok(wired) => wired,
+        Err(outcome) => return outcome,
+    };
+    let Some(bssid) = air.bssid else {
+        return Outcome::inconclusive("the DUT's BSSID is not known", Vec::new());
+    };
+    let mut advertisers: BTreeMap<u64, MacAddress> = BTreeMap::new();
+    for item in air.msdus.iter().filter(|item| !item.downlink) {
+        let Some(station) = item.frame.transmitter() else {
+            continue;
+        };
+        for advertise in talker_advertises(&item.msdu) {
+            advertisers.entry(advertise.stream_id).or_insert(station);
+        }
+    }
+    let advertised = advertised(air, wired);
+    let destinations: BTreeSet<MacAddress> = advertised
+        .values()
+        .map(|(destination, _)| *destination)
+        .collect();
+    let on_wire = wired_streams(wired);
+    let mut evidence = Vec::new();
+    let mut restored = 0;
+    let mut kept_apart = 0;
+    let mut to_bssid = 0;
+    for item in air.msdus.iter().filter(|item| !item.downlink) {
+        let Some(sender) = item.frame.transmitter() else {
+            continue;
+        };
+        if item.msdu.destination != bssid {
+            continue;
+        }
+        to_bssid += 1;
+        let stream = stream_id(&item.msdu);
+        let carrier_frame = stream.is_some_and(|id| advertisers.get(&id) == Some(&sender));
+        let restored_copies: Vec<&WiredFrame> = match stream {
+            Some(id) => copies_from(&on_wire, id, sender),
+            None => wired
+                .frames
+                .iter()
+                .filter(|frame| {
+                    frame.ethernet.source == sender && frame.ethernet.payload == item.msdu.payload
+                })
+                .collect(),
+        };
+        if carrier_frame {
+            let Some(id) = stream else {
+                continue;
+            };
+            let Some((destination, _)) = advertised.get(&id) else {
+                continue;
+            };
+            if let Some(other) = restored_copies
+                .iter()
+                .find(|frame| frame.ethernet.destination != *destination)
+            {
+                return Outcome::fail(
+                    format!(
+                        "the access point forwards stream {}, sent to its BSSID by the station \
+                         that advertised it, to {}, not to the advertised {destination}",
+                        stream_name(id),
+                        other.ethernet.destination
+                    ),
+                    vec![
+                        seen(item.frame, "the stream to the BSSID"),
+                        seen_wired(other, format!("to {}", other.ethernet.destination)),
+                    ],
+                );
+            }
+            if let Some(copy) = restored_copies.first() {
+                if restored == 0 {
+                    push_evidence(
+                        &mut evidence,
+                        seen(
+                            item.frame,
+                            format!("stream {} to the BSSID", stream_name(id)),
+                        ),
+                    );
+                    push_evidence(
+                        &mut evidence,
+                        seen_wired(copy, format!("restored to {destination}")),
+                    );
+                }
+                restored += 1;
+            }
+            continue;
+        }
+        if let Some(taken) = restored_copies
+            .iter()
+            .find(|frame| destinations.contains(&frame.ethernet.destination))
+        {
+            let what = stream.map_or_else(
+                || "a frame that is no stream frame".to_owned(),
+                |id| {
+                    format!(
+                        "stream {} frames from {sender}, which did not advertise it,",
+                        stream_name(id)
+                    )
+                },
+            );
+            return Outcome::fail(
+                format!(
+                    "the access point takes {what} sent to its BSSID as carrier frames, by \
+                     their destination, and forwards them to the advertised {}: it goes by \
+                     stream_id and the advertising station",
+                    taken.ethernet.destination
+                ),
+                vec![
+                    seen(item.frame, "to the BSSID"),
+                    seen_wired(taken, format!("to {}", taken.ethernet.destination)),
+                ],
+            );
+        }
+        kept_apart += 1;
+    }
+    if restored == 0 {
+        let local = if is_local(bssid) {
+            ""
+        } else {
+            " (with a universally administered BSSID, station talkers send to the carrier, not \
+             to the BSSID itself)"
+        };
+        return Outcome::inconclusive(
+            format!(
+                "no stream frame sent to the BSSID {bssid} by its advertising station was seen \
+                 crossing the access point{local}; {} to the BSSID seen",
+                plural(to_bssid, "frame", "frames")
             ),
             evidence,
         );
     }
     Outcome::pass(
         format!(
-            "no frame on the wired port keeps the carrier {carrier_address}, and {} sent to it \
-             {} with the advertised destination",
-            plural(restored, "stream", "streams"),
-            if restored == 1 { "leaves" } else { "leave" }
+            "{} sent to the BSSID by the advertising station {} restored, and {} to the BSSID \
+             {} not taken as carrier frames",
+            plural(restored, "stream frame", "stream frames"),
+            if restored == 1 { "was" } else { "were" },
+            plural(kept_apart, "other frame", "other frames"),
+            if kept_apart == 1 { "was" } else { "were" }
+        ),
+        evidence,
+    )
+}
+
+/// The SR class priority of Class A, as IEEE 802.1Q gives it by default.
+const CLASS_A_PRIORITY: u8 = 3;
+/// How soon after CLASS_A_ALLOWED changes the access point's declarations
+/// toward stations follow, admission run again.
+const RERUN_WITHIN: Nanos = 2 * SECOND;
+/// How long after a Listener Ready a station that got none of the stream
+/// counts as unserved.
+const SERVE_WITHIN: Nanos = 2 * SECOND;
+
+/// What the access point's entity reports on its wired port: its
+/// GET_WIRELESS_STATUS responses, solicited or not, and its SUCCESS
+/// responses to SET_WIRELESS_CONFIG.
+enum Reported {
+    Status(WirelessStatus),
+    Config(WirelessConfigFlags),
+}
+
+impl Reported {
+    fn class_a_allowed(&self) -> bool {
+        match self {
+            Self::Status(status) => status.flags.contains(WirelessFlags::CLASS_A_ALLOWED),
+            Self::Config(flags) => flags.contains(WirelessConfigFlags::CLASS_A_ALLOWED),
+        }
+    }
+}
+
+/// The access point's reports in the wired capture: AECP responses from
+/// an entity that is none of the stations, a status only if it is an
+/// access point's.
+fn reported<'b>(air: &Air, wired: &'b WiredCapture) -> Vec<(&'b WiredFrame, Reported)> {
+    let mut found = Vec::new();
+    for frame in &wired.frames {
+        let ethernet = &frame.ethernet;
+        if ethernet.ethertype != ETHERTYPE_AVTP
+            || ethernet.payload.first() != Some(&SUBTYPE_AECP)
+            || air.stations.contains(&ethernet.source)
+        {
+            continue;
+        }
+        if let Some((_, status)) = status_response(&ethernet.payload) {
+            if status.access_point() {
+                found.push((frame, Reported::Status(status)));
+            }
+        } else if let Some(flags) = config_response(&ethernet.payload) {
+            found.push((frame, Reported::Config(flags)));
+        }
+    }
+    found
+}
+
+/// The wired clock's offset, air time less wired time, from the ADP and
+/// AECP PDUs seen in both captures.
+fn clock_offset(air: &Air, wired: &WiredCapture) -> Option<Nanos> {
+    let mut on_wire: BTreeMap<&[u8], Vec<Nanos>> = BTreeMap::new();
+    for frame in &wired.frames {
+        if let Some(pdu) = control_pdu(&frame.ethernet) {
+            on_wire.entry(pdu).or_default().push(frame.time);
+        }
+    }
+    let mut differences = Vec::new();
+    for item in &air.msdus {
+        if let Some(times) = control_pdu(&item.msdu).and_then(|pdu| on_wire.get(pdu)) {
+            differences.extend(times.iter().map(|time| item.frame.time - time));
+        }
+    }
+    (!differences.is_empty()).then(|| median(differences))
+}
+
+/// The Talker declarations the access point makes toward its stations,
+/// with the frames that carried them.
+fn declared_toward_stations<'a>(air: &Air<'a>) -> Vec<(&'a AirFrame, TalkerDeclaration)> {
+    air.msdus
+        .iter()
+        .filter(|item| item.downlink)
+        .flat_map(|item| {
+            let frame = item.frame;
+            talker_declarations(&item.msdu)
+                .into_iter()
+                .map(move |declaration| (frame, declaration))
+        })
+        .collect()
+}
+
+fn failure_name(code: u8) -> String {
+    match code {
+        1 => "1, insufficient bandwidth".to_owned(),
+        3 => "3, insufficient bandwidth for traffic class".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// WL-49.1: the access point's Talker Failed toward its stations, for a
+/// stream advertised on its wired port, carries failure code 3 when it
+/// does not admit the stream's Class A, else code 1.
+pub fn failure_codes(air: &Air) -> Outcome {
+    let wired = match wired_capture(air) {
+        Ok(wired) => wired,
+        Err(outcome) => return outcome,
+    };
+    let mut on_wire: BTreeMap<u64, TalkerAdvertise> = BTreeMap::new();
+    let mut failed_on_wire: BTreeSet<u64> = BTreeSet::new();
+    for frame in &wired.frames {
+        for declaration in talker_declarations(&frame.ethernet) {
+            let id = declaration.advertise.stream_id;
+            if declaration.failure.is_some() {
+                failed_on_wire.insert(id);
+            } else {
+                on_wire.entry(id).or_insert(declaration.advertise);
+            }
+        }
+    }
+    on_wire.retain(|id, _| !failed_on_wire.contains(id));
+    if on_wire.is_empty() {
+        return Outcome::inconclusive(
+            "the wired capture holds no Talker Advertise toward the access point",
+            Vec::new(),
+        );
+    }
+    let offset = clock_offset(air, wired);
+    let reports = reported(air, wired);
+    // Whether the access point admitted Class A when a frame crossed the
+    // air, if the wired capture shows it.
+    let allowed_at = |time: Nanos| -> Option<bool> {
+        let at = time - offset?;
+        reports
+            .iter()
+            .rfind(|(frame, _)| frame.time <= at)
+            .map(|(_, report)| report.class_a_allowed())
+    };
+    let mut evidence = Vec::new();
+    let mut judged: BTreeSet<u64> = BTreeSet::new();
+    for (frame, declaration) in declared_toward_stations(air) {
+        let Some(code) = declaration.failure else {
+            continue;
+        };
+        let id = declaration.advertise.stream_id;
+        let Some(advertise) = on_wire.get(&id) else {
+            continue;
+        };
+        let class_a = advertise.priority == CLASS_A_PRIORITY;
+        let admitted = if !class_a {
+            Some(true)
+        } else if !air.pics.wireless.class_a {
+            Some(false)
+        } else {
+            allowed_at(frame.time)
+        };
+        let expected: &[u8] = match admitted {
+            Some(true) => &[1],
+            Some(false) => &[3],
+            None => &[1, 3],
+        };
+        let class = if class_a { "A" } else { "B" };
+        if !expected.contains(&code) {
+            let wanted: Vec<String> = expected.iter().map(|code| failure_name(*code)).collect();
+            let why = match admitted {
+                Some(false) => "it does not admit Class A",
+                _ => "the stream does not fit",
+            };
+            return Outcome::fail(
+                format!(
+                    "the access point declares Talker Failed toward its stations for the Class \
+                     {class} stream {} with failure code {}, though {why}: §4 gives {}",
+                    stream_name(id),
+                    failure_name(code),
+                    wanted.join(" or ")
+                ),
+                vec![seen(
+                    frame,
+                    format!("Talker Failed, code {code}, for stream {}", stream_name(id)),
+                )],
+            );
+        }
+        if judged.insert(id) {
+            push_evidence(
+                &mut evidence,
+                seen(
+                    frame,
+                    format!(
+                        "Talker Failed, code {}, for the Class {class} stream {}",
+                        failure_name(code),
+                        stream_name(id)
+                    ),
+                ),
+            );
+        }
+    }
+    if judged.is_empty() {
+        return Outcome::inconclusive(
+            "the access point declared no Talker Failed toward its stations for a stream \
+             advertised on its wired port: declare Ready on more stations than its frame budget \
+             allows, or for a Class A stream while CLASS_A_ALLOWED is clear",
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "the access point's Talker Failed for {} carries the failure code §4 gives",
+            plural(judged.len(), "stream", "streams")
+        ),
+        evidence,
+    )
+}
+
+/// WL-44.1: the access point counts the listener stations it does not
+/// serve in listeners_unserved: no fewer than the stations seen declaring
+/// Listener Ready that got none of the stream.
+pub fn unserved_counted(air: &Air) -> Outcome {
+    let wired = match wired_capture(air) {
+        Ok(wired) => wired,
+        Err(outcome) => return outcome,
+    };
+    let statuses: Vec<(&WiredFrame, WirelessStatus)> = reported(air, wired)
+        .into_iter()
+        .filter_map(|(frame, report)| match report {
+            Reported::Status(status) => Some((frame, status)),
+            Reported::Config(_) => None,
+        })
+        .collect();
+    if statuses.is_empty() {
+        return Outcome::inconclusive(
+            "the wired capture holds no GET_WIRELESS_STATUS response of the access point: poll \
+             it, or register for unsolicited responses, while both captures run",
+            Vec::new(),
+        );
+    }
+    let on_wire = wired_streams(wired);
+    let end = air.frames().last().map_or(0, |frame| frame.time);
+    let mut ready: BTreeMap<(MacAddress, u64), &AirFrame> = BTreeMap::new();
+    for item in air.msdus.iter().filter(|item| !item.downlink) {
+        let Some(station) = item.frame.transmitter() else {
+            continue;
+        };
+        for id in listener_ready(&item.msdu) {
+            if on_wire.contains_key(&id) {
+                ready.entry((station, id)).or_insert(item.frame);
+            }
+        }
+    }
+    let mut unserved: BTreeMap<MacAddress, &AirFrame> = BTreeMap::new();
+    for ((station, id), declared) in &ready {
+        if declared.time + SERVE_WITHIN > end {
+            continue;
+        }
+        let served = air.msdus.iter().any(|item| {
+            item.downlink
+                && item.frame.receiver() == *station
+                && item.frame.time >= declared.time
+                && stream_id(&item.msdu) == Some(*id)
+        });
+        if !served {
+            unserved.entry(*station).or_insert(declared);
+        }
+    }
+    if unserved.is_empty() {
+        return Outcome::inconclusive(
+            format!(
+                "no station that declared Listener Ready for a stream on the wired port was left \
+                 unserved ({} seen): declare Ready on more stations than the frame budget allows",
+                plural(ready.len(), "declaration", "declarations")
+            ),
+            Vec::new(),
+        );
+    }
+    let mut evidence: Vec<Evidence> = Vec::new();
+    for (station, declared) in &unserved {
+        push_evidence(
+            &mut evidence,
+            seen(
+                declared,
+                format!("{station} declares Listener Ready and gets no stream frame"),
+            ),
+        );
+    }
+    let counted = statuses
+        .iter()
+        .filter(|(_, status)| status.listeners_unserved != 0xff)
+        .max_by_key(|(_, status)| status.listeners_unserved);
+    let Some((frame, status)) = counted else {
+        return warn(
+            format!(
+                "the access point reports listeners_unserved as not known (0xFF), though {} \
+                 that declared Listener Ready got none of the stream",
+                plural(unserved.len(), "station", "stations")
+            ),
+            evidence,
+        );
+    };
+    push_evidence(
+        &mut evidence,
+        seen_wired(
+            frame,
+            format!(
+                "GET_WIRELESS_STATUS: listeners_unserved {}",
+                status.listeners_unserved
+            ),
+        ),
+    );
+    if usize::from(status.listeners_unserved) < unserved.len() {
+        return warn(
+            format!(
+                "the access point counts at most {} unserved, though {} that declared Listener \
+                 Ready got none of the stream",
+                plural(
+                    usize::from(status.listeners_unserved),
+                    "listener",
+                    "listeners"
+                ),
+                plural(unserved.len(), "station", "stations")
+            ),
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "listeners_unserved reaches {}, and {} that declared Listener Ready got none of the \
+             stream",
+            status.listeners_unserved,
+            plural(unserved.len(), "station", "stations")
+        ),
+        evidence,
+    )
+}
+
+/// WL-54.2: after CLASS_A_ALLOWED changes, the access point runs
+/// admission again for the Class A streams it already declares toward its
+/// stations: within 2 s each such declaration changes between Talker
+/// Failed and Talker Advertise, or its failure code changes.
+pub fn admission_rerun(air: &Air) -> Outcome {
+    let wired = match wired_capture(air) {
+        Ok(wired) => wired,
+        Err(outcome) => return outcome,
+    };
+    let mut changes: Vec<(&WiredFrame, bool)> = Vec::new();
+    let mut state: Option<bool> = None;
+    for (frame, report) in reported(air, wired) {
+        let allowed = report.class_a_allowed();
+        if state.is_some_and(|known| known != allowed) {
+            changes.push((frame, allowed));
+        }
+        state = Some(allowed);
+    }
+    if changes.is_empty() {
+        return Outcome::inconclusive(
+            "the wired capture shows no change of CLASS_A_ALLOWED: read GET_WIRELESS_STATUS, \
+             then change the flag with SET_WIRELESS_CONFIG, while both captures run",
+            Vec::new(),
+        );
+    }
+    let Some(offset) = clock_offset(air, wired) else {
+        return Outcome::inconclusive(
+            "no ADP or AECP frame is in both captures, so their clocks cannot be aligned",
+            Vec::new(),
+        );
+    };
+    let mut declared: BTreeMap<u64, Vec<(&AirFrame, Option<u8>)>> = BTreeMap::new();
+    for (frame, declaration) in declared_toward_stations(air) {
+        if declaration.advertise.priority == CLASS_A_PRIORITY {
+            declared
+                .entry(declaration.advertise.stream_id)
+                .or_default()
+                .push((frame, declaration.failure));
+        }
+    }
+    if declared.is_empty() {
+        return Outcome::inconclusive(
+            "the access point declares no Class A stream toward its stations",
+            Vec::new(),
+        );
+    }
+    let kind = |failure: Option<u8>| {
+        failure.map_or_else(
+            || "Talker Advertise".to_owned(),
+            |code| format!("Talker Failed, code {code}"),
+        )
+    };
+    let mut evidence = Vec::new();
+    let mut rerun = 0;
+    for (change, allowed) in &changes {
+        let at = change.time + offset;
+        let state = if *allowed { "set" } else { "clear" };
+        for (id, list) in &declared {
+            let Some((_, before)) = list.iter().rfind(|(frame, _)| frame.time < at) else {
+                continue;
+            };
+            let mut within = list
+                .iter()
+                .filter(|(frame, _)| frame.time >= at && frame.time <= at + RERUN_WITHIN);
+            if let Some((frame, after)) = within.find(|(_, after)| after != before) {
+                rerun += 1;
+                push_evidence(
+                    &mut evidence,
+                    seen_wired(change, format!("CLASS_A_ALLOWED made {state}")),
+                );
+                push_evidence(
+                    &mut evidence,
+                    seen(
+                        frame,
+                        format!(
+                            "stream {} declared {}, after {}",
+                            stream_name(*id),
+                            kind(*after),
+                            kind(*before)
+                        ),
+                    ),
+                );
+                continue;
+            }
+            let later = list
+                .iter()
+                .find(|(frame, _)| frame.time > at + RERUN_WITHIN);
+            let stale = match (allowed, before) {
+                (true, Some(3)) | (false, None) => later,
+                _ => None,
+            };
+            if let Some((frame, _)) = stale {
+                return Outcome::fail(
+                    format!(
+                        "CLASS_A_ALLOWED was made {state}, and 2 s on the access point still \
+                         declares the Class A stream {} toward its stations as {}: it applies a \
+                         change of the flag to streams already declared, admission run again",
+                        stream_name(*id),
+                        kind(*before)
+                    ),
+                    vec![
+                        seen_wired(change, format!("CLASS_A_ALLOWED made {state}")),
+                        seen(frame, format!("still {}", kind(*before))),
+                    ],
+                );
+            }
+        }
+    }
+    if rerun == 0 {
+        return Outcome::inconclusive(
+            "no Class A stream was declared toward the stations on both sides of a change of \
+             CLASS_A_ALLOWED",
+            evidence,
+        );
+    }
+    Outcome::pass(
+        format!(
+            "after {} of CLASS_A_ALLOWED, the Class A streams' declarations toward the stations \
+             followed within 2 s",
+            plural(changes.len(), "change", "changes")
         ),
         evidence,
     )
@@ -626,7 +1326,8 @@ fn follow(
 
 #[cfg(test)]
 mod tests {
-    use atdecc::{AdpMessageType, Adpdu, EntityId};
+    use atdecc::wireless::{WIRELESS_PROTOCOL_ID, WirelessCommandType};
+    use atdecc::{AdpMessageType, Adpdu, AecpHeader, AecpMessageType, EntityId, VendorUniquePdu};
 
     use super::*;
     use crate::pics::{Pics, WirelessMode};
@@ -635,6 +1336,8 @@ mod tests {
     use crate::wireless_capture::build::{self, Data, Direction};
 
     const STREAM: u64 = 0xfc01_2cfd_8000_0001;
+    const SECOND_STREAM: u64 = 0xfc01_2cfd_8000_0002;
+    const SECOND_MAAP: MacAddress = MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, 0x35]);
     const STATION_ENTITY: u64 = 0xfc01_2cff_fefd_8000;
     const WIRED_ENTITY: u64 = 0x001b_21ff_fe00_0007;
     const CONTROLLER_ENTITY: u64 = 0x9c6b_00ff_fe30_9a2b;
@@ -680,8 +1383,12 @@ mod tests {
     }
 
     fn aaf() -> Vec<u8> {
+        aaf_of(STREAM)
+    }
+
+    fn aaf_of(stream: u64) -> Vec<u8> {
         let mut octets = vec![0x02, 0x81, 7, 0];
-        octets.extend_from_slice(&STREAM.to_be_bytes());
+        octets.extend_from_slice(&stream.to_be_bytes());
         octets.extend_from_slice(&[0; 8]);
         octets.extend_from_slice(&96u16.to_be_bytes());
         octets.extend_from_slice(&[0, 0]);
@@ -691,7 +1398,11 @@ mod tests {
 
     /// An MSRPDU with one Talker Advertise of the stream.
     fn talker_advertise(destination: MacAddress, priority: u8) -> Vec<u8> {
-        let mut value = STREAM.to_be_bytes().to_vec();
+        talker_advertise_of(STREAM, destination, priority)
+    }
+
+    fn talker_advertise_of(stream: u64, destination: MacAddress, priority: u8) -> Vec<u8> {
+        let mut value = stream.to_be_bytes().to_vec();
         value.extend_from_slice(&destination.0);
         value.extend_from_slice(&2u16.to_be_bytes());
         value.extend_from_slice(&224u16.to_be_bytes());
@@ -800,7 +1511,9 @@ mod tests {
     fn without_a_wired_capture_these_are_inconclusive() {
         let mut capture = streaming(5, MAAP, 2);
         capture.wired.clear();
-        for id in ["WL-17.1", "WL-28.1", "WL-19.1"] {
+        for id in [
+            "WL-17.1", "WL-45.1", "WL-28.1", "WL-19.1", "WL-44.1", "WL-49.1", "WL-54.2",
+        ] {
             let (verdict, summary) = capture.verdict(&ap(), id);
             assert_eq!(verdict, Verdict::Inconclusive, "{id}");
             assert!(summary.contains("--wired"), "{id}: {summary}");
@@ -819,8 +1532,7 @@ mod tests {
         assert!(summary.contains("unchanged"), "{summary}");
         let elsewhere = MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x99, 0x99]);
         let (verdict, summary) = streaming(5, elsewhere, 2).verdict(&ap(), "WL-17.1");
-        assert_eq!(verdict, Verdict::Fail);
-        assert!(summary.contains("advertised"), "{summary}");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
     }
 
     #[test]
@@ -870,5 +1582,410 @@ mod tests {
         let (verdict, summary) = capture.verdict(&ap(), "WL-19.1");
         assert_eq!(verdict, Verdict::Fail);
         assert!(summary.contains("group addressed"), "{summary}");
+    }
+
+    #[test]
+    fn the_advertised_destination_is_restored() {
+        let good = streaming(5, MAAP, 2);
+        let (verdict, summary) = good.verdict(&ap(), "WL-45.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let elsewhere = MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x99, 0x99]);
+        let (verdict, summary) = streaming(5, elsewhere, 2).verdict(&ap(), "WL-45.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("advertised"), "{summary}");
+    }
+
+    /// Two streams from the station, each advertised with its own
+    /// destination, and their wired copies: with `by_station`, both to the
+    /// first stream's destination.
+    fn two_streams(by_station: bool) -> Builder {
+        let mut capture = bss();
+        for (stream, destination) in [(STREAM, MAAP), (SECOND_STREAM, SECOND_MAAP)] {
+            capture.add(
+                ms(5),
+                uplink(
+                    NEAREST_BRIDGE,
+                    0,
+                    0x22ea,
+                    &talker_advertise_of(stream, destination, 2),
+                ),
+            );
+            let restored = if by_station { MAAP } else { destination };
+            for index in 0..5 {
+                let at = SECOND + ms(index);
+                capture.add(
+                    at,
+                    uplink(carrier(BSSID), 2, ETHERTYPE_AVTP, &aaf_of(stream)),
+                );
+                let copy = build::ethernet(
+                    restored,
+                    STATION,
+                    Some((2, 2)),
+                    ETHERTYPE_AVTP,
+                    &aaf_of(stream),
+                );
+                capture.add_wired(at + ms(1) - BEHIND, copy);
+            }
+        }
+        capture
+    }
+
+    #[test]
+    fn each_stream_is_restored_by_its_stream_id() {
+        let (verdict, summary) = two_streams(false).verdict(&ap(), "WL-45.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        assert!(summary.starts_with("2 streams"), "{summary}");
+        // restores-by-station
+        let (verdict, summary) = two_streams(true).verdict(&ap(), "WL-45.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(
+            summary.contains(&format!("{SECOND_STREAM:016x}")),
+            "{summary}"
+        );
+    }
+
+    /// A locally administered BSSID, its own carrier.
+    const LOCAL_BSSID: MacAddress = MacAddress([0x32, 0xed, 0xa0, 0x11, 0x22, 0x33]);
+
+    fn uplink_to_local(
+        station: MacAddress,
+        destination: MacAddress,
+        ethertype: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let fields = Data {
+            direction: Direction::Uplink,
+            bssid: LOCAL_BSSID,
+            station,
+            other: destination,
+            tid: 0,
+            power_management: false,
+            protected: false,
+            sequence: 1,
+        };
+        build::data(&fields, ethertype, None, payload)
+    }
+
+    /// The station streams to the BSSID, a stream it advertised; another
+    /// station sends frames of the same stream to the BSSID, which, with
+    /// `taken`, also leave with the advertised destination.
+    fn bssid_traffic(taken: bool) -> Builder {
+        let mut capture = Builder::default();
+        capture.add(0, build::beacon(LOCAL_BSSID, 0, 1, &[]));
+        capture.add(0, uplink_to_local(STATION, WIRED, 0x0800, &[0x45]));
+        capture.add(
+            12 * SECOND,
+            uplink_to_local(STATION, WIRED, 0x0800, &[0x45]),
+        );
+        let filler = build::ethernet(WIRED, CONTROLLER, None, 0x0800, &[0x45]);
+        capture.add_wired(-BEHIND, filler.clone());
+        capture.add_wired(12 * SECOND - BEHIND, filler);
+        capture.add(
+            ms(5),
+            uplink_to_local(STATION, NEAREST_BRIDGE, 0x22ea, &talker_advertise(MAAP, 2)),
+        );
+        for index in 0..5 {
+            let at = SECOND + ms(index);
+            capture.add(
+                at,
+                uplink_to_local(STATION, LOCAL_BSSID, ETHERTYPE_AVTP, &aaf()),
+            );
+            capture.add_wired(
+                at + ms(1) - BEHIND,
+                build::ethernet(MAAP, STATION, Some((2, 2)), ETHERTYPE_AVTP, &aaf()),
+            );
+            let stray = at + ms(50);
+            capture.add(
+                stray,
+                uplink_to_local(OTHER_STATION, LOCAL_BSSID, ETHERTYPE_AVTP, &aaf()),
+            );
+            if taken {
+                capture.add_wired(
+                    stray + ms(1) - BEHIND,
+                    build::ethernet(MAAP, OTHER_STATION, Some((2, 2)), ETHERTYPE_AVTP, &aaf()),
+                );
+            }
+        }
+        capture
+    }
+
+    #[test]
+    fn bssid_carrier_frames_go_by_stream_and_advertiser() {
+        let mut pics = ap();
+        pics.wireless.mac = LOCAL_BSSID.to_string();
+        pics.wireless.bssid_carrier = true;
+        let (verdict, summary) = bssid_traffic(false).verdict(&pics, "WL-46.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // bssid-traffic-taken-as-carrier
+        let (verdict, summary) = bssid_traffic(true).verdict(&pics, "WL-46.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("did not advertise"), "{summary}");
+        let (verdict, _) = streaming(5, MAAP, 2).verdict(&ap(), "WL-46.1");
+        assert_eq!(verdict, Verdict::NotApplicable);
+    }
+
+    /// The access point's MAC address on its wired port.
+    const AP_WIRED: MacAddress = MacAddress([0x30, 0xed, 0xa0, 0x11, 0x22, 0x30]);
+    const AP_ENTITY: u64 = 0x30ed_a0ff_fe11_2230;
+
+    /// The access point's response, from its wired port, to a status query
+    /// command of `command`, carrying `data`.
+    fn wireless_response(command: WirelessCommandType, unsolicited: bool, data: &[u8]) -> Vec<u8> {
+        let mut payload = (command.0 | if unsolicited { 0x8000 } else { 0 })
+            .to_be_bytes()
+            .to_vec();
+        payload.extend_from_slice(data);
+        let response = VendorUniquePdu {
+            header: AecpHeader {
+                message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
+                status: 0,
+                target_entity_id: EntityId(AP_ENTITY),
+                controller_entity_id: EntityId(CONTROLLER_ENTITY),
+                sequence_id: 1,
+            },
+            protocol_id: WIRELESS_PROTOCOL_ID,
+            payload: &payload,
+        };
+        let mut octets = vec![0; 256];
+        let length = response.encode(&mut octets).unwrap();
+        octets.truncate(length);
+        build::ethernet(CONTROLLER, AP_WIRED, None, ETHERTYPE_AVTP, &octets)
+    }
+
+    /// GET_WIRELESS_STATUS of an access point with `listeners_unserved` and
+    /// CLASS_A_ALLOWED as `class_a`.
+    fn status_report(listeners_unserved: u8, class_a: bool) -> Vec<u8> {
+        let mut status = WirelessStatus::decode(&[0; WirelessStatus::LEN]).unwrap();
+        status.interface = 1;
+        status.flags = if class_a {
+            WirelessFlags(WirelessFlags::ACCESS_POINT.0 | WirelessFlags::CLASS_A_ALLOWED.0)
+        } else {
+            WirelessFlags::ACCESS_POINT
+        };
+        status.listeners_unserved = listeners_unserved;
+        wireless_response(
+            WirelessCommandType::GET_WIRELESS_STATUS,
+            false,
+            &status.to_bytes(),
+        )
+    }
+
+    /// A SET_WIRELESS_CONFIG response with CLASS_A_ALLOWED as `class_a`.
+    fn config_report(class_a: bool) -> Vec<u8> {
+        let flags = if class_a {
+            WirelessConfigFlags::CLASS_A_ALLOWED.0
+        } else {
+            0
+        };
+        wireless_response(
+            WirelessCommandType::SET_WIRELESS_CONFIG,
+            false,
+            &[0, 1, flags, 0, 0, 0],
+        )
+    }
+
+    /// An MSRPDU in which a station declares Listener Ready for the stream.
+    fn listener_ready_pdu() -> Vec<u8> {
+        let mut vectors = 1u16.to_be_bytes().to_vec();
+        vectors.extend_from_slice(&STREAM.to_be_bytes());
+        vectors.push(36);
+        vectors.push(2 << 6);
+        vectors.extend_from_slice(&[0, 0]);
+        let mut octets = vec![0, 3, 8];
+        octets.extend_from_slice(&(vectors.len() as u16).to_be_bytes());
+        octets.extend_from_slice(&vectors);
+        octets.extend_from_slice(&[0, 0]);
+        octets
+    }
+
+    fn uplink_from(
+        station: MacAddress,
+        destination: MacAddress,
+        ethertype: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let fields = Data {
+            direction: Direction::Uplink,
+            bssid: BSSID,
+            station,
+            other: destination,
+            tid: 0,
+            power_management: false,
+            protected: false,
+            sequence: 1,
+        };
+        build::data(&fields, ethertype, None, payload)
+    }
+
+    /// Two stations declare Listener Ready for a wired talker's stream at
+    /// 1 s; the access point serves only the first, and reports
+    /// `listeners_unserved` at 5 s.
+    fn one_unserved(listeners_unserved: u8) -> Builder {
+        let mut capture = bss();
+        for station in [STATION, OTHER_STATION] {
+            capture.add(
+                SECOND,
+                uplink_from(station, NEAREST_BRIDGE, 0x22ea, &listener_ready_pdu()),
+            );
+        }
+        for index in 0..40 {
+            let at = ms(250) * index + ms(3);
+            capture.add_wired(
+                at - BEHIND,
+                build::ethernet(MAAP, WIRED, Some((2, 2)), ETHERTYPE_AVTP, &aaf()),
+            );
+            if at > ms(1200) {
+                capture.add(at + ms(1), downlink(STATION, WIRED, &aaf()));
+            }
+        }
+        capture.add_wired(
+            5 * SECOND - BEHIND,
+            status_report(listeners_unserved, false),
+        );
+        capture
+    }
+
+    #[test]
+    fn unserved_listeners_are_counted() {
+        let (verdict, summary) = one_unserved(1).verdict(&ap(), "WL-44.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // unserved-not-counted
+        let (verdict, summary) = one_unserved(0).verdict(&ap(), "WL-44.1");
+        assert_eq!(verdict, Verdict::Warn);
+        assert!(summary.contains("at most 0"), "{summary}");
+        let (verdict, summary) = one_unserved(0xff).verdict(&ap(), "WL-44.1");
+        assert_eq!(verdict, Verdict::Warn);
+        assert!(summary.contains("not known"), "{summary}");
+        let mut silent = one_unserved(1);
+        silent.wired.retain(|(_, frame)| {
+            !frame
+                .windows(8)
+                .any(|window| window == AP_ENTITY.to_be_bytes())
+        });
+        let (verdict, _) = silent.verdict(&ap(), "WL-44.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    /// An MSRPDU declaring Talker Failed for the stream with `code`.
+    fn talker_failed(priority: u8, code: u8) -> Vec<u8> {
+        let mut value = STREAM.to_be_bytes().to_vec();
+        value.extend_from_slice(&MAAP.0);
+        value.extend_from_slice(&2u16.to_be_bytes());
+        value.extend_from_slice(&224u16.to_be_bytes());
+        value.extend_from_slice(&1u16.to_be_bytes());
+        value.push(priority << 5);
+        value.extend_from_slice(&[0, 0, 0x7a, 0x12]);
+        value.extend_from_slice(&[0x80, 0, 0x30, 0xed, 0xa0, 0x11, 0x22, 0x30]);
+        value.push(code);
+        let mut vectors = 1u16.to_be_bytes().to_vec();
+        vectors.extend_from_slice(&value);
+        vectors.extend_from_slice(&[36, 0, 0]);
+        let mut octets = vec![0, 2, 34];
+        octets.extend_from_slice(&(vectors.len() as u16).to_be_bytes());
+        octets.extend_from_slice(&vectors);
+        octets.extend_from_slice(&[0, 0]);
+        octets
+    }
+
+    /// A wired talker's stream advertised at `priority`, and the access
+    /// point's Talker Failed with `code` toward its stations.
+    fn failed_toward_stations(priority: u8, code: u8) -> Builder {
+        let mut capture = bss();
+        capture.add_wired(
+            ms(500) - BEHIND,
+            build::ethernet(
+                NEAREST_BRIDGE,
+                WIRED,
+                None,
+                0x22ea,
+                &talker_advertise(MAAP, priority),
+            ),
+        );
+        for index in 1..4 {
+            let failed = talker_failed(priority, code);
+            capture.add(SECOND * index, downlink_msrp(&failed));
+        }
+        capture
+    }
+
+    fn downlink_msrp(payload: &[u8]) -> Vec<u8> {
+        let fields = Data {
+            direction: Direction::Downlink,
+            bssid: BSSID,
+            station: NEAREST_BRIDGE,
+            other: BSSID,
+            tid: 0,
+            power_management: false,
+            protected: false,
+            sequence: 1,
+        };
+        build::data(&fields, 0x22ea, None, payload)
+    }
+
+    #[test]
+    fn talker_failed_codes_follow_the_class() {
+        let pics = ap();
+        let (verdict, summary) = failed_toward_stations(3, 3).verdict(&pics, "WL-49.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        // class-a-failed-as-bandwidth
+        let (verdict, summary) = failed_toward_stations(3, 1).verdict(&pics, "WL-49.1");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("does not admit Class A"), "{summary}");
+        let (verdict, summary) = failed_toward_stations(2, 1).verdict(&pics, "WL-49.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let (verdict, _) = failed_toward_stations(2, 3).verdict(&pics, "WL-49.1");
+        assert_eq!(verdict, Verdict::Fail);
+        let mut no_wired = failed_toward_stations(3, 3);
+        no_wired.wired.clear();
+        let (verdict, _) = no_wired.verdict(&pics, "WL-49.1");
+        assert_eq!(verdict, Verdict::Inconclusive);
+    }
+
+    /// CLASS_A_ALLOWED read clear at 2 s and set at 6 s, with ADP crossing
+    /// to align the clocks; the Class A stream declared Failed, code 3,
+    /// every 2 s from 1 s, and after the change Advertise, or with `stuck`
+    /// Failed still.
+    fn class_a_change(stuck: bool) -> Builder {
+        let mut capture = bss();
+        for index in 1..=5u32 {
+            let at = 2 * SECOND * i128::from(index);
+            let station_adp = adp(STATION_ENTITY, index);
+            capture.add(at, uplink(ADP_GROUP, 0, ETHERTYPE_AVTP, &station_adp));
+            capture.add_wired(
+                at + ms(2) - BEHIND,
+                build::ethernet(ADP_GROUP, STATION, None, ETHERTYPE_AVTP, &station_adp),
+            );
+        }
+        capture.add_wired(2 * SECOND - BEHIND, status_report(0, false));
+        capture.add_wired(6 * SECOND - BEHIND, config_report(true));
+        for index in 0..6 {
+            let at = SECOND + 2 * SECOND * index;
+            let declaration = if at < 6 * SECOND || stuck {
+                talker_failed(3, 3)
+            } else {
+                talker_advertise(MAAP, 3)
+            };
+            capture.add(at, downlink_msrp(&declaration));
+        }
+        capture.add(
+            6 * SECOND + ms(300),
+            downlink_msrp(&if stuck {
+                talker_failed(3, 3)
+            } else {
+                talker_advertise(MAAP, 3)
+            }),
+        );
+        capture
+    }
+
+    #[test]
+    fn a_class_a_change_reruns_admission() {
+        let (verdict, summary) = class_a_change(false).verdict(&ap(), "WL-54.2");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let (verdict, summary) = class_a_change(true).verdict(&ap(), "WL-54.2");
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(summary.contains("still declares"), "{summary}");
+        let (verdict, _) = streaming(5, MAAP, 2).verdict(&ap(), "WL-54.2");
+        assert_eq!(verdict, Verdict::Inconclusive);
     }
 }

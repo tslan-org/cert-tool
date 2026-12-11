@@ -124,7 +124,8 @@ fn tscf_payload(
             message_type: ACF_GPC,
             interval: pics.robotics.cycle_period(),
             values: vec![0.25, -0.5, 1.0, 0.0],
-            short_frame_size,
+            short_frame_size: crate::tscf::fault(fault)
+                == Some(TscfFault::ControllerFrameSizeShort),
         }));
     }
     None

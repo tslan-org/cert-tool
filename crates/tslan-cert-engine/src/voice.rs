@@ -515,6 +515,13 @@ impl Event {
         })
     }
 
+    /// The `event_sequence` of the event after one numbered `previous`
+    /// (§4.6): one more, starting at 1 after 0 (no event yet) and wrapping
+    /// from `0xFFFF` to 1.
+    pub fn next_sequence(previous: u16) -> u16 {
+        previous.checked_add(1).unwrap_or(1)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut data = vec![0; Self::LEN];
         data[0..2].copy_from_slice(&self.event_sequence.to_be_bytes());
@@ -523,6 +530,34 @@ impl Event {
         data[4..12].copy_from_slice(&self.event_time.to_be_bytes());
         data[12..16].copy_from_slice(&self.event_span_ns.to_be_bytes());
         data
+    }
+}
+
+/// The event types of VOICE_EVENT (§4.6).
+pub mod event_type {
+    /// No event yet.
+    pub const NONE: u8 = 0;
+    pub const WAKE_WORD: u8 = 1;
+    pub const BUTTON_DOWN: u8 = 2;
+    pub const BUTTON_UP: u8 = 3;
+    pub const LOCAL_PLAYBACK_START: u8 = 4;
+    pub const LOCAL_PLAYBACK_STOP: u8 = 5;
+    pub const MIC_MUTED: u8 = 6;
+    pub const MIC_UNMUTED: u8 = 7;
+
+    /// The name of an event type, for messages.
+    pub fn name(event_type: u8) -> String {
+        match event_type {
+            NONE => "no event".to_owned(),
+            WAKE_WORD => "WAKE_WORD".to_owned(),
+            BUTTON_DOWN => "BUTTON_DOWN".to_owned(),
+            BUTTON_UP => "BUTTON_UP".to_owned(),
+            LOCAL_PLAYBACK_START => "LOCAL_PLAYBACK_START".to_owned(),
+            LOCAL_PLAYBACK_STOP => "LOCAL_PLAYBACK_STOP".to_owned(),
+            MIC_MUTED => "MIC_MUTED".to_owned(),
+            MIC_UNMUTED => "MIC_UNMUTED".to_owned(),
+            other => format!("reserved type {other}"),
+        }
     }
 }
 
@@ -977,5 +1012,12 @@ mod tests {
             answers: vec![answer(200, AemStatus::IN_PROGRESS)],
         };
         assert_eq!(unfinished.last(), None);
+    }
+
+    #[test]
+    fn event_sequences_start_at_1_and_skip_0() {
+        assert_eq!(Event::next_sequence(0), 1);
+        assert_eq!(Event::next_sequence(41), 42);
+        assert_eq!(Event::next_sequence(0xffff), 1);
     }
 }

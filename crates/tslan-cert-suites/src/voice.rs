@@ -11,7 +11,8 @@ use atdecc::stream_format::FormatKind;
 use atdecc::{AemCommandType, AemStatus, DescriptorType, EntityId, StreamFormat};
 use tslan_cert_engine::atdecc::{Atdecc, AtdeccError, Entity};
 use tslan_cert_engine::peer::Control;
-use tslan_cert_engine::pics::Restart;
+use tslan_cert_engine::playback::{SILENCE, level};
+use tslan_cert_engine::restart::{self, RestartError, restartable};
 use tslan_cert_engine::srp::{AafHeader, SrpPeer, StreamFrame};
 use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::voice::{
@@ -21,11 +22,12 @@ use tslan_cert_engine::voice::{
 };
 use tslan_cert_engine::voice_endpoint::{CommandKind, EndpointPeer, ReceivedCommand};
 use tslan_cert_engine::voice_streams::{
-    INT_32BIT, STREAM_WAIT, carries_sound, listen_to_output, neighbor, stop_listening,
+    INT_32BIT, STREAM_WAIT, aaf_samples, carries_sound, listen_to_output, neighbor, stop_listening,
     stream_samples, wait_for_restart,
 };
 use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, Verdict, milliseconds,
+    Evidence, Harness, HarnessError, MILLISECOND, Nanos, OperatorTask, Outcome, SECOND, Verdict,
+    milliseconds,
 };
 
 use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
@@ -62,7 +64,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     },
 ];
 
-pub static TESTS: [TestCase; 14] = [
+pub static TESTS: [TestCase; 23] = [
     TestCase {
         id: "VA-01.1",
         requirement: "VA-01",
@@ -131,9 +133,9 @@ pub static TESTS: [TestCase; 14] = [
         requirement: "VA-07",
         title: "Voice activity byte on channel 1",
         purpose: "If the voice unit sets AUX, sets its capture stream to a bit_depth of 32, \
-            listens to it for 2 s and checks that only channel 1 carries a low byte, with only \
-            the bits its capabilities allow. Inconclusive when no one speaks near the DUT, \
-            since the byte is then zero.",
+            listens to it for 2 s and checks that only channel 1 carries a low byte. \
+            Inconclusive when no one speaks near the DUT, since the byte is then zero. VA-19.1 \
+            checks the byte's bits.",
         observes: Observes::WireAndManagement,
         duration_seconds: 6,
         applies: voice_stream_endpoints,
@@ -186,12 +188,11 @@ pub static TESTS: [TestCase; 14] = [
         purpose: "Listens to the capture stream, closes the capture gate with SET_VOICE_STATE, \
             and checks over 1 s that the stream keeps running and advertised, every sample \
             zero from 50 ms after the gate closed. Then closes both gates, restarts the DUT \
-            with REBOOT, waits until its MRP shows it back, and checks with GET_VOICE_STATUS \
-            that both gates are open. Inconclusive after the first part when the DUT cannot be \
-            restarted with REBOOT.",
+            with REBOOT or by asking the operator, as its PICS says, waits until its MRP shows \
+            it back, and checks with GET_VOICE_STATUS that both gates are open.",
         observes: Observes::WireAndManagement,
         duration_seconds: 16,
-        applies: voice_stream_endpoints,
+        applies: restartable_stream_endpoints,
         ports: 1,
         run: gates,
     },
@@ -245,6 +246,132 @@ pub static TESTS: [TestCase; 14] = [
         applies: assistants,
         ports: 1,
         run: status_polling,
+    },
+    TestCase {
+        id: "VA-19.1",
+        requirement: "VA-19",
+        title: "Voice activity byte zero in silence",
+        purpose: "If the voice unit sets AUX, sets its capture stream to a bit_depth of 32, \
+            listens to it for 3 s and checks that channel 1's voice activity byte sets only the \
+            bits its capabilities allow, and is zero in every sample once channel 1 has been \
+            below -60 dBFS for 800 ms: 300 ms, and 500 ms of hangover. Inconclusive when the \
+            room is never that quiet.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 7,
+        applies: voice_stream_endpoints,
+        ports: 1,
+        run: byte_in_silence,
+    },
+    TestCase {
+        id: "VA-20.1",
+        requirement: "VA-20",
+        title: "Reserved bits and fields zero",
+        purpose: "Sends each of the four voice commands for the voice unit and checks that the \
+            responses leave the MIX bit, the other reserved flags and every reserved field \
+            zero.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 1,
+        applies: voice_endpoints,
+        ports: 1,
+        run: reserved_fields,
+    },
+    TestCase {
+        id: LOCAL_SOUND,
+        requirement: "VA-21",
+        title: "Own sound ducked; indicator shown",
+        purpose: "If the voice unit sets INDICATOR, sets another indicator state and asks the \
+            operator whether the DUT shows it. If it sets LOCAL_PLAYBACK, asks the operator to \
+            make the DUT play its own sound, waits for LOCAL_PLAYING, then sets DUCK_LOCAL and \
+            STOP_LOCAL, and checks with the audio input that the sound falls by the ducking \
+            level within 3 dB and then stops; without an audio input, asks the operator.",
+        observes: Observes::WireAndOutputs,
+        duration_seconds: 10,
+        applies: voice_endpoints,
+        ports: 1,
+        run: local_sound_and_indicator,
+    },
+    TestCase {
+        id: "VA-22.1",
+        requirement: "VA-22",
+        title: "SET_VOICE_STATE answers the result",
+        purpose: "Sets DUCK_LOCAL, STOP_LOCAL and another indicator state with SET_VOICE_STATE \
+            and checks that the response, and GET_VOICE_STATUS after it, carry that state, \
+            whether or not the DUT can act on those fields.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 1,
+        applies: voice_endpoints,
+        ports: 1,
+        run: state_response,
+    },
+    TestCase {
+        id: "VA-23.1",
+        requirement: "VA-23",
+        title: "Capture gate closes within 5 ms",
+        purpose: "Listens to the capture stream, closes the capture gate with SET_VOICE_STATE, \
+            and checks that every frame that comes from 6 to 20 ms after the command is \
+            silent, and that no frame turns silent partway; VA-11.1 judges the silence after \
+            that. A recommendation: a fault gives WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 6,
+        applies: voice_stream_endpoints,
+        ports: 1,
+        run: gate_timing,
+    },
+    TestCase {
+        id: "VA-24.1",
+        requirement: "VA-24",
+        title: "Voice events numbered and timed",
+        purpose: "Learns the PTP time the DUT follows, leading domain 0 when the DUT does not; \
+            registers for its notifications; causes events with the mute control the PICS \
+            names, or by asking the operator; and checks that each event's event_sequence is \
+            one more than the one before, from last_event_sequence on, that a repeat keeps its \
+            fields, that event_time is on that PTP time, and that VOICE_EVENT and \
+            GET_VOICE_STATUS then give the latest event.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 14,
+        applies: voice_endpoints,
+        ports: 1,
+        run: crate::voice_events::events_numbered,
+    },
+    TestCase {
+        id: "VA-25.1",
+        requirement: "VA-25",
+        title: "Voice events sent within 10 ms",
+        purpose: "Causes events as VA-24.1 does and checks that each arrives within 10 ms of \
+            its event_time, on the PTP time the DUT follows. A recommendation: a fault gives \
+            WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 14,
+        applies: voice_endpoints,
+        ports: 1,
+        run: crate::voice_events::events_prompt,
+    },
+    TestCase {
+        id: "VA-26.1",
+        requirement: "VA-26",
+        title: "Controls named and kept over restart",
+        purpose: "Reads every CONTROL descriptor that GET_VOICE_CAPABILITIES or the PICS names \
+            and checks that each has a name; then sets one, restarts the DUT with REBOOT or by \
+            asking the operator, as its PICS says, and checks that the setting is kept.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 16,
+        applies: restartable_voice_endpoints,
+        ports: 1,
+        run: settings_kept,
+    },
+    TestCase {
+        id: "VA-27.1",
+        requirement: "VA-27",
+        title: "Assistant drops a repeated event",
+        purpose: "Plays a voice endpoint that the assistant serves, sends it a WAKE_WORD event \
+            and learns its reaction from the commands that follow, sends the event again with \
+            the same event_sequence and checks that the reaction does not come again, then \
+            sends a new event and checks that it does.",
+        observes: Observes::Wire,
+        duration_seconds: 14,
+        applies: assistants,
+        ports: 1,
+        run: crate::voice_events::repeated_event,
     },
 ];
 
@@ -329,15 +456,15 @@ pub fn find_entity(harness: &mut dyn Harness) -> Result<Entity, Stop> {
 }
 
 /// What a test knows of the DUT's voice unit.
-struct VoiceUnit {
-    entity: Entity,
-    capture: u16,
-    commander: Controller,
-    evidence: Vec<Evidence>,
+pub(crate) struct VoiceUnit {
+    pub(crate) entity: Entity,
+    pub(crate) capture: u16,
+    pub(crate) commander: Controller,
+    pub(crate) evidence: Vec<Evidence>,
 }
 
 impl VoiceUnit {
-    fn find(harness: &mut dyn Harness, pics: &Pics) -> Result<Self, Stop> {
+    pub(crate) fn find(harness: &mut dyn Harness, pics: &Pics) -> Result<Self, Stop> {
         let entity = find_entity(harness)?;
         Ok(Self {
             entity,
@@ -354,7 +481,7 @@ impl VoiceUnit {
     }
 
     /// Sends a voice command for the voice unit, or for `index`.
-    fn command(
+    pub(crate) fn command(
         &mut self,
         harness: &mut dyn Harness,
         command: VoiceCommand,
@@ -369,7 +496,7 @@ impl VoiceUnit {
 
     /// The fields of a SUCCESS answer to a voice command, or a failing
     /// stop: the DUT must answer the four commands for its voice unit.
-    fn success(
+    pub(crate) fn success(
         &mut self,
         harness: &mut dyn Harness,
         command: VoiceCommand,
@@ -399,7 +526,10 @@ impl VoiceUnit {
         Ok((answer.time, data.to_vec()))
     }
 
-    fn capabilities(&mut self, harness: &mut dyn Harness) -> Result<(Nanos, Capabilities), Stop> {
+    pub(crate) fn capabilities(
+        &mut self,
+        harness: &mut dyn Harness,
+    ) -> Result<(Nanos, Capabilities), Stop> {
         let (time, data) = self.success(harness, VoiceCommand::GET_VOICE_CAPABILITIES, &[])?;
         match Capabilities::decode(&data) {
             Ok(capabilities) => Ok((time, capabilities)),
@@ -409,7 +539,7 @@ impl VoiceUnit {
         }
     }
 
-    fn status(&mut self, harness: &mut dyn Harness) -> Result<Status, Stop> {
+    pub(crate) fn status(&mut self, harness: &mut dyn Harness) -> Result<Status, Stop> {
         let (_, data) = self.success(harness, VoiceCommand::GET_VOICE_STATUS, &[])?;
         Status::decode(&data).map_err(|error| {
             self.fail(format!(
@@ -418,12 +548,12 @@ impl VoiceUnit {
         })
     }
 
-    fn fail(&self, summary: String) -> Stop {
+    pub(crate) fn fail(&self, summary: String) -> Stop {
         Stop::Outcome(Outcome::fail(summary, self.evidence.clone()))
     }
 
     /// Registers `controller` for the DUT's unsolicited notifications.
-    fn register(
+    pub(crate) fn register(
         &mut self,
         harness: &mut dyn Harness,
         controller: &mut Controller,
@@ -459,7 +589,7 @@ impl VoiceUnit {
     }
 
     /// Takes `controller` off the DUT's list again, whatever it answers.
-    fn deregister(
+    pub(crate) fn deregister(
         &mut self,
         harness: &mut dyn Harness,
         controller: &mut Controller,
@@ -930,7 +1060,7 @@ pub fn control_problems(
 }
 
 /// Reads a CONTROL descriptor, or a failing stop.
-fn read_control(
+pub(crate) fn read_control(
     unit: &mut VoiceUnit,
     harness: &mut dyn Harness,
     index: u16,
@@ -963,7 +1093,7 @@ fn read_control(
 
 /// SET_CONTROL of one linear value, and the status and value the DUT
 /// answers with, and when the command was sent.
-fn set_control(
+pub(crate) fn set_control(
     unit: &mut VoiceUnit,
     harness: &mut dyn Harness,
     index: u16,
@@ -1297,11 +1427,11 @@ struct Capture {
 }
 
 impl VoiceUnit {
-    fn inconclusive(&self, summary: impl Into<String>) -> Stop {
+    pub(crate) fn inconclusive(&self, summary: impl Into<String>) -> Stop {
         Stop::Outcome(Outcome::inconclusive(summary, self.evidence.clone()))
     }
 
-    fn not_applicable(&self, summary: impl Into<String>) -> Stop {
+    pub(crate) fn not_applicable(&self, summary: impl Into<String>) -> Stop {
         Stop::Outcome(Outcome::new(
             Verdict::NotApplicable,
             summary,
@@ -1445,16 +1575,17 @@ impl VoiceUnit {
         Ok(())
     }
 
-    /// Listens to the capture stream at `bit_depth` for [`LISTEN`]: its
+    /// Listens to the capture stream at `bit_depth` for `listen`: its
     /// header and samples.
     fn capture_samples(
         &mut self,
         harness: &mut dyn Harness,
         pics: &Pics,
         bit_depth: u8,
+        listen: Nanos,
     ) -> Result<(AafHeader, Vec<u32>), Stop> {
         let mut capture = self.listen_to_capture(harness, pics, Some(bit_depth))?;
-        let until = harness.now() + LISTEN;
+        let until = harness.now() + listen;
         let frames = capture
             .peer
             .collect_stream(harness, until, capture.stream_id)?;
@@ -1556,7 +1687,7 @@ fn voice_activity_byte(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome
                 unit.not_applicable("the DUT does not set AUX, so VA-07 asks nothing of it")
             );
         }
-        let (header, samples) = unit.capture_samples(harness, pics, 32)?;
+        let (header, samples) = unit.capture_samples(harness, pics, 32, LISTEN)?;
         let channels = usize::from(header.channels).max(1);
         if let Some(problem) = voice_activity_problem(&samples, channels, capabilities.flags) {
             return Err(unit.fail(format!("the DUT {problem}")));
@@ -1587,7 +1718,7 @@ fn voice_activity_byte(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome
 fn unused_bits_at_24(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
         let mut unit = VoiceUnit::find(harness, pics)?;
-        let (header, samples) = unit.capture_samples(harness, pics, 24)?;
+        let (header, samples) = unit.capture_samples(harness, pics, 24, LISTEN)?;
         let channels = usize::from(header.channels).max(1);
         if let Some(problem) = unused_bits_problem(&samples, channels) {
             return Err(unit.fail(format!("the DUT {problem}")));
@@ -1674,8 +1805,8 @@ impl VoiceUnit {
         Ok(gated.len())
     }
 
-    /// Closes both gates, restarts the DUT with REBOOT, and checks that
-    /// both are open when it is back (§4.5).
+    /// Closes both gates, restarts the DUT as its PICS says, and checks
+    /// that both are open when it is back (§4.5).
     fn no_gate_after_restart(
         &mut self,
         harness: &mut dyn Harness,
@@ -1693,32 +1824,11 @@ impl VoiceUnit {
         };
         let (closed, _) = self.success(harness, VoiceCommand::SET_VOICE_STATE, &gate.encode())?;
         self.evidence.push(note(closed, "both gates closed"));
-        let mut peer = neighbor(harness, pics, 0);
-        peer.run_for(harness, 2 * SECOND)?;
-        let mut atdecc = Atdecc::new(harness);
-        match srp_atdecc::reboot(&mut atdecc, harness, 0) {
-            Ok(()) => {}
-            Err(AtdeccError::Harness(error)) => return Err(Stop::Harness(error)),
-            Err(error) => {
-                peer.finish(harness)?;
-                self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
-                return Err(self.inconclusive(format!("the DUT would not restart: {error}")));
-            }
+        if let Err(reason) = self.restart(harness, pics)? {
+            self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+            return Err(self.inconclusive(reason));
         }
-        let asked = harness.now();
-        self.evidence.push(note(asked, "REBOOT answered"));
-        let Some(back) = wait_for_restart(&mut peer, harness, asked)? else {
-            peer.finish(harness)?;
-            return Err(self.inconclusive(
-                "the DUT's MRP never went quiet for 3 s in the 60 s after REBOOT, so it seems not \
-                 to have restarted",
-            ));
-        };
-        self.evidence
-            .push(note(back, "the DUT's first MRPDU after the restart"));
-        peer.run_for(harness, SECOND)?;
         let after = self.status(harness)?;
-        peer.finish(harness)?;
         let kept = after.state_flags & GATES;
         if kept != 0 {
             self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
@@ -1734,13 +1844,6 @@ fn gates(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError
     finish((|| {
         let mut unit = VoiceUnit::find(harness, pics)?;
         let silent = unit.gate_keeps_stream(harness, pics)?;
-        if pics.restart != Restart::AtdeccReboot {
-            return Err(unit.inconclusive(format!(
-                "kept its capture stream running and advertised, {silent} frames of silence, \
-                 while its gate was closed; whether a gate outlasts a restart needs ATDECC \
-                 REBOOT, which the PICS does not offer"
-            )));
-        }
         unit.no_gate_after_restart(harness, pics)?;
         Ok(Outcome::pass(
             format!(
@@ -1822,32 +1925,17 @@ pub fn unused_bits_problem(samples: &[u32], channels: usize) -> Option<String> {
 
 /// Why samples at a `bit_depth` of 32 break §3, if they do, for an
 /// endpoint whose capability flags are `flags`: only channel 1 carries
-/// the voice activity byte, and only the parts of it the endpoint sets.
+/// the voice activity byte.
 pub fn voice_activity_problem(samples: &[u32], channels: usize, flags: u16) -> Option<String> {
     if flags & capability::AUX == 0 {
         return None;
     }
-    if let Some((frame, channel, low)) = first_low_byte(samples, channels, |channel| channel != 1) {
-        return Some(format!(
+    first_low_byte(samples, channels, |channel| channel != 1).map(|(frame, channel, low)| {
+        format!(
             "set low byte {low:#04x} in channel {channel} of frame {frame}, where only channel 1 \
              carries the voice activity byte"
-        ));
-    }
-    let mut allowed = 0x01;
-    if flags & capability::DOUBLE_TALK != 0 {
-        allowed |= 0x02;
-    }
-    if flags & capability::SPEECH_PROBABILITY != 0 {
-        allowed |= 0xfc;
-    }
-    first_low_byte(samples, channels, |channel| channel == 1)
-        .filter(|(_, _, low)| low & !allowed != 0)
-        .map(|(frame, _, low)| {
-            format!(
-                "wrote voice activity byte {low:#04x} in frame {frame}, with bits its capabilities \
-                 do not set"
-            )
-        })
+        )
+    })
 }
 
 /// Why samples sent while the capture gate is closed are not silence, if
@@ -1898,7 +1986,9 @@ const CONTACT_WAIT: Nanos = 30 * SECOND;
 
 /// Plays a voice endpoint until the DUT first sends it a command: the
 /// endpoint, and that command; or an inconclusive stop.
-fn served_endpoint(harness: &mut dyn Harness) -> Result<(EndpointPeer, ReceivedCommand), Stop> {
+pub(crate) fn served_endpoint(
+    harness: &mut dyn Harness,
+) -> Result<(EndpointPeer, ReceivedCommand), Stop> {
     let mut endpoint = EndpointPeer::new(harness, 0);
     let deadline = harness.now() + CONTACT_WAIT;
     let mut first = None;
@@ -2038,6 +2128,887 @@ fn status_polling(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Ha
     })())
 }
 
+/// A test that restarts a voice endpoint whose capture output the tester
+/// can have it stream.
+pub fn restartable_stream_endpoints(pics: &Pics) -> Option<&'static str> {
+    voice_stream_endpoints(pics).or_else(|| restartable(pics.restart))
+}
+
+/// A test that restarts a voice endpoint.
+pub fn restartable_voice_endpoints(pics: &Pics) -> Option<&'static str> {
+    voice_endpoints(pics).or_else(|| restartable(pics.restart))
+}
+
+/// The tests that need the operator on a voice endpoint whose PICS
+/// says so.
+pub fn needs_operator(test: &str, pics: &Pics) -> bool {
+    if !pics.has_role(Role::VoiceEndpoint) {
+        return false;
+    }
+    test == LOCAL_SOUND || (EVENT_TESTS.contains(&test) && pics.voice.mute_control.is_none())
+}
+
+/// The test that has the operator make the DUT play its own sound and
+/// say what it shows.
+pub const LOCAL_SOUND: &str = "VA-21.1";
+
+/// The tests that cause voice events: with the PICS's mute control, or
+/// by asking the operator.
+pub const EVENT_TESTS: &[&str] = &["VA-24.1", "VA-25.1"];
+
+/// How long the operator has to act, or to answer a question.
+pub const OPERATOR_WAIT: Nanos = 60 * SECOND;
+
+/// Lets `length` pass, dropping what arrives.
+pub(crate) fn pass_time(harness: &mut dyn Harness, length: Nanos) -> Result<(), HarnessError> {
+    let until = harness.now() + length;
+    listen(harness, 0, until, &mut |_| false)?;
+    Ok(())
+}
+
+impl VoiceUnit {
+    /// Restarts the DUT as its PICS says, with REBOOT or by asking the
+    /// operator, and runs a neighbor until its MRP shows it back, and a
+    /// second more. Why not, when it could not be restarted or did not
+    /// come back.
+    pub(crate) fn restart(
+        &mut self,
+        harness: &mut dyn Harness,
+        pics: &Pics,
+    ) -> Result<Result<(), String>, Stop> {
+        let mut peer = neighbor(harness, pics, 0);
+        peer.run_for(harness, 2 * SECOND)?;
+        let mut atdecc = Atdecc::new(harness);
+        let restarting = match restart::restart_dut(&mut atdecc, harness, 0, pics.restart) {
+            Ok(restarting) => restarting,
+            Err(RestartError::Reboot(AtdeccError::Harness(error))) => {
+                return Err(Stop::Harness(error));
+            }
+            Err(error) => {
+                peer.finish(harness)?;
+                return Ok(Err(error.to_string()));
+            }
+        };
+        self.evidence.push(note(restarting.asked, restarting.how));
+        let Some(back) = wait_for_restart(&mut peer, harness, &restarting)? else {
+            peer.finish(harness)?;
+            return Ok(Err(format!(
+                "the DUT's MRP never went quiet for 3 s in the {}, so it seems not to have \
+                 restarted",
+                restarting.limit()
+            )));
+        };
+        self.evidence
+            .push(note(back, "the DUT's first MRPDU after the restart"));
+        peer.run_for(harness, SECOND)?;
+        peer.finish(harness)?;
+        Ok(Ok(()))
+    }
+
+    /// Asks the operator to do `task` and, for a question, waits for the
+    /// answer: the answer, or true for a task asked. An inconclusive stop
+    /// when no operator is there or no answer comes.
+    pub(crate) fn ask_operator(
+        &mut self,
+        harness: &mut dyn Harness,
+        task: OperatorTask,
+    ) -> Result<bool, Stop> {
+        let asked = harness.now();
+        if !harness.ask_operator(task) {
+            return Err(
+                self.inconclusive(format!("there is no operator to {}", task.instruction()))
+            );
+        }
+        self.evidence.push(note(
+            asked,
+            format!("asks the operator: {}", task.instruction()),
+        ));
+        if !task.is_question() {
+            return Ok(true);
+        }
+        let deadline = asked + OPERATOR_WAIT;
+        loop {
+            if let Some(answer) = harness.operator_answer() {
+                self.evidence.push(note(
+                    harness.now(),
+                    format!("the operator answers {}", if answer { "yes" } else { "no" }),
+                ));
+                return Ok(answer);
+            }
+            if harness.now() >= deadline {
+                return Err(self.inconclusive(format!(
+                    "the operator did not answer within {} s: {}",
+                    OPERATOR_WAIT / SECOND,
+                    task.instruction()
+                )));
+            }
+            pass_time(harness, 100 * MILLISECOND)?;
+        }
+    }
+
+    /// The state SET_VOICE_STATE last set, from GET_VOICE_STATUS.
+    pub(crate) fn settable_state(&mut self, harness: &mut dyn Harness) -> Result<State, Stop> {
+        let status = self.status(harness)?;
+        Ok(State {
+            state_flags: status.state_flags & state::SETTABLE,
+            indicator: status.indicator,
+        })
+    }
+}
+
+/// The level below which channel 1 counts as quiet (§3, as VA-19.1
+/// reads "no one speaking"): -60 dBFS, in the upper 24 bits of a sample.
+const QUIET_BELOW: u32 = 8_389;
+
+/// How many sample frames at 48 kHz channel 1 stays quiet before its
+/// byte must be zero: 300 ms below the level, and 500 ms of hangover.
+const QUIET_FRAMES: usize = 38_400;
+
+/// How long VA-19.1 listens to the capture stream.
+const QUIET_LISTEN: Nanos = 3 * SECOND;
+
+/// Why channel 1's voice activity byte breaks §3, if it does, in samples
+/// at a `bit_depth` of 32 from an endpoint whose capability flags are
+/// `flags`: it sets only the parts the flags allow, and it is zero in
+/// every sample after channel 1 has been quiet for 800 ms. Also how
+/// many samples came that long after quiet began.
+pub fn byte_in_silence_problem(
+    samples: &[u32],
+    channels: usize,
+    flags: u16,
+) -> (Option<String>, usize) {
+    let mut allowed = 0x01;
+    if flags & capability::DOUBLE_TALK != 0 {
+        allowed |= 0x02;
+    }
+    if flags & capability::SPEECH_PROBABILITY != 0 {
+        allowed |= 0xfc;
+    }
+    let mut quiet_run = 0;
+    let mut judged = 0;
+    for (frame, sample) in samples.iter().step_by(channels.max(1)).enumerate() {
+        let byte = sample & 0xff;
+        if byte & !allowed != 0 {
+            return (
+                Some(format!(
+                    "wrote voice activity byte {byte:#04x} in frame {frame}, with bits its \
+                     capabilities do not set"
+                )),
+                judged,
+            );
+        }
+        let audio = (*sample as i32) >> 8;
+        if audio.unsigned_abs() < QUIET_BELOW {
+            quiet_run += 1;
+        } else {
+            quiet_run = 0;
+        }
+        if quiet_run > QUIET_FRAMES {
+            judged += 1;
+            if byte != 0 {
+                return (
+                    Some(format!(
+                        "wrote voice activity byte {byte:#04x} in frame {frame}, after channel 1 \
+                         had been below -60 dBFS for 800 ms, where §3 writes zero while no one \
+                         is speaking"
+                    )),
+                    judged,
+                );
+            }
+        }
+    }
+    (None, judged)
+}
+
+fn byte_in_silence(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let (_, capabilities) = unit.capabilities(harness)?;
+        if !capabilities.has(capability::AUX) {
+            return Err(
+                unit.not_applicable("the DUT does not set AUX, so VA-19 asks nothing of it")
+            );
+        }
+        let (header, samples) = unit.capture_samples(harness, pics, 32, QUIET_LISTEN)?;
+        let channels = usize::from(header.channels).max(1);
+        let (problem, judged) = byte_in_silence_problem(&samples, channels, capabilities.flags);
+        if let Some(problem) = problem {
+            return Err(unit.fail(format!("the DUT {problem}")));
+        }
+        if judged == 0 {
+            return Err(unit.inconclusive(format!(
+                "channel 1 was never below -60 dBFS for 800 ms in {} s of the capture stream, so \
+                 the byte's silence could not be seen: keep the room quiet",
+                QUIET_LISTEN / SECOND
+            )));
+        }
+        Ok(Outcome::pass(
+            format!(
+                "wrote only the bits its capabilities allow, and a byte of zero in all {judged} \
+                 samples after 800 ms below -60 dBFS"
+            ),
+            unit.evidence,
+        ))
+    })())
+}
+
+/// What a voice response sets of the bits and fields that §4.2 to §4.6
+/// reserve, if anything: `data` follows the common fields of the
+/// response to `command`. Offsets are the profile's, from the common
+/// fields' start.
+pub fn reserved_problem(command: VoiceCommand, data: &[u8]) -> Option<String> {
+    let octet = |at: usize| data.get(at).copied().unwrap_or(0);
+    let set_octets = |range: core::ops::Range<usize>| {
+        range
+            .clone()
+            .find(|at| octet(*at) != 0)
+            .map(|at| (at + 4, octet(at)))
+    };
+    let name = command.name();
+    match command {
+        VoiceCommand::GET_VOICE_CAPABILITIES => {
+            let flags = u16::from_be_bytes([octet(2), octet(3)]);
+            if flags & capability::MIX != 0 {
+                return Some(format!("sets the reserved MIX bit in its {name} response"));
+            }
+            let reserved = flags & !capability::DEFINED & !capability::MIX;
+            (reserved != 0)
+                .then(|| format!("sets reserved flags {reserved:#06x} in its {name} response"))
+        }
+        VoiceCommand::GET_VOICE_STATUS => {
+            set_octets(3..4)
+                .or_else(|| set_octets(6..8))
+                .map(|(at, value)| {
+                    format!("sets reserved octet {at} of its {name} response to {value:#04x}")
+                })
+        }
+        VoiceCommand::SET_VOICE_STATE => {
+            let flags = octet(0) & !state::SETTABLE;
+            if flags != 0 {
+                return Some(format!(
+                    "sets reserved state_flags {flags:#04x} in its {name} response"
+                ));
+            }
+            set_octets(2..4).map(|(at, value)| {
+                format!("sets reserved octet {at} of its {name} response to {value:#04x}")
+            })
+        }
+        VoiceCommand::VOICE_EVENT => set_octets(16..20).map(|(at, value)| {
+            format!("sets reserved octet {at} of its {name} response to {value:#04x}")
+        }),
+        _ => None,
+    }
+}
+
+fn reserved_fields(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let current = unit.settable_state(harness)?;
+        for (command, data) in [
+            (VoiceCommand::GET_VOICE_CAPABILITIES, Vec::new()),
+            (VoiceCommand::GET_VOICE_STATUS, Vec::new()),
+            (VoiceCommand::SET_VOICE_STATE, current.encode()),
+            (VoiceCommand::VOICE_EVENT, Vec::new()),
+        ] {
+            let (time, answer) = unit.success(harness, command, &data)?;
+            unit.evidence.push(note(
+                time,
+                format!(
+                    "{}: {} octets after the common fields",
+                    command.name(),
+                    answer.len()
+                ),
+            ));
+            if let Some(problem) = reserved_problem(command, &answer) {
+                return Err(unit.fail(format!("the DUT {problem}")));
+            }
+        }
+        Ok(Outcome::pass(
+            "left MIX and the other reserved bits and fields zero in its responses to the four \
+             voice commands",
+            unit.evidence,
+        ))
+    })())
+}
+
+/// How long VA-21.1 records each state of the DUT's own sound.
+const RECORD_FOR: Nanos = 500 * MILLISECOND;
+
+/// How far the measured ducking may be from the ducking level, in dB.
+const DUCK_TOLERANCE: f64 = 3.0;
+
+/// The indicator states VA-21.1 shows: thinking, or speaking when the
+/// DUT shows thinking already.
+const THINKING: u8 = 2;
+const SPEAKING: u8 = 3;
+
+/// The name of an indicator state (§4.5).
+fn indicator_name(indicator: u8) -> &'static str {
+    match indicator {
+        0 => "idle",
+        1 => "listening",
+        THINKING => "thinking",
+        SPEAKING => "speaking",
+        4 => "muted",
+        5 => "attention",
+        _ => "a reserved state",
+    }
+}
+
+/// Records the DUT's outputs for [`RECORD_FOR`]: the level of the
+/// loudest, in dBFS.
+fn record_level(harness: &mut dyn Harness) -> Result<f64, HarnessError> {
+    harness.start_recording()?;
+    pass_time(harness, RECORD_FOR)?;
+    let recording = harness.stop_recording()?;
+    Ok(recording
+        .channels
+        .iter()
+        .map(|channel| level(channel))
+        .fold(f64::NEG_INFINITY, f64::max))
+}
+
+/// The ducking level the DUT's duck control holds, in dB, if its
+/// capabilities name one.
+fn ducking_level(
+    unit: &mut VoiceUnit,
+    harness: &mut dyn Harness,
+    capabilities: &Capabilities,
+) -> Result<Option<f64>, Stop> {
+    let index = capabilities.controls.duck;
+    if index == NO_CONTROL {
+        return Ok(None);
+    }
+    let bytes = read_control(unit, harness, index)?;
+    Ok(ControlDescriptor::decode(&bytes)
+        .ok()
+        .and_then(|control| control.linear().next())
+        .map(|value| value.current.to_f64() * 10f64.powi(i32::from(value.unit.multiplier))))
+}
+
+/// Why the measured levels of the DUT's own sound break §4.5, if they
+/// do: `full` before DUCK_LOCAL, `ducked` with it and `stopped` with
+/// STOP_LOCAL, in dBFS, for a ducking level of `duck` dB if known.
+pub fn local_levels_problem(
+    full: f64,
+    ducked: f64,
+    stopped: f64,
+    duck: Option<f64>,
+) -> Option<String> {
+    let fell = ducked - full;
+    match duck {
+        Some(duck) if duck <= -DUCK_TOLERANCE && (fell - duck).abs() > DUCK_TOLERANCE => {
+            return Some(format!(
+                "lowered its own sound by {:.1} dB with DUCK_LOCAL set, where its ducking level \
+                 is {duck:.1} dB",
+                -fell
+            ));
+        }
+        None if fell > -DUCK_TOLERANCE => {
+            return Some(format!(
+                "lowered its own sound by {:.1} dB with DUCK_LOCAL set",
+                -fell
+            ));
+        }
+        _ => {}
+    }
+    (stopped > SILENCE).then(|| {
+        format!(
+            "kept playing its own sound at {stopped:.1} dBFS with STOP_LOCAL set, where it \
+             stops"
+        )
+    })
+}
+
+impl VoiceUnit {
+    /// Sets the indicator to another state and asks the operator whether
+    /// the DUT shows it: what it showed.
+    fn indicator_shown(
+        &mut self,
+        harness: &mut dyn Harness,
+        original: State,
+    ) -> Result<String, Stop> {
+        let shown = if original.indicator == THINKING {
+            SPEAKING
+        } else {
+            THINKING
+        };
+        let set = State {
+            indicator: shown,
+            ..original
+        };
+        self.success(harness, VoiceCommand::SET_VOICE_STATE, &set.encode())?;
+        let answer = self.ask_operator(harness, OperatorTask::ConfirmIndicator { state: shown });
+        self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+        if !answer? {
+            return Err(self.fail(format!(
+                "the operator says the DUT's indicator does not show the state {}, which \
+                 SET_VOICE_STATE set",
+                indicator_name(shown)
+            )));
+        }
+        Ok(format!(
+            "showed the indicator state {}",
+            indicator_name(shown)
+        ))
+    }
+
+    /// Has the operator start the DUT's own sound, and waits until its
+    /// status says it plays.
+    fn start_local_sound(&mut self, harness: &mut dyn Harness, pics: &Pics) -> Result<(), Stop> {
+        if let Some(how) = &pics.voice.local_sound {
+            self.evidence.push(note(
+                harness.now(),
+                format!("its own sound, per the PICS: {how}"),
+            ));
+        }
+        self.ask_operator(harness, OperatorTask::PlayLocalSound)?;
+        let deadline = harness.now() + OPERATOR_WAIT;
+        loop {
+            let status = self.status(harness)?;
+            if status.state_flags & state::LOCAL_PLAYING != 0 {
+                self.evidence
+                    .push(note(harness.now(), "GET_VOICE_STATUS shows LOCAL_PLAYING"));
+                return Ok(());
+            }
+            if harness.now() >= deadline {
+                return Err(self.inconclusive(format!(
+                    "the DUT did not report LOCAL_PLAYING within {} s of the operator being asked \
+                     to play its own sound",
+                    OPERATOR_WAIT / SECOND
+                )));
+            }
+            pass_time(harness, 250 * MILLISECOND)?;
+        }
+    }
+
+    /// Ducks and then stops the DUT's own sound, and judges each with the
+    /// audio input or by asking the operator: what it did.
+    fn duck_and_stop(
+        &mut self,
+        harness: &mut dyn Harness,
+        original: State,
+        duck: Option<f64>,
+    ) -> Result<String, Stop> {
+        let recorded = harness.audio_inputs() > 0;
+        let full = if recorded {
+            Some(record_level(harness)?)
+        } else {
+            None
+        };
+        let base = original.state_flags & !(state::DUCK_LOCAL | state::STOP_LOCAL);
+        let ducking = State {
+            state_flags: base | state::DUCK_LOCAL,
+            ..original
+        };
+        let (time, _) = self.success(harness, VoiceCommand::SET_VOICE_STATE, &ducking.encode())?;
+        self.evidence.push(note(time, "DUCK_LOCAL set"));
+        let ducked = match full {
+            Some(_) => Some(record_level(harness)?),
+            None => {
+                let quieter =
+                    self.ask_operator(harness, OperatorTask::ConfirmLocalSound { stopped: false })?;
+                if !quieter {
+                    self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+                    return Err(self.fail(
+                        "the operator says the DUT's own sound is not quieter with DUCK_LOCAL \
+                         set"
+                        .to_owned(),
+                    ));
+                }
+                None
+            }
+        };
+        let stopping = State {
+            state_flags: base | state::STOP_LOCAL,
+            ..original
+        };
+        let (time, _) = self.success(harness, VoiceCommand::SET_VOICE_STATE, &stopping.encode())?;
+        self.evidence.push(note(time, "STOP_LOCAL set"));
+        let stopped = if recorded {
+            Some(record_level(harness)?)
+        } else {
+            None
+        };
+        let stopped_answer = if recorded {
+            None
+        } else {
+            Some(self.ask_operator(harness, OperatorTask::ConfirmLocalSound { stopped: true })?)
+        };
+        self.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+        if let (Some(full), Some(ducked), Some(stopped)) = (full, ducked, stopped) {
+            self.evidence.push(note(
+                harness.now(),
+                format!(
+                    "its own sound: {full:.1} dBFS, {ducked:.1} dBFS with DUCK_LOCAL, {stopped:.1} \
+                     dBFS with STOP_LOCAL"
+                ),
+            ));
+            if let Some(problem) = local_levels_problem(full, ducked, stopped, duck) {
+                return Err(self.fail(format!("the DUT {problem}")));
+            }
+            return Ok(format!(
+                "lowered its own sound by {:.1} dB with DUCK_LOCAL and stopped it with \
+                 STOP_LOCAL, as recorded",
+                full - ducked
+            ));
+        }
+        if stopped_answer == Some(false) {
+            return Err(self.fail(
+                "the operator says the DUT's own sound has not stopped with STOP_LOCAL set"
+                    .to_owned(),
+            ));
+        }
+        Ok(
+            "lowered its own sound with DUCK_LOCAL and stopped it with STOP_LOCAL, as the \
+            operator says"
+                .to_owned(),
+        )
+    }
+}
+
+fn local_sound_and_indicator(
+    harness: &mut dyn Harness,
+    pics: &Pics,
+) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let (_, capabilities) = unit.capabilities(harness)?;
+        let local = capabilities.has(capability::LOCAL_PLAYBACK);
+        let indicator = capabilities.has(capability::INDICATOR);
+        if !local && !indicator {
+            return Err(unit.not_applicable(
+                "the DUT sets neither LOCAL_PLAYBACK nor INDICATOR, so VA-21 asks nothing of it",
+            ));
+        }
+        let original = unit.settable_state(harness)?;
+        let mut done = Vec::new();
+        if indicator {
+            done.push(unit.indicator_shown(harness, original)?);
+        }
+        if local {
+            let duck = ducking_level(&mut unit, harness, &capabilities)?;
+            unit.start_local_sound(harness, pics)?;
+            done.push(unit.duck_and_stop(harness, original, duck)?);
+        }
+        Ok(Outcome::pass(done.join("; "), unit.evidence))
+    })())
+}
+
+fn state_response(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let original = unit.settable_state(harness)?;
+        let asked = State {
+            state_flags: (original.state_flags & (state::GATE_CAPTURE | state::GATE_PLAYBACK))
+                | state::DUCK_LOCAL
+                | state::STOP_LOCAL,
+            indicator: if original.indicator == THINKING {
+                SPEAKING
+            } else {
+                THINKING
+            },
+        };
+        let (time, data) = unit.success(harness, VoiceCommand::SET_VOICE_STATE, &asked.encode())?;
+        unit.evidence.push(note(
+            time,
+            format!(
+                "SET_VOICE_STATE for state_flags {:#04x} and indicator {} answered",
+                asked.state_flags, asked.indicator
+            ),
+        ));
+        let answered = State::decode(&data);
+        let after = unit.settable_state(harness)?;
+        unit.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+        let Ok(answered) = answered else {
+            return Err(unit
+                .fail("the DUT's SET_VOICE_STATE response is shorter than its fields".to_owned()));
+        };
+        if answered != asked {
+            return Err(unit.fail(format!(
+                "the DUT answered SET_VOICE_STATE for state_flags {:#04x} and indicator {} with \
+                 state_flags {:#04x} and indicator {}, where §4.5 returns the state that results",
+                asked.state_flags, asked.indicator, answered.state_flags, answered.indicator
+            )));
+        }
+        if after != asked {
+            return Err(unit.fail(format!(
+                "the DUT reported state_flags {:#04x} and indicator {} in GET_VOICE_STATUS after \
+                 SET_VOICE_STATE set {:#04x} and {}",
+                after.state_flags, after.indicator, asked.state_flags, asked.indicator
+            )));
+        }
+        Ok(Outcome::pass(
+            format!(
+                "answered SET_VOICE_STATE with the state it set, DUCK_LOCAL, STOP_LOCAL and \
+                 indicator {}, and reported it in GET_VOICE_STATUS",
+                asked.indicator
+            ),
+            unit.evidence,
+        ))
+    })())
+}
+
+/// How soon after SET_VOICE_STATE was sent a closed capture gate must
+/// show in the frames that reach the tester: the 5 ms §4.5 recommends,
+/// and 1 ms for the frame's way.
+const GATE_ACTS: Nanos = 6 * MILLISECOND;
+
+/// How long after SET_VOICE_STATE VA-23.1 judges the capture frames.
+/// Sound in a closed gate after that is VA-11.1's to judge.
+const GATE_JUDGED: Nanos = 20 * MILLISECOND;
+
+/// Why the capture frames that came at the times and with the samples
+/// of `frames`, in `channels`, break §4.5's recommendation for a gate
+/// closed by a command sent at `sent`, if they do: every frame that
+/// came between [`GATE_ACTS`] and [`GATE_JUDGED`] after it is silent,
+/// and no frame turns silent partway.
+pub fn gate_timing_problem(
+    frames: &[(Nanos, Vec<u32>)],
+    channels: usize,
+    sent: Nanos,
+) -> Option<String> {
+    let channels = channels.max(1);
+    let judged = frames
+        .iter()
+        .filter(|(time, _)| *time >= sent && *time < sent + GATE_JUDGED);
+    for (time, samples) in judged {
+        let sample_frames: Vec<&[u32]> = samples.chunks(channels).collect();
+        let silent = |frame: &&[u32]| frame.iter().all(|sample| *sample == 0);
+        if *time >= sent + GATE_ACTS && !sample_frames.iter().all(silent) {
+            return Some(format!(
+                "still sent sound in a capture frame {:.1} ms after SET_VOICE_STATE closed its \
+                 gate, where §4.5 recommends acting within 5 ms",
+                milliseconds(time - sent)
+            ));
+        }
+        let starts_loud = sample_frames.first().is_some_and(|first| !silent(first));
+        let ends_silent = sample_frames.last().is_some_and(silent);
+        if starts_loud && ends_silent {
+            return Some(format!(
+                "closed its gate partway through the capture frame that came {:.1} ms after \
+                 SET_VOICE_STATE, where §4.5 recommends a block boundary",
+                milliseconds(time - sent)
+            ));
+        }
+    }
+    None
+}
+
+fn gate_timing(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    const BEFORE: Nanos = 300 * MILLISECOND;
+    const WATCH: Nanos = 100 * MILLISECOND;
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let original = unit.settable_state(harness)?;
+        let mut capture = unit.listen_to_capture(harness, pics, None)?;
+        let until = harness.now() + BEFORE;
+        let before = capture
+            .peer
+            .collect_stream(harness, until, capture.stream_id)?;
+        if !before.iter().any(|frame| carries_sound(&frame.avtpdu)) {
+            unit.stop_capture(harness, capture)?;
+            return Err(unit.inconclusive(
+                "the capture stream carried only silence before the gate closed, so the gate \
+                 could not be seen",
+            ));
+        }
+        let gate = State {
+            state_flags: original.state_flags | state::GATE_CAPTURE,
+            ..original
+        };
+        let exchange =
+            unit.command(harness, VoiceCommand::SET_VOICE_STATE, None, &gate.encode())?;
+        let sent = exchange.sent;
+        unit.evidence
+            .push(note(sent, "SET_VOICE_STATE sent to close the capture gate"));
+        let until = harness.now() + WATCH;
+        let after = capture
+            .peer
+            .collect_stream(harness, until, capture.stream_id)?;
+        unit.success(harness, VoiceCommand::SET_VOICE_STATE, &original.encode())?;
+        unit.stop_capture(harness, capture)?;
+        if exchange
+            .last()
+            .is_none_or(|answer| answer.status() != AemStatus::SUCCESS.0)
+        {
+            return Err(unit.inconclusive("the DUT did not answer SET_VOICE_STATE with SUCCESS"));
+        }
+        let mut channels = 0;
+        let frames: Vec<(Nanos, Vec<u32>)> = after
+            .iter()
+            .filter_map(|frame| {
+                let (header, samples) = aaf_samples(&frame.avtpdu)?;
+                channels = usize::from(header.channels);
+                Some((frame.time, samples))
+            })
+            .collect();
+        let late = frames
+            .iter()
+            .filter(|(time, _)| *time >= sent + GATE_ACTS && *time < sent + GATE_JUDGED)
+            .count();
+        if late == 0 {
+            return Err(unit.inconclusive(format!(
+                "no AAF frame in 32-bit integers came between 6 and {} ms after the gate closed",
+                GATE_JUDGED / MILLISECOND
+            )));
+        }
+        if let Some(problem) = gate_timing_problem(&frames, channels, sent) {
+            return Ok(Outcome::new(
+                Verdict::Warn,
+                format!("the DUT {problem}"),
+                unit.evidence,
+            ));
+        }
+        Ok(Outcome::pass(
+            format!(
+                "silenced the capture stream within 5 ms of SET_VOICE_STATE, at a frame \
+                 boundary: the {late} frames up to {} ms after it were silent",
+                GATE_JUDGED / MILLISECOND
+            ),
+            unit.evidence,
+        ))
+    })())
+}
+
+/// The CONTROL descriptors VA-26.1 reads: those the capabilities name,
+/// and the playout delay and mute controls the PICS names.
+fn named_controls(capabilities: &Capabilities, pics: &Pics) -> Vec<u16> {
+    let mut indices: Vec<u16> = capabilities
+        .controls
+        .settings()
+        .into_iter()
+        .map(|(_, index, _)| index)
+        .filter(|index| *index != NO_CONTROL)
+        .collect();
+    for index in [pics.voice.playout_delay_control, pics.voice.mute_control]
+        .into_iter()
+        .flatten()
+    {
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
+/// How often VA-26.1 tries to read a control after the restart, a
+/// second apart, while the DUT's entity starts.
+const READ_TRIES: usize = 10;
+
+fn settings_kept(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut unit = VoiceUnit::find(harness, pics)?;
+        let (_, capabilities) = unit.capabilities(harness)?;
+        let indices = named_controls(&capabilities, pics);
+        if indices.is_empty() {
+            return Err(unit.inconclusive(
+                "neither the DUT's capabilities nor its PICS name a CONTROL descriptor",
+            ));
+        }
+        let mut writable = None;
+        for index in &indices {
+            let bytes = read_control(&mut unit, harness, *index)?;
+            let control = ControlDescriptor::decode(&bytes).map_err(|error| {
+                unit.fail(format!(
+                    "the DUT's CONTROL {index} descriptor does not decode: {error:?}"
+                ))
+            })?;
+            if control.object_name.trim().is_empty() {
+                return Err(unit.fail(format!(
+                    "the DUT gives CONTROL {index} no name in its descriptor, where §5 names \
+                     each control"
+                )));
+            }
+            unit.evidence.push(note(
+                harness.now(),
+                format!("CONTROL {index} is named \"{}\"", control.object_name),
+            ));
+            if writable.is_none()
+                && !control.read_only
+                && let (Some(scalar), Some(value), Some(old)) = (
+                    control.value_type.scalar(),
+                    other_value(&control),
+                    control.linear().next().map(|value| value.current),
+                )
+            {
+                writable = Some((*index, scalar, value, old));
+            }
+        }
+        let Some((index, scalar, value, old)) = writable else {
+            return Err(unit.inconclusive(
+                "every control the DUT names is read-only, so no setting can be kept",
+            ));
+        };
+        match set_control(&mut unit, harness, index, scalar, value)? {
+            Some((status, _, sent)) if status == AemStatus::SUCCESS.0 => {
+                unit.evidence.push(note(
+                    sent,
+                    format!("CONTROL {index} set to {}", value.to_f64()),
+                ));
+            }
+            _ => {
+                return Err(unit.inconclusive(format!(
+                    "the DUT would not set CONTROL {index}, so no setting could be kept"
+                )));
+            }
+        }
+        if let Err(reason) = unit.restart(harness, pics)? {
+            set_control(&mut unit, harness, index, scalar, old)?;
+            return Err(unit.inconclusive(reason));
+        }
+        let mut kept = None;
+        let entity = unit.entity;
+        for _ in 0..READ_TRIES {
+            let read = unit.commander.aem(
+                harness,
+                0,
+                &entity,
+                AemCommandType::READ_DESCRIPTOR,
+                &control_target(index),
+                ANSWER_WAIT,
+            )?;
+            if let Some(answer) = read.last()
+                && answer.status() == AemStatus::SUCCESS.0
+                && let Some(bytes) = answer.payload.get(4..)
+                && let Ok(control) = ControlDescriptor::decode(bytes)
+            {
+                kept = control.linear().next().map(|value| value.current.to_f64());
+                break;
+            }
+            pass_time(harness, SECOND)?;
+        }
+        set_control(&mut unit, harness, index, scalar, old)?;
+        let Some(kept) = kept else {
+            return Err(unit.inconclusive(format!(
+                "the DUT did not answer READ_DESCRIPTOR for CONTROL {index} after its restart"
+            )));
+        };
+        if kept != value.to_f64() {
+            return Err(unit.fail(format!(
+                "the DUT read {kept} in CONTROL {index} after its restart, where it was set to {} \
+                 before and §5 keeps settings across restarts",
+                value.to_f64()
+            )));
+        }
+        Ok(Outcome::pass(
+            format!(
+                "named all {} controls, and kept CONTROL {index} at {kept} across a restart",
+                indices.len()
+            ),
+            unit.evidence,
+        ))
+    })())
+}
+
+/// READ_DESCRIPTOR's payload for CONTROL `index`.
+fn control_target(index: u16) -> Vec<u8> {
+    let mut payload = vec![0; 8];
+    payload[4..6].copy_from_slice(&DescriptorType::CONTROL.0.to_be_bytes());
+    payload[6..8].copy_from_slice(&index.to_be_bytes());
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use tslan_cert_engine::voice::{Answer, ChannelEntry};
@@ -2117,10 +3088,104 @@ mod tests {
         let flags = capability::AUX;
         assert_eq!(voice_activity_problem(&[0x1234_5601, 0], 2, flags), None);
         assert!(voice_activity_problem(&[0x1234_5601, 0x01], 2, flags).is_some());
-        assert!(voice_activity_problem(&[0x1234_5605, 0], 2, flags).is_some());
-        let all = flags | capability::DOUBLE_TALK | capability::SPEECH_PROBABILITY;
-        assert_eq!(voice_activity_problem(&[0x1234_56ff, 0], 2, all), None);
+        assert_eq!(voice_activity_problem(&[0x1234_5605, 0], 2, flags), None);
         assert_eq!(voice_activity_problem(&[0x1234_5605, 1], 2, 0), None);
+    }
+
+    #[test]
+    fn the_voice_activity_byte_sets_only_allowed_bits() {
+        let flags = capability::AUX;
+        assert_eq!(byte_in_silence_problem(&[0x1234_5601, 0], 2, flags).0, None);
+        assert!(
+            byte_in_silence_problem(&[0x1234_5605, 0], 2, flags)
+                .0
+                .is_some()
+        );
+        let all = flags | capability::DOUBLE_TALK | capability::SPEECH_PROBABILITY;
+        assert_eq!(byte_in_silence_problem(&[0x1234_56ff, 0], 2, all).0, None);
+    }
+
+    #[test]
+    fn the_voice_activity_byte_is_zero_in_silence() {
+        let flags = capability::AUX | capability::SPEECH_PROBABILITY;
+        let loud = 0x0100_0000_u32;
+        let speech: Vec<u32> = std::iter::repeat_n(loud | 0x05, 1_000).collect();
+        let quiet_with = |byte: u32| -> Vec<u32> {
+            let mut samples = speech.clone();
+            samples.extend(std::iter::repeat_n(0x0000_0100 | byte, QUIET_FRAMES + 100));
+            samples
+        };
+        let (problem, judged) = byte_in_silence_problem(&quiet_with(0), 1, flags);
+        assert_eq!((problem, judged), (None, 100));
+        assert!(
+            byte_in_silence_problem(&quiet_with(0x04), 1, flags)
+                .0
+                .is_some()
+        );
+        let (problem, judged) = byte_in_silence_problem(&speech, 1, flags);
+        assert_eq!((problem, judged), (None, 0));
+        let hangover: Vec<u32> = std::iter::repeat_n(0x04, QUIET_FRAMES).collect();
+        assert_eq!(byte_in_silence_problem(&hangover, 1, flags), (None, 0));
+    }
+
+    #[test]
+    fn reserved_fields_stay_zero() {
+        let capabilities = |flags: u16| {
+            let mut data = vec![0; 20];
+            data[2..4].copy_from_slice(&flags.to_be_bytes());
+            data
+        };
+        let get = VoiceCommand::GET_VOICE_CAPABILITIES;
+        assert_eq!(reserved_problem(get, &capabilities(capability::AUX)), None);
+        assert!(reserved_problem(get, &capabilities(capability::MIX)).is_some());
+        assert!(reserved_problem(get, &capabilities(0x8000)).is_some());
+        let mut status = vec![0; 12];
+        assert_eq!(
+            reserved_problem(VoiceCommand::GET_VOICE_STATUS, &status),
+            None
+        );
+        status[7] = 1;
+        assert!(reserved_problem(VoiceCommand::GET_VOICE_STATUS, &status).is_some());
+        let set = VoiceCommand::SET_VOICE_STATE;
+        assert_eq!(reserved_problem(set, &[0x0f, 3, 0, 0]), None);
+        assert!(reserved_problem(set, &[0x10, 3, 0, 0]).is_some());
+        assert!(reserved_problem(set, &[0x0f, 3, 0, 1]).is_some());
+        let mut event = vec![0; 20];
+        assert_eq!(reserved_problem(VoiceCommand::VOICE_EVENT, &event), None);
+        event[19] = 1;
+        assert!(reserved_problem(VoiceCommand::VOICE_EVENT, &event).is_some());
+    }
+
+    #[test]
+    fn ducking_follows_the_ducking_level() {
+        assert_eq!(local_levels_problem(-20.0, -32.0, -90.0, Some(-12.0)), None);
+        assert!(local_levels_problem(-20.0, -20.0, -90.0, Some(-12.0)).is_some());
+        assert!(local_levels_problem(-20.0, -40.0, -90.0, Some(-12.0)).is_some());
+        assert_eq!(local_levels_problem(-20.0, -26.0, -90.0, None), None);
+        assert!(local_levels_problem(-20.0, -21.0, -90.0, None).is_some());
+        assert_eq!(local_levels_problem(-20.0, -20.5, -90.0, Some(0.0)), None);
+        assert!(local_levels_problem(-20.0, -32.0, -30.0, Some(-12.0)).is_some());
+    }
+
+    #[test]
+    fn a_closed_gate_shows_within_5_ms_at_a_frame_boundary() {
+        let ms = MILLISECOND;
+        let loud = vec![5, 5, 5, 5];
+        let silent = vec![0, 0, 0, 0];
+        let prompt = vec![
+            (ms, loud.clone()),
+            (3 * ms, silent.clone()),
+            (7 * ms, silent.clone()),
+        ];
+        assert_eq!(gate_timing_problem(&prompt, 2, 0), None);
+        let slow = vec![(ms, loud.clone()), (7 * ms, loud.clone())];
+        assert!(gate_timing_problem(&slow, 2, 0).is_some());
+        let partway = vec![(2 * ms, vec![5, 5, 0, 0])];
+        assert!(gate_timing_problem(&partway, 2, 0).is_some());
+        let before = vec![(0, loud.clone()), (8 * ms, silent)];
+        assert_eq!(gate_timing_problem(&before, 2, ms), None);
+        let reopened = vec![(ms, loud.clone()), (25 * ms, loud)];
+        assert_eq!(gate_timing_problem(&reopened, 2, 0), None);
     }
 
     #[test]

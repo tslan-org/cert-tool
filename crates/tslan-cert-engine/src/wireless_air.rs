@@ -16,9 +16,9 @@
 //! frames' bodies, so they see nothing of a protected BSS: capture an
 //! open one.
 //!
-//! Three checks compare the air with a capture of the access point's
-//! wired port, given to [`analyze_with_wired`]: those are in
-//! [`wireless_air_wired`](crate::wireless_air_wired), and without that
+//! The checks that compare the air with a capture of the access point's
+//! wired port, given to [`analyze_with_wired`], are in
+//! [`wireless_air_wired`](crate::wireless_air_wired); without that
 //! capture they are INCONCLUSIVE.
 
 use std::collections::BTreeSet;
@@ -65,7 +65,7 @@ pub struct AirCheckInfo {
 }
 
 /// Every check on a capture. A check's ID is its requirement's with `.1`,
-/// or `.2` where an ATDECC test already took `.1` (WL-04).
+/// or `.2` where an ATDECC test already took `.1` (WL-04, WL-54).
 pub const AIR_CHECKS: &[AirCheckInfo] = &[
     AirCheckInfo {
         id: "WL-06.1",
@@ -185,13 +185,36 @@ pub const AIR_CHECKS: &[AirCheckInfo] = &[
     AirCheckInfo {
         id: "WL-17.1",
         requirement: "WL-17",
-        title: "Carrier frames restored on wired egress",
+        title: "Carrier destination never kept",
         purpose: "Compares the stream frames stations send to the carrier with the access \
-            point's wired port: no frame there may keep the carrier destination, and the \
-            streams leave with the destination their talker advertised.",
+            point's wired port: no frame there may keep the carrier destination, while those \
+            streams cross.",
         applies_to: "access points",
         applies: access_points,
         run: wired::carrier_restored,
+    },
+    AirCheckInfo {
+        id: "WL-45.1",
+        requirement: "WL-45",
+        title: "Advertised destination restored",
+        purpose: "Compares the stream frames stations send to the carrier with the access \
+            point's wired port: each stream leaves with the destination its talker advertised \
+            for that stream_id, whichever station sent it.",
+        applies_to: "access points",
+        applies: access_points,
+        run: wired::destination_restored,
+    },
+    AirCheckInfo {
+        id: "WL-46.1",
+        requirement: "WL-46",
+        title: "BSSID carrier frames by stream_id",
+        purpose: "For an access point that takes stream frames to its BSSID as carrier frames: \
+            those a station sends of a stream it advertised leave the wired port with the \
+            advertised destination, and no other frame to the BSSID does, such as another \
+            station's frames of that stream.",
+        applies_to: "access points that claim bssid_carrier",
+        applies: access_points_with_bssid_carrier,
+        run: wired::bssid_carrier_by_stream,
     },
     AirCheckInfo {
         id: "WL-26.1",
@@ -312,6 +335,94 @@ pub const AIR_CHECKS: &[AirCheckInfo] = &[
         applies: access_points_with_long_leaveall,
         run: data::long_leaveall,
     },
+    AirCheckInfo {
+        id: "WL-35.1",
+        requirement: "WL-35",
+        title: "Interval request changes one station",
+        purpose: "After a station's Signaling asks for another message interval, checks that \
+            the beacon element keeps refreshing as before, and that the access point's other \
+            stations keep getting Announce and Signaling as often as before.",
+        applies_to: "access points serving Mode B",
+        applies: access_points_in_mode_b,
+        run: time::interval_request_kept,
+    },
+    AirCheckInfo {
+        id: "WL-36.1",
+        requirement: "WL-36",
+        title: "First FTM session at a random phase",
+        purpose: "After each Association or Reassociation Response, finds the station's first \
+            initial FTM Request, and warns if each starts at the same point of the sync \
+            interval, within 5 ms. Needs at least three associations: have the station \
+            re-associate while capturing.",
+        applies_to: "stations in Mode A over FTM",
+        applies: stations_in_mode_a_ftm,
+        run: time::first_session_phase,
+    },
+    AirCheckInfo {
+        id: "WL-37.1",
+        requirement: "WL-37",
+        title: "Both burst sizings granted",
+        purpose: "Reads the stations' initial FTM Requests and the access point's answers, and \
+            checks that it grants both the burst parameters for log -5 and IEEE 802.1AS-2020 \
+            §12.6's for a station's own interval, refusing neither with Incapable.",
+        applies_to: "access points serving Mode A over FTM",
+        applies: access_points_in_mode_a_ftm,
+        run: time::both_grants,
+    },
+    AirCheckInfo {
+        id: "WL-38.1",
+        requirement: "WL-38",
+        title: "gPTP time sampled before the TSF",
+        purpose: "Fits a line through the beacon element's offset between its two times, and \
+            warns if the residuals spread above their median rather than below, as when the \
+            TSF is sampled first.",
+        applies_to: "access points serving Mode B",
+        applies: access_points_in_mode_b,
+        run: time::sampling_order,
+    },
+    AirCheckInfo {
+        id: "WL-44.1",
+        requirement: "WL-44",
+        title: "Unserved listeners counted",
+        purpose: "Finds the stations that declare Listener Ready for a stream on the wired \
+            port and get none of it on the air, and warns if listeners_unserved, in the access \
+            point's GET_WIRELESS_STATUS responses on the wired port, never counts as many.",
+        applies_to: "access points",
+        applies: access_points,
+        run: wired::unserved_counted,
+    },
+    AirCheckInfo {
+        id: "WL-47.1",
+        requirement: "WL-47",
+        title: "Unicast copy to listener stations",
+        purpose: "Finds the other stations of the BSS that declare Listener Ready for the \
+            station's stream, and checks that the station sends each a copy addressed to it.",
+        applies_to: "stations that are talkers",
+        applies: station_talkers,
+        run: data::bss_listener_copies,
+    },
+    AirCheckInfo {
+        id: "WL-49.1",
+        requirement: "WL-49",
+        title: "Talker Failed codes toward stations",
+        purpose: "For the streams advertised on the access point's wired port, checks the \
+            failure code of each Talker Failed it declares toward its stations: 3 for a Class \
+            A stream while it does not admit Class A, else 1.",
+        applies_to: "access points",
+        applies: access_points,
+        run: wired::failure_codes,
+    },
+    AirCheckInfo {
+        id: "WL-54.2",
+        requirement: "WL-54",
+        title: "Admission rerun on a CLASS_A change",
+        purpose: "Finds changes of CLASS_A_ALLOWED in the access point's responses on the \
+            wired port, and checks that within 2 s its Class A declarations toward its \
+            stations change between Talker Failed and Talker Advertise.",
+        applies_to: "access points",
+        applies: access_points,
+        run: wired::admission_rerun,
+    },
 ];
 
 /// Every check on a capture, for the DUT the PICS describes, in the order
@@ -371,6 +482,20 @@ fn access_points_in_mode_a(pics: &Pics) -> Option<&'static str> {
 fn stations_in_mode_a_ftm(pics: &Pics) -> Option<&'static str> {
     stations(pics).or((pics.wireless.mode != WirelessMode::ModeAFtm)
         .then_some("the DUT does not use Mode A over FTM"))
+}
+
+fn access_points_in_mode_a_ftm(pics: &Pics) -> Option<&'static str> {
+    access_points(pics).or((pics.wireless.mode != WirelessMode::ModeAFtm)
+        .then_some("the DUT does not serve Mode A over FTM"))
+}
+
+fn access_points_with_bssid_carrier(pics: &Pics) -> Option<&'static str> {
+    access_points(pics).or((!pics.wireless.bssid_carrier)
+        .then_some("the DUT does not take frames to its BSSID as carrier frames (bssid_carrier)"))
+}
+
+fn station_talkers(pics: &Pics) -> Option<&'static str> {
+    stations(pics).or((!pics.has_role(Role::Talker)).then_some("the DUT is not a talker"))
 }
 
 fn station_listeners(pics: &Pics) -> Option<&'static str> {

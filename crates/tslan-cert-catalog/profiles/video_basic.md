@@ -27,6 +27,9 @@ Version: 1.0-draft
 | BV-15 | Sets each frame's presentation time to the time the complete frame is available from its encoder, plus one frame period, plus the stream's maximum transit time | §4 |
 | BV-16 | Lists each format it offers among the formats of its STREAM_OUTPUT descriptor | §5 |
 | BV-17 | Reports its frame rate as the current sampling rate of its VIDEO_CLUSTER descriptor, and its content protection as NONE | §5 |
+| BV-28 | Offers H.264 in addition to MJPEG (recommended) | §1 |
+| BV-29 | Sends video with square pixels | §2 |
+| BV-30 | At 720p, reserves less than one AVTPDU of 1500 octets per Class B interval (recommended) | §4 |
 | | **Listener** | |
 | BV-18 | Accepts MJPEG in type 0 and in type 1 | §1.1 |
 | BV-19 | Accepts MJPEG with a Q value from 128 to 255 and the tables in the stream, and with a Q value from 1 to 99 | §1.1 |

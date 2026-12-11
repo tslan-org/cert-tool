@@ -81,6 +81,8 @@ pub mod command {
     pub const BRAKE_RELEASE_REQUEST: u8 = 0x01;
     /// `CLEAR_FAULT_REQUEST`.
     pub const CLEAR_FAULT_REQUEST: u8 = 0x02;
+    /// Bits 2 to 7 of `command_flags`, reserved and sent as 0.
+    pub const RESERVED: u8 = 0xfc;
     /// `command_mode` Impedance (PD+FF).
     pub const MODE_IMPEDANCE: u8 = 2;
 }
@@ -1056,6 +1058,172 @@ pub fn is_maap_dynamic(address: MacAddress) -> bool {
     [a, b, c, d] == [0x91, 0xe0, 0xf0, 0x00] && e <= 0xfd
 }
 
+/// MAAP, the MAC Address Acquisition Protocol (IEEE 1722-2016, Annex B),
+/// with which a hot-swappable tool takes its stream addresses (§6.1).
+pub mod maap {
+    use crate::{Frame, MILLISECOND, MacAddress, Nanos, SECOND};
+
+    /// The MAAP subtype (IEEE 1722-2016, Table 6).
+    pub const SUBTYPE: u8 = 0xfe;
+
+    /// Where MAAP messages go, but for a DEFEND, which goes to the
+    /// prober.
+    pub const DESTINATION: MacAddress = MacAddress([0x91, 0xe0, 0xf0, 0x00, 0xff, 0x00]);
+
+    /// The length of a MAAP PDU.
+    pub const PDU_LEN: usize = 28;
+
+    /// The probes a claim sends before it announces its block,
+    /// MAAP_PROBE_RETRANSMITS.
+    pub const PROBE_RETRANSMITS: u32 = 3;
+
+    /// The least time between probes, MAAP_PROBE_INTERVAL_BASE.
+    pub const PROBE_INTERVAL: Nanos = 500 * MILLISECOND;
+
+    /// The most a probe interval adds at random,
+    /// MAAP_PROBE_INTERVAL_VARIATION.
+    pub const PROBE_VARIATION: Nanos = 100 * MILLISECOND;
+
+    /// The time between announcements of a held block,
+    /// MAAP_ANNOUNCE_INTERVAL_BASE.
+    pub const ANNOUNCE_INTERVAL: Nanos = 30 * SECOND;
+
+    /// The first address of the dynamic allocation pool.
+    const POOL_START: u64 = 0x91e0_f000_0000;
+
+    /// The number of addresses in the dynamic allocation pool.
+    const POOL_SIZE: u64 = 0xfe00;
+
+    /// A MAAP message type.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MessageType {
+        Probe,
+        Defend,
+        Announce,
+    }
+
+    impl MessageType {
+        fn code(self) -> u8 {
+            match self {
+                Self::Probe => 1,
+                Self::Defend => 2,
+                Self::Announce => 3,
+            }
+        }
+
+        /// Its name, as Annex B writes it.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Probe => "MAAP_PROBE",
+                Self::Defend => "MAAP_DEFEND",
+                Self::Announce => "MAAP_ANNOUNCE",
+            }
+        }
+    }
+
+    /// A MAAP PDU's fields (IEEE 1722-2016, B.2).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Message {
+        pub message_type: MessageType,
+        pub requested_start: MacAddress,
+        pub requested_count: u16,
+        /// For a DEFEND, the part of the request that is taken.
+        pub conflict_start: MacAddress,
+        pub conflict_count: u16,
+    }
+
+    impl Message {
+        /// A message about `count` addresses from `start`, with no
+        /// conflict.
+        pub fn new(message_type: MessageType, start: MacAddress, count: u16) -> Self {
+            Self {
+                message_type,
+                requested_start: start,
+                requested_count: count,
+                conflict_start: MacAddress([0; 6]),
+                conflict_count: 0,
+            }
+        }
+
+        /// Its AVTPDU: version 1, 16 octets of control data, no stream ID.
+        pub fn encode(&self) -> Vec<u8> {
+            let mut out = vec![0; PDU_LEN];
+            out[0] = SUBTYPE;
+            out[1] = self.message_type.code();
+            out[2..4].copy_from_slice(&((1u16 << 11) | 16).to_be_bytes());
+            out[12..18].copy_from_slice(&self.requested_start.0);
+            out[18..20].copy_from_slice(&self.requested_count.to_be_bytes());
+            out[20..26].copy_from_slice(&self.conflict_start.0);
+            out[26..28].copy_from_slice(&self.conflict_count.to_be_bytes());
+            out
+        }
+
+        /// The message an AVTPDU carries, if it is a MAAP PDU.
+        pub fn decode(avtpdu: &[u8]) -> Option<Self> {
+            let pdu = avtpdu.get(..PDU_LEN)?;
+            if pdu[0] != SUBTYPE {
+                return None;
+            }
+            let message_type = match pdu[1] & 0x0f {
+                1 => MessageType::Probe,
+                2 => MessageType::Defend,
+                3 => MessageType::Announce,
+                _ => return None,
+            };
+            let address = |at: usize| {
+                let mut octets = [0; 6];
+                octets.copy_from_slice(&pdu[at..at + 6]);
+                MacAddress(octets)
+            };
+            Some(Self {
+                message_type,
+                requested_start: address(12),
+                requested_count: u16::from_be_bytes([pdu[18], pdu[19]]),
+                conflict_start: address(20),
+                conflict_count: u16::from_be_bytes([pdu[26], pdu[27]]),
+            })
+        }
+
+        /// Whether its requested addresses overlap `count` addresses from
+        /// `start`.
+        pub fn overlaps(&self, start: MacAddress, count: u16) -> bool {
+            let ours = number(self.requested_start);
+            let theirs = number(start);
+            theirs < ours + u64::from(self.requested_count) && ours < theirs + u64::from(count)
+        }
+
+        /// Whether `address` is one of its requested addresses.
+        pub fn covers(&self, address: MacAddress) -> bool {
+            self.overlaps(address, 1)
+        }
+
+        /// It in a frame from `source` to `destination`.
+        pub fn frame(&self, destination: MacAddress, source: MacAddress) -> Frame {
+            Frame {
+                destination,
+                source,
+                ethertype: super::AVTP_ETHERTYPE,
+                payload: self.encode(),
+            }
+        }
+    }
+
+    /// The address `offset` into the dynamic allocation pool, wrapping
+    /// round it.
+    pub fn pool_address(offset: u64) -> MacAddress {
+        let number = POOL_START + offset % POOL_SIZE;
+        let mut octets = [0; 6];
+        octets.copy_from_slice(&number.to_be_bytes()[2..]);
+        MacAddress(octets)
+    }
+
+    fn number(address: MacAddress) -> u64 {
+        let mut octets = [0; 8];
+        octets[2..].copy_from_slice(&address.0);
+        u64::from_be_bytes(octets)
+    }
+}
+
 /// The signed difference `later - earlier` of two times modulo 2^32, as
 /// §5.2 compares them.
 pub fn wrapping_difference(later: u32, earlier: u32) -> i32 {
@@ -1211,5 +1379,24 @@ mod tests {
         assert!(estop::is_valid(estop::HARDWARE_STO_OPEN));
         assert!(!estop::is_valid(0x0100));
         assert!(estop::is_valid(0x8001));
+    }
+
+    #[test]
+    fn maap_messages_round_trip() {
+        let message = maap::Message {
+            message_type: maap::MessageType::Defend,
+            requested_start: MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, 0x00]),
+            requested_count: 4,
+            conflict_start: MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, 0x02]),
+            conflict_count: 2,
+        };
+        let pdu = message.encode();
+        assert_eq!(&pdu[..4], &[0xfe, 0x02, 0x08, 0x10]);
+        assert_eq!(maap::Message::decode(&pdu), Some(message));
+        assert_eq!(maap::Message::decode(&pdu[..20]), None);
+        assert!(message.covers(MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, 0x03])));
+        assert!(!message.covers(MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, 0x04])));
+        assert!(is_maap_dynamic(maap::pool_address(0xfdff)));
+        assert_eq!(maap::pool_address(0xfe00), maap::pool_address(0));
     }
 }

@@ -1,9 +1,11 @@
 # A Robotics TSCF Streams Profile motion controller that is the Working
-# Clock grandmaster, with a static control stream and a reserved one in
-# Class C, for trying the motion controller tests on a virtual link:
+# Clock grandmaster, with a static control stream, a static setpoint
+# stream and a reserved stream in Class C, for trying the motion
+# controller tests on a virtual link:
 #
 #   DUT=sim PICS=scripts/pics/tscf-controller.toml scripts/try-on-veth.sh -- \
-#       TSCF-08.1 TSCF-09.1 TSCF-10.1 TSCF-11.1
+#       TSCF-08.1 TSCF-09.1 TSCF-10.1 TSCF-11.1 TSCF-27.1 TSCF-28.1 TSCF-30.1 \
+#       TSCF-32.1 TSCF-33.1 TSCF-34.1 TSCF-35.1
 roles = ["motion-controller"]
 working_clock = true
 sr_classes = ["a", "b", "c"]
@@ -23,6 +25,13 @@ cycle_period_us = 4000
 stream_id = "02005e1000010001"
 destination = "03:00:5e:52:00:01"
 descriptor_index = 0
+described = true
+
+[[robotics.setpoint_streams]]
+stream_id = "02005e1000030001"
+destination = "03:00:5e:54:00:01"
+descriptor_index = 1
+described = true
 
 [[streams.outputs]]
 class = "c"

@@ -4,16 +4,16 @@
 //! its stream inputs, if it is a listener, through its ATDECC entity, and
 //! check the video formats they list: SR Class B in the stream flags,
 //! progressive MJPEG of type 0 or 1, 720p, the formats the PICS says the
-//! DUT offers or accepts, and, for a talker, the frame rate its
-//! VIDEO_CLUSTER reports. As in the audio tests, each check is a function
+//! DUT offers or accepts, and, for a talker, H.264 beside MJPEG and the
+//! frame rate its VIDEO_CLUSTER reports. As in the audio tests, each check is a function
 //! over what was read.
 //!
 //! The rest take the DUT's talker's streams as their listener, through
 //! MSRP, one stream output after another, and check what comes: the scan
 //! and frame rate, the MJPEG tables and types, the H.264 profile, its
-//! parameter sets, IDR pictures and colour, the AVTPDUs' size and
-//! packets, the reservation and the pacing, and that the format sent is
-//! one the output lists.
+//! parameter sets, IDR pictures, colour and pixel shape, the AVTPDUs'
+//! size and packets, the reservation, at 720p too, and the pacing, and
+//! that the format sent is one the output lists.
 
 use std::collections::BTreeSet;
 
@@ -94,7 +94,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
 ];
 
 /// The tests of the Basic Video Profile.
-pub static TESTS: [TestCase; 21] = [
+pub static TESTS: [TestCase; 24] = [
     TestCase {
         id: "BV-01.1",
         requirement: "BV-01",
@@ -364,6 +364,48 @@ pub static TESTS: [TestCase; 21] = [
         applies: video_listeners,
         ports: 1,
         run: run_accepted_listed,
+    },
+    TestCase {
+        id: "BV-28.1",
+        requirement: "BV-28",
+        title: "H.264 offered beside MJPEG",
+        purpose: "Checks that the DUT's video stream outputs list H.264 as well as MJPEG. The \
+            profile recommends H.264 without requiring it, so a talker of MJPEG alone gives \
+            WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 2,
+        applies: video_talkers,
+        ports: 1,
+        run: run_h264_offered,
+    },
+    TestCase {
+        id: "BV-29.1",
+        requirement: "BV-29",
+        title: "H.264 sent with square pixels",
+        purpose: "Joins the stream of each of the DUT's H.264 stream outputs as its listener, \
+            through MSRP, takes 1 s of it, and checks that each sequence parameter set gives \
+            a sample aspect ratio of 1:1, or none. MJPEG carries no pixel shape, so it is \
+            not judged.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 4,
+        applies: h264_talkers,
+        ports: 1,
+        run: run_square_pixels,
+    },
+    TestCase {
+        id: "BV-30.1",
+        requirement: "BV-30",
+        title: "Under 1500 octets reserved at 720p",
+        purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, \
+            through MSRP, takes 1 s of it, and checks that a stream at 720p, by its MJPEG \
+            format or its H.264 sequence parameter set, reserves a MaxFrameSize under 1500 \
+            octets. The profile only recommends the smaller reservation, so the full 1500 \
+            octets gives WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 4,
+        applies: video_talkers,
+        ports: 1,
+        run: run_720p_reservation,
     },
 ];
 
@@ -1286,6 +1328,115 @@ pub fn check_reservation(declaration: &TalkerDeclaration) -> Finding {
     )
 }
 
+/// BV-28: a talker lists H.264 as well as MJPEG, WARN where it does not.
+pub fn check_h264_offered(model: &MediaModel, pics: &Pics) -> Finding {
+    judge_video(
+        model,
+        pics,
+        Some(Role::Talker),
+        "the video stream outputs list H.264 beside MJPEG",
+        |side| {
+            let h264 = side
+                .formats()
+                .iter()
+                .any(|format| media_video::is_h264(*format));
+            (!h264)
+                .then(|| format!("its {}s list no H.264", side.descriptor))
+                .into_iter()
+                .collect()
+        },
+    )
+    .recommended()
+}
+
+/// BV-29: every H.264 sequence parameter set gives square pixels, or no
+/// sample aspect ratio.
+pub fn check_square_pixels(report: &VideoReport) -> Finding {
+    if let Some(finding) = received(report, Some(CodecName::H264)) {
+        return finding;
+    }
+    if report.sps.is_empty() {
+        return Finding::inconclusive("no sequence parameter set the tester could read");
+    }
+    let mut failures = Vec::new();
+    let mut notes = vec![received_note(report)];
+    for sps in &report.sps {
+        let shape = match sps.sample_aspect {
+            None => "no sample aspect ratio".to_owned(),
+            Some((0, 0)) => "a reserved aspect_ratio_idc".to_owned(),
+            Some((width, height)) => format!("a sample aspect ratio of {width}:{height}"),
+        };
+        notes.push(format!("sequence parameter set: {shape}"));
+        if !sps.square_pixels() {
+            failures.push(format!(
+                "a sequence parameter set gives {shape}, not square pixels"
+            ));
+        }
+    }
+    Finding::judged(
+        failures,
+        "every sequence parameter set gives square pixels, or no sample aspect ratio",
+        notes,
+    )
+}
+
+/// BV-30: a stream at 720p reserves AVTPDUs under 1500 octets, WARN where
+/// it reserves the full 1500. NOT APPLICABLE to a stream at another size,
+/// which [`combine`] passes over.
+pub fn check_720p_reservation(
+    report: &VideoReport,
+    current_format: StreamFormat,
+    declaration: &TalkerDeclaration,
+) -> Finding {
+    let size = if let Some(mjpeg) = mjpeg_format(current_format) {
+        (u32::from(mjpeg.width), u32::from(mjpeg.height))
+    } else {
+        if let Some(finding) = received(report, Some(CodecName::H264)) {
+            return finding;
+        }
+        let Some(sps) = report.sps.first() else {
+            return Finding::inconclusive(
+                "no sequence parameter set the tester could read, to give the picture size",
+            );
+        };
+        sps.size()
+    };
+    let note = format!(
+        "pictures of {} × {}; the Talker Advertise of stream {:#018x}: MaxFrameSize {}, \
+         MaxIntervalFrames {}",
+        size.0,
+        size.1,
+        declaration.stream_id,
+        declaration.max_frame_size,
+        declaration.max_interval_frames
+    );
+    if size != (u32::from(SIZE_720P.0), u32::from(SIZE_720P.1)) {
+        return Finding::new(
+            Verdict::NotApplicable,
+            format!("sends {} × {}, not 720p", size.0, size.1),
+            vec![note],
+        );
+    }
+    let failures: Vec<String> = (usize::from(declaration.max_frame_size) >= MOST_AVTPDU)
+        .then(|| {
+            format!(
+                "it reserves AVTPDUs of {} octets at 720p, not less than {MOST_AVTPDU}",
+                declaration.max_frame_size
+            )
+        })
+        .into_iter()
+        .collect();
+    Finding::judged(
+        failures,
+        format!(
+            "it reserves AVTPDUs of {} octets at 720p",
+            declaration.max_frame_size
+        ),
+        vec![note],
+    )
+    .recommended()
+}
+
 /// The stream outputs a wire test takes, by the codec of their current
 /// format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1327,27 +1478,42 @@ struct Taken<'a> {
 
 /// One finding from the findings on several stream outputs, each named by
 /// its output: FAIL if any failed, else INCONCLUSIVE if any was, else
-/// PASS.
-fn combine(findings: Vec<(String, Finding)>) -> Finding {
+/// WARN if any warned, else PASS. A NOT APPLICABLE finding, on an output
+/// the check is not about, counts for nothing, and INCONCLUSIVE comes of
+/// nothing else.
+pub(crate) fn combine(findings: Vec<(String, Finding)>) -> Finding {
     let mut notes = Vec::new();
     let mut failures = Vec::new();
+    let mut warnings = Vec::new();
     let mut inconclusive = None;
     let mut passed = Vec::new();
+    let mut passed_over = Vec::new();
     for (label, finding) in findings {
         notes.extend(finding.notes.iter().map(|note| format!("{label}: {note}")));
         let summary = format!("{label}: {}", finding.summary);
         match finding.verdict {
             Verdict::Fail => failures.push(summary),
+            Verdict::Warn => warnings.push(summary),
             Verdict::Pass => passed.push(summary),
+            Verdict::NotApplicable => passed_over.push(summary),
             _ => {
                 inconclusive.get_or_insert(summary);
             }
         }
     }
-    match inconclusive {
-        Some(summary) if failures.is_empty() => Finding::new(Verdict::Inconclusive, summary, notes),
-        _ => Finding::judged(failures, passed.join("; "), notes),
+    if !failures.is_empty() {
+        return Finding::judged(failures, String::new(), notes);
     }
+    if let Some(summary) = inconclusive {
+        return Finding::new(Verdict::Inconclusive, summary, notes);
+    }
+    if !warnings.is_empty() {
+        return Finding::judged(warnings, String::new(), notes).recommended();
+    }
+    if passed.is_empty() && !passed_over.is_empty() {
+        return Finding::new(Verdict::Inconclusive, passed_over.join("; "), notes);
+    }
+    Finding::judged(Vec::new(), passed.join("; "), notes)
 }
 
 /// Takes `duration` of the stream of each of the DUT's stream outputs
@@ -1483,6 +1649,22 @@ fn run_pacing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harnes
     })
 }
 
+fn run_square_pixels(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+    run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
+        check_square_pixels(taken.report)
+    })
+}
+
+fn run_720p_reservation(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
+        check_720p_reservation(
+            taken.report,
+            taken.capture.output.current_format,
+            &taken.capture.declaration,
+        )
+    })
+}
+
 fn run_wire_format(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
     run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
         check_wire_format(taken.report, &taken.capture.output.formats)
@@ -1510,6 +1692,10 @@ fn run_check(
 
 fn run_class_b_flags(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_check(harness, pics, check_class_b_flags)
+}
+
+fn run_h264_offered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    run_check(harness, pics, check_h264_offered)
 }
 
 fn run_progressive(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
@@ -1607,7 +1793,7 @@ mod tests {
         }
     }
 
-    const CHECKS: [(&str, Check); 7] = [
+    const CHECKS: [(&str, Check); 8] = [
         ("BV-01", check_class_b_flags),
         ("BV-02", check_progressive),
         ("BV-03", check_mjpeg_offered),
@@ -1615,6 +1801,7 @@ mod tests {
         ("BV-16", check_offered_listed),
         ("BV-20", check_720p_accepted),
         ("BV-27", check_accepted_listed),
+        ("BV-28", check_h264_offered),
     ];
 
     fn failing(model: &MediaModel, pics: &Pics) -> Vec<&'static str> {
@@ -1662,6 +1849,8 @@ mod tests {
             .collect();
         let mut only_1080p = pics();
         only_1080p.video.mjpeg_sizes = [PictureSize::Hd1080].into();
+        let mut without_h264 = pics();
+        without_h264.video.h264 = false;
         let cases = [
             ("BV-01", class_a, pics()),
             ("BV-02", model(interlaced, good()), pics()),
@@ -1689,10 +1878,26 @@ mod tests {
                 ),
                 pics(),
             ),
+            (
+                "BV-28",
+                model(
+                    good()
+                        .into_iter()
+                        .filter(|format| !media_video::is_h264(*format))
+                        .collect(),
+                    good(),
+                ),
+                without_h264.clone(),
+            ),
         ];
         for (requirement, model, pics) in cases {
             assert_eq!(failing(&model, &pics), vec![requirement], "{requirement}");
         }
+        let mjpeg_only = model(good()[..4].to_vec(), good());
+        assert_eq!(
+            check_h264_offered(&mjpeg_only, &without_h264).verdict,
+            Verdict::Warn
+        );
     }
 
     #[test]
@@ -1780,6 +1985,7 @@ mod tests {
             checks.push(("BV-08", check_idr(&report)));
             checks.push(("BV-09", check_colour(&report)));
             checks.push(("BV-12", check_h264_packets(&report)));
+            checks.push(("BV-29", check_square_pixels(&report)));
         }
         checks
             .into_iter()
@@ -1866,6 +2072,10 @@ mod tests {
             full_range: true,
             ..SpsShape::new()
         };
+        let anamorphic = SpsShape {
+            sample_aspect: Some((4, 3)),
+            ..SpsShape::new()
+        };
         let cases: Vec<(&str, Captured, Vec<StreamFormat>, u32)> = vec![
             (
                 "BV-02",
@@ -1949,6 +2159,12 @@ mod tests {
                 listed(),
                 25,
             ),
+            (
+                "BV-29",
+                video_stream(&h264(anamorphic, H264Packing::SingleAndFuA, 30)),
+                listed(),
+                30,
+            ),
         ];
         for (requirement, stream, listed, rate) in cases {
             assert_eq!(
@@ -1957,6 +2173,53 @@ mod tests {
                 "{requirement}"
             );
         }
+    }
+
+    #[test]
+    fn a_full_reservation_at_720p_warns() {
+        let declaration = |max_frame_size| TalkerDeclaration {
+            stream_id: STREAM,
+            destination: ::atdecc::MacAddress([0x91, 0xe0, 0xf0, 0, 0, 1]),
+            vlan_id: 2,
+            max_frame_size,
+            max_interval_frames: 1,
+            priority: 2,
+            rank: true,
+            accumulated_latency: 50_000,
+            failure: None,
+            event: avb_mrp::Event::New,
+        };
+        let mjpeg = report_of(&video_stream(&VideoPlan::mjpeg(STREAM)));
+        let at_720p = mjpeg_stream_format(1, SIZE_720P);
+        let verdict = |report: &VideoReport, format, size| {
+            check_720p_reservation(report, format, &declaration(size)).verdict
+        };
+        assert_eq!(verdict(&mjpeg, at_720p, 1000), Verdict::Pass);
+        assert_eq!(verdict(&mjpeg, at_720p, 1500), Verdict::Warn);
+        let at_1080p = mjpeg_stream_format(1, SIZE_1080P);
+        assert_eq!(verdict(&mjpeg, at_1080p, 1500), Verdict::NotApplicable);
+        let h264 = report_of(&video_stream(&VideoPlan::h264(STREAM)));
+        assert_eq!(verdict(&h264, h264_stream_format(), 1500), Verdict::Warn);
+        let finding = |verdict| Finding::new(verdict, "", Vec::new());
+        let combined = |verdicts: &[Verdict]| {
+            combine(
+                verdicts
+                    .iter()
+                    .map(|verdict| ("output".to_owned(), finding(*verdict)))
+                    .collect(),
+            )
+            .verdict
+        };
+        assert_eq!(
+            combined(&[Verdict::NotApplicable, Verdict::Pass]),
+            Verdict::Pass
+        );
+        assert_eq!(
+            combined(&[Verdict::NotApplicable, Verdict::Warn]),
+            Verdict::Warn
+        );
+        assert_eq!(combined(&[Verdict::Warn, Verdict::Fail]), Verdict::Fail);
+        assert_eq!(combined(&[Verdict::NotApplicable]), Verdict::Inconclusive);
     }
 
     #[test]

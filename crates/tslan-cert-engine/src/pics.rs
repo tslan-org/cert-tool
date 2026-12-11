@@ -141,6 +141,12 @@ pub struct BridgePics {
     /// Clock grandmaster and the others pass it on. None if it does not
     /// relay the Working Clock.
     pub working_clock_ports: Vec<u8>,
+    /// It runs MSRP. A Robotics bridge whose streams are all statically
+    /// provisioned need not (Robotics, §3.1).
+    pub msrp: bool,
+    /// The ports that face an external service, tether or docking port,
+    /// numbered from 0: none of them may take time in domain 1.
+    pub external_ports: Vec<u8>,
 }
 
 impl Default for BridgePics {
@@ -153,6 +159,8 @@ impl Default for BridgePics {
             safety_rate_hz: 100,
             safety_burst_frames: 2,
             working_clock_ports: Vec::new(),
+            msrp: true,
+            external_ports: Vec::new(),
         }
     }
 }
@@ -181,6 +189,15 @@ pub struct VoicePics {
     pub capture_output: u16,
     /// The index of its playout delay CONTROL, if it offers one.
     pub playout_delay_control: Option<u16>,
+    /// What the operator does to make it detect a voice event, such as
+    /// saying its wake word, for the evidence of the tests that ask.
+    pub event_trigger: Option<String>,
+    /// The index of a CONTROL that mutes its microphones, if it has one:
+    /// the voice event tests set it to cause events, and ask no operator.
+    pub mute_control: Option<u16>,
+    /// How the operator makes it play a sound of its own, such as an
+    /// alarm, for the evidence of the test that asks.
+    pub local_sound: Option<String>,
 }
 
 /// The AV Calling items: what the DUT's calls can do, and how it takes
@@ -193,9 +210,7 @@ pub struct CallingPics {
     pub protocol_version: u16,
     /// It sends or shows pictures in calls.
     pub pictures: bool,
-    /// It answers tslan-cert's calls without a person (AUTO_ANSWER).
-    /// Without it, the tests that need an answered call ask the operator
-    /// to answer.
+    /// It answers some callers without a person, and sets AUTO_ANSWER.
     pub auto_answer: bool,
     /// It can send and receive its call streams in Class A.
     pub class_a: bool,
@@ -204,6 +219,28 @@ pub struct CallingPics {
     /// Its owner has set it to preview calls from tslan-cert that permit
     /// a preview, and to ring for them rather than answer them.
     pub previews_tester: bool,
+    /// Its owner has set it to answer calls from tslan-cert without a
+    /// person. Without it, the tests that need an answered call ask the
+    /// operator to answer. By default, as `auto_answer` says.
+    pub answers_tester: Option<bool>,
+    /// It places calls: the caller tests ask the operator to place, end
+    /// and decline calls on it.
+    pub places_calls: bool,
+    /// As a caller, it can permit a preview of a call it places.
+    pub permits_preview: bool,
+    /// It has one microphone for calls, so both channels of its call
+    /// sound carry the same signal.
+    pub one_microphone: bool,
+    /// Its call application has a controller entity ID of its own, apart
+    /// from its call entity's.
+    pub separate_controller: bool,
+}
+
+impl CallingPics {
+    /// Whether it answers tslan-cert's calls without a person.
+    pub fn answers_alone(&self) -> bool {
+        self.answers_tester.unwrap_or(self.auto_answer)
+    }
 }
 
 impl Default for CallingPics {
@@ -215,6 +252,11 @@ impl Default for CallingPics {
             class_a: false,
             preview: false,
             previews_tester: false,
+            answers_tester: None,
+            places_calls: false,
+            permits_preview: false,
+            one_microphone: false,
+            separate_controller: false,
         }
     }
 }
@@ -252,7 +294,7 @@ pub struct StreamsPics {
     pub outputs: Vec<StreamPortPics>,
     /// Its stream inputs, by descriptor index.
     pub inputs: Vec<StreamPortPics>,
-    /// Its streams are all statically provisioned, so it runs no MRP
+    /// Its streams are all statically provisioned, so it need not run MRP
     /// (AVB Core, §3).
     pub statically_provisioned: bool,
     /// When its talker declares its streams.
@@ -311,6 +353,14 @@ pub struct WirelessPics {
     /// An access point uses a `leavealltimer` of 30 s to 60 s on its
     /// wireless port, as the profile allows (§4).
     pub long_leaveall: bool,
+    /// A Mode B station measures its link delay with FTM (§2.4.2).
+    pub ftm_link_delay: bool,
+    /// An access point treats stream frames addressed to its BSSID as
+    /// carrier frames, as §3.3 allows for a locally administered BSSID.
+    pub bssid_carrier: bool,
+    /// A station implements SET_WIRELESS_CONFIG, which an access point
+    /// must (§5.2).
+    pub set_config: bool,
 }
 
 /// The AVB Lite items, beyond `avb_lite` itself, which says the DUT
@@ -482,6 +532,8 @@ pub struct StaticStream {
     /// The index of the STREAM_OUTPUT or STREAM_INPUT that describes it,
     /// if its entity model has one.
     pub descriptor_index: u16,
+    /// Its entity model describes it with a STREAM_OUTPUT or STREAM_INPUT.
+    pub described: bool,
 }
 
 impl StaticStream {
@@ -491,6 +543,7 @@ impl StaticStream {
             stream_id: format!("{stream_id:016x}"),
             destination: destination.to_string(),
             descriptor_index,
+            described: false,
         }
     }
 
@@ -549,6 +602,17 @@ pub struct RoboticsPics {
     /// The sensor streams the sensor talker sends from start-up without a
     /// reservation (Robotics TSCF Streams Profile, §5.4).
     pub sensor_streams: Vec<StaticStream>,
+    /// Its conformance tier, 1 or 2 (Robotics, §1.2); 0 if not given.
+    pub tier: u8,
+    /// The setpoint streams the motion controller sends every control
+    /// cycle (Robotics TSCF Streams Profile, §2.2).
+    pub setpoint_streams: Vec<StaticStream>,
+    /// The event streams the sensor talker sends when it detects an
+    /// event (Robotics TSCF Streams Profile, §2.2).
+    pub event_streams: Vec<StaticStream>,
+    /// It is a tool that is attached at run time or hot-swapped, so it
+    /// takes its stream addresses with MAAP (Robotics, §6.1).
+    pub hot_swappable: bool,
 }
 
 impl RoboticsPics {

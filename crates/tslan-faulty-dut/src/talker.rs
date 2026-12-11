@@ -152,6 +152,7 @@ impl FaultyDut {
     pub(crate) fn send_stream_frames(&mut self, now: Nanos, out: &mut Vec<Emission>) {
         let bursts = self.srp_fault() == Some(SrpFault::BurstyTalker);
         let uncertain = false;
+        let uncertain = uncertain || self.timing_uncertain(now);
         let presentation = u64::try_from(self.local(now) + 2 * MILLISECOND).unwrap_or(0);
         for index in 0..self.srp.outputs.len() {
             let unique = u16::try_from(index).unwrap_or(u16::MAX);
@@ -171,6 +172,7 @@ impl FaultyDut {
                         index: output.sent,
                     };
                     let avtpdu = output.payload.pdu(&frame);
+                    let avtpdu = crate::gptp::mark_uncertain(avtpdu, uncertain);
                     frames.push(tagged_avtp(output.tag.priority, output.tag.vlan, &avtpdu));
                     output.sequence = output.sequence.wrapping_add(1);
                     output.sent += 1;
@@ -182,6 +184,9 @@ impl FaultyDut {
                 output.next_frame = now + output.payload.interval().max(1);
             }
             let destination = output.destination;
+            if self.drops_samples(now) {
+                frames.clear();
+            }
             for payload in frames {
                 self.emit(destination, VLAN_ETHERTYPE, payload, 0, None, out);
             }

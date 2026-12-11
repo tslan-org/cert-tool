@@ -31,6 +31,9 @@ const LINK_DOWN: Nanos = 100 * MILLISECOND;
 /// How long the tester waits between its heartbeats.
 pub const HEARTBEAT_PERIOD: Nanos = 5 * MILLISECOND;
 
+/// The transit time the tester's `SafetyHeartbeat` timestamps allow for.
+const HEARTBEAT_TRANSIT: Nanos = 2 * MILLISECOND;
+
 /// The `supervisor_epoch` the tester's heartbeats start with at time 0.
 /// A later session starts one epoch further for each millisecond since,
 /// as a supervisor that keeps its epoch across restarts does.
@@ -478,7 +481,7 @@ impl RoboticsSession {
         )
     }
 
-    fn heartbeat_frame(&mut self) -> (crate::Frame, bool) {
+    fn heartbeat_frame(&mut self, now: Nanos) -> (crate::Frame, bool) {
         let settings = self.settings;
         let fault = self.heartbeat_fault;
         let mut body = self.heartbeat;
@@ -497,7 +500,8 @@ impl RoboticsSession {
         } else {
             settings.heartbeat_stream
         };
-        let header = ControlHeader::tscf(stream_id, self.heartbeat_sequence, Some(0));
+        let sent_by = (self.working_time(now) + HEARTBEAT_TRANSIT) as u32;
+        let header = ControlHeader::tscf(stream_id, self.heartbeat_sequence, Some(sent_by));
         self.heartbeat_sequence = self.heartbeat_sequence.wrapping_add(1);
         let framing = Framing {
             header,
@@ -539,7 +543,7 @@ impl RoboticsSession {
         loop {
             let now = harness.now();
             if self.sending_heartbeats && now >= self.next_heartbeat {
-                let (frame, spoiled) = self.heartbeat_frame();
+                let (frame, spoiled) = self.heartbeat_frame(now);
                 let sent = harness.send(self.port, &frame)?;
                 if !spoiled {
                     self.last_good_heartbeat = Some(sent);

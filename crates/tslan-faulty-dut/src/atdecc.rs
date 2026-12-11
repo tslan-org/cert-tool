@@ -76,6 +76,7 @@ impl FaultyDut {
             command if self.answers_stream_command(command) => {
                 self.stream_aem_response(_now, command, payload)
             }
+            command if self.answers_lite_aem(command) => (AemStatus::SUCCESS, payload.to_vec()),
             _ => (AemStatus::NOT_IMPLEMENTED, payload.to_vec()),
         }
     }

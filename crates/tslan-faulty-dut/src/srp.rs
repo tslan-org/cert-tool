@@ -81,6 +81,10 @@ pub enum SrpFault {
     AcceptsAnyFormat,
     /// Asks its talker for the stream once only, when bound.
     NeverProbes,
+    /// Declares Listener Ready on a Talker Failed.
+    ReadyOnTalkerFailed,
+    /// Keeps the stream ID it stored when a probe answer gives another.
+    KeepsStoredStreamId,
 }
 
 impl SrpFault {
@@ -110,6 +114,8 @@ impl SrpFault {
         Self::ListenerWaitsForController,
         Self::AcceptsAnyFormat,
         Self::NeverProbes,
+        Self::ReadyOnTalkerFailed,
+        Self::KeepsStoredStreamId,
     ];
 }
 
@@ -140,6 +146,8 @@ impl FaultKind for SrpFault {
             Self::ListenerWaitsForController => "listener-waits-for-controller",
             Self::AcceptsAnyFormat => "accepts-any-format",
             Self::NeverProbes => "never-probes",
+            Self::ReadyOnTalkerFailed => "ready-on-talker-failed",
+            Self::KeepsStoredStreamId => "keeps-stored-stream-id",
         }
     }
 
@@ -163,6 +171,8 @@ impl FaultKind for SrpFault {
             Self::ListenerWaitsForController => "CORE-23",
             Self::AcceptsAnyFormat => "CORE-24",
             Self::NeverProbes => "CORE-25",
+            Self::ReadyOnTalkerFailed => "CORE-40",
+            Self::KeepsStoredStreamId => "CORE-41",
         }
     }
 
@@ -198,6 +208,10 @@ impl FaultKind for SrpFault {
             }
             Self::AcceptsAnyFormat => "takes AVTPDUs of any format",
             Self::NeverProbes => "asks its talker for the stream once only, when bound",
+            Self::ReadyOnTalkerFailed => "declares Listener Ready on a Talker Failed",
+            Self::KeepsStoredStreamId => {
+                "keeps the stream ID it stored when a probe answer gives another"
+            }
         }
     }
 
@@ -432,6 +446,13 @@ impl FaultyDut {
     /// change in what it registers or wants.
     pub(crate) fn update_srp(&mut self, now: Nanos) {
         if !self.srp.link_up || self.srp_restarting(now) || !self.runs_mrp() {
+            return;
+        }
+        if self.lite_active() {
+            // AVB Lite reserves nothing in MSRP; its Domains may stay.
+            self.update_domains(now);
+            self.declare_talkers(now, BTreeMap::new());
+            self.declare_listeners(now, BTreeMap::new());
             return;
         }
         self.update_domains(now);
@@ -867,6 +888,29 @@ impl FaultyDut {
             && self.as_capable() != !self.srp.declared_domains.is_empty()
     }
 
+    /// Whether its link is up.
+    pub(crate) fn srp_link_up(&self) -> bool {
+        self.srp.link_up
+    }
+
+    /// Declares a Talker Advertise in MSRP outside its own bookkeeping, as
+    /// a DUT with the lite-msrp-after-fallback fault does.
+    pub(crate) fn declare_msrp_talker(
+        &mut self,
+        now: Nanos,
+        declaration: &TalkerDeclaration,
+        out: &mut Vec<Emission>,
+    ) {
+        let clock = self.mrp_clock(now);
+        self.srp.msrp.declare(
+            clock,
+            msrp::attribute::TALKER_ADVERTISE,
+            msrp::talker_value(declaration),
+            None,
+        );
+        self.transmit_mrp(out);
+    }
+
     /// Answers REBOOT: in a moment, it restarts.
     pub(crate) fn schedule_restart(&mut self, now: Nanos) {
         self.srp.restart_at = Some(now + MILLISECOND);
@@ -904,6 +948,7 @@ impl FaultyDut {
             input.probes = 0;
         }
         self.set_gptp_link(now, self.srp.link_up);
+        self.restart_lite(now);
         if self.srp.link_up {
             self.restart_mrp(now);
             self.update_srp(now);

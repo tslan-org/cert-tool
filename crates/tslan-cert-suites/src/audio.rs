@@ -10,9 +10,10 @@
 //! tested here on made-up descriptors as well as against the simulated
 //! DUT.
 //!
-//! Two tests take the DUT's talker's stream as its listener, through
-//! MSRP: that its frames fit one Ethernet frame, and that its audio takes
-//! the stream's channels from the lowest up.
+//! Three tests take the DUT's talker's streams as their listener, through
+//! MSRP: that its frames fit one Ethernet frame, that its audio takes the
+//! stream's channels from the lowest up, and that it sends no Class B
+//! stream at Class A's frame rate.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,7 +41,7 @@ use crate::{Observes, Pics, Role, SrClass, TestCase, UntestedRequirement};
 pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The tests of both audio profiles.
-pub static TESTS: [TestCase; 13] = [
+pub static TESTS: [TestCase; 14] = [
     TestCase {
         id: "BA-01.1",
         requirement: "BA-01",
@@ -160,6 +161,21 @@ pub static TESTS: [TestCase; 13] = [
         run: run_playback,
     },
     TestCase {
+        id: "BA-08.1",
+        requirement: "BA-08",
+        title: "No Class B stream at Class A's rate",
+        purpose: "Joins the stream of each of the DUT's AAF stream outputs as its listener, \
+            through MSRP, takes 1 s of it, and checks that none it sends in Class B, by the \
+            priority of its Talker Advertise, comes at Class A's frame rate: 6-sample frames \
+            at 48 kHz, 8000 a second. The profile only recommends against it, so such a \
+            stream gives WARN.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 6,
+        applies: audio_talkers,
+        ports: 1,
+        run: run_class_b_frame_rate,
+    },
+    TestCase {
         id: "EA-01.1",
         requirement: "EA-01",
         title: "Class A at 48 kHz, no exemption",
@@ -270,7 +286,7 @@ pub(crate) type Check = fn(&MediaModel, &Pics) -> Finding;
 /// evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
-    /// PASS, FAIL or INCONCLUSIVE.
+    /// PASS, FAIL, WARN or INCONCLUSIVE.
     pub verdict: Verdict,
     /// One line, for the outcome's summary.
     pub summary: String,
@@ -310,6 +326,14 @@ impl Finding {
                 Self::new(Verdict::Fail, summary, all)
             }
         }
+    }
+
+    /// The same finding for a recommendation: WARN where it would FAIL.
+    pub(crate) fn recommended(mut self) -> Self {
+        if self.verdict == Verdict::Fail {
+            self.verdict = Verdict::Warn;
+        }
+        self
     }
 
     /// The outcome, its notes added to `evidence` at `time`.
@@ -1005,6 +1029,94 @@ fn run_channel_use(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Ha
     })
 }
 
+/// BA-08: a stream in Class B, by its Talker Advertise's priority, that
+/// comes at Class A's frame rate, as its samples a frame show, gives WARN.
+pub fn check_class_b_frame_rate(report: &AafReport, declaration: &TalkerDeclaration) -> Finding {
+    let Some(rate) = report.rate() else {
+        return Finding::inconclusive("the tester received no AAF frame of the DUT's stream");
+    };
+    let class = match declaration.priority {
+        priority if priority == Domain::CLASS_B.priority => Some(SrClass::B),
+        priority if priority == Domain::CLASS_A.priority => Some(SrClass::A),
+        _ => None,
+    };
+    let class_a_samples = media_audio::samples_per_frame(rate, SrClass::A);
+    let samples: Vec<String> = report
+        .samples_per_frame
+        .iter()
+        .map(u16::to_string)
+        .collect();
+    let note = format!(
+        "{} frames at {} of {} samples, priority {}, {}",
+        report.frames,
+        rate_name(rate),
+        samples.join(" and "),
+        declaration.priority,
+        class.map_or("neither Class A's nor Class B's", class_name)
+    );
+    let at_class_a_rate = report
+        .samples_per_frame
+        .iter()
+        .any(|count| u32::from(*count) == class_a_samples);
+    let failures: Vec<String> = (class == Some(SrClass::B) && at_class_a_rate)
+        .then(|| {
+            format!(
+                "a Class B stream at {} in {class_a_samples}-sample frames, Class A's 8000 \
+                 frames a second",
+                rate_name(rate)
+            )
+        })
+        .into_iter()
+        .collect();
+    Finding::judged(
+        failures,
+        format!(
+            "{} samples a frame at {} in {}",
+            samples.join(" and "),
+            rate_name(rate),
+            class.map_or("its priority's class", class_name)
+        ),
+        vec![note],
+    )
+    .recommended()
+}
+
+fn run_class_b_frame_rate(
+    harness: &mut dyn Harness,
+    _pics: &Pics,
+) -> Result<Outcome, HarnessError> {
+    let (mut atdecc, model, mut evidence) = match read_streams(harness) {
+        Ok(read) => read,
+        Err(outcome) => return Ok(outcome),
+    };
+    let outputs: Vec<MediaStream> = model
+        .outputs
+        .iter()
+        .filter(|stream| AafFormat::of(stream.current_format).is_some())
+        .cloned()
+        .collect();
+    if outputs.is_empty() {
+        return Ok(Outcome::inconclusive(
+            "the DUT has no stream output whose current format is AAF",
+            evidence,
+        ));
+    }
+    let mut findings = Vec::new();
+    for output in &outputs {
+        let capture = match capture_output(&mut atdecc, harness, output, CAPTURE, &mut evidence)? {
+            Ok(capture) => capture,
+            Err(outcome) => return Ok(outcome),
+        };
+        let pdus = capture.pdus(avb_stream::aaf::SUBTYPE);
+        let report = media_audio::check_aaf(&pdus, Some(capture.output.current_format));
+        findings.push((
+            output.label(),
+            check_class_b_frame_rate(&report, &capture.declaration),
+        ));
+    }
+    Ok(crate::video::combine(findings).outcome(harness.now(), evidence))
+}
+
 /// The longest the tester waits for the operator's answer to a question.
 pub const ANSWER_WAIT: Nanos = 60 * SECOND;
 
@@ -1542,6 +1654,34 @@ mod tests {
         assert_eq!(check_stream_frame_size(&oversize).verdict, Verdict::Fail);
         assert_eq!(
             check_stream_frame_size(&AafReport::default()).verdict,
+            Verdict::Inconclusive
+        );
+    }
+
+    #[test]
+    fn a_class_b_stream_at_class_a_rate_warns() {
+        let declaration = |domain: Domain| TalkerDeclaration {
+            stream_id: 7,
+            destination: ::atdecc::MacAddress([0x91, 0xe0, 0xf0, 0, 0, 1]),
+            vlan_id: domain.vlan_id,
+            max_frame_size: 72,
+            max_interval_frames: 1,
+            priority: domain.priority,
+            rank: true,
+            accumulated_latency: 50_000,
+            failure: None,
+            event: avb_mrp::Event::New,
+        };
+        let six = captured(aaf_24_in_32(BASIC_RATE, SrClass::A, 2), &[0]);
+        let twelve = captured(aaf_24_in_32(BASIC_RATE, SrClass::B, 2), &[0]);
+        let verdict = |report: &AafReport, domain| {
+            check_class_b_frame_rate(report, &declaration(domain)).verdict
+        };
+        assert_eq!(verdict(&twelve, Domain::CLASS_B), Verdict::Pass);
+        assert_eq!(verdict(&six, Domain::CLASS_A), Verdict::Pass);
+        assert_eq!(verdict(&six, Domain::CLASS_B), Verdict::Warn);
+        assert_eq!(
+            verdict(&AafReport::default(), Domain::CLASS_B),
             Verdict::Inconclusive
         );
     }

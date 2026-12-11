@@ -5,7 +5,7 @@
 //! for, the requirement it checks, how it sees the result, and code that
 //! runs against any [`Harness`], a network port or the simulation.
 
-pub use tslan_cert_engine::pics::{Pics, Role, SrClass};
+pub use tslan_cert_engine::pics::{Pics, Restart, Role, SrClass};
 use tslan_cert_engine::{Evidence, Harness, HarnessError, Nanos, Outcome, Verdict};
 
 pub mod avb_core;
@@ -22,6 +22,7 @@ pub mod tscf;
 pub mod tscf_srp;
 pub mod video;
 pub mod voice;
+pub mod voice_events;
 
 /// Whether a test applies to the DUT a PICS describes: `None` when it
 /// does, or the reason it does not, for a NOT APPLICABLE verdict.
@@ -86,7 +87,20 @@ pub enum OperatorNeed {
     AnswerCalls,
     /// To say where tslan-cert's tones play from the DUT's audio outputs.
     ListenToOutputs,
+    /// To place, end and decline calls on the DUT.
+    PlaceCalls,
+    /// To restart the DUT, which the PICS says only the operator can do.
+    RestartDut,
+    /// To set the DUT's AVB Lite media VLAN.
+    SetMediaVlan,
+    /// To cause voice events, make the DUT play its own sounds, and say
+    /// what it plays and shows.
+    VoiceActions,
 }
+
+/// The tests that restart the DUT: with ATDECC REBOOT, or by asking the
+/// operator to when the PICS says `restart = "operator"`.
+pub const RESTART_TESTS: &[&str] = &["CORE-17.1", "CORE-22.1", "LITE-14.1", "VA-11.1", "VA-26.1"];
 
 /// One test.
 pub struct TestCase {
@@ -227,6 +241,16 @@ pub fn operator_need(case: &TestCase, pics: &Pics, audio_inputs: u16) -> Option<
         Some(OperatorNeed::AnswerCalls)
     } else if audio::needs_operator(case.id, audio_inputs) {
         Some(OperatorNeed::ListenToOutputs)
+    } else if voice::needs_operator(case.id, pics) {
+        Some(OperatorNeed::VoiceActions)
+    } else if pics.restart == Restart::Operator && RESTART_TESTS.contains(&case.id) {
+        Some(OperatorNeed::RestartDut)
+    } else if wireless::needs_operator(case.id, pics) {
+        wireless::RESTART_NEED
+    } else if calling::needs_action(case.id) {
+        Some(OperatorNeed::PlaceCalls)
+    } else if lite::OPERATOR_TESTS.contains(&case.id) {
+        Some(OperatorNeed::SetMediaVlan)
     } else {
         None
     }
