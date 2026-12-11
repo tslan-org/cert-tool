@@ -41,7 +41,7 @@ tool=$(realpath "$tool")
 out=${OUT:-tslan-cert-results/veth}
 mkdir -p "$out"
 out=$(realpath "$out")
-# The DUT's log and configuration go beside the results, not among them,
+# The DUT's log goes beside the results, not among them,
 # so that the results folder holds the bundle and nothing else.
 dut_files=$out-dut
 mkdir -p "$dut_files"
@@ -92,26 +92,24 @@ sim)
 ptp4l)
     # linuxptp's gPTP.cfg, with a neighbor delay threshold that software
     # time stamps meet.
-    config="$dut_files/ptp4l.cfg"
-    cat >"$config" <<'EOF'
-[global]
-gmCapable               1
-priority1               248
-priority2               248
-logAnnounceInterval     0
-logSyncInterval         -3
-syncReceiptTimeout      3
-neighborPropDelayThresh 10000000
-min_neighbor_prop_delay -20000000
-assume_two_step         1
-path_trace_enabled      1
-follow_up_info          1
-transportSpecific       0x1
-ptp_dst_mac             01:80:C2:00:00:0E
-network_transport       L2
-delay_mechanism         P2P
-EOF
-    in_dut ptp4l -i dut0 -S -f "$config" -m >"$dut_files/dut.log" 2>&1 &
+    gptp_settings=(
+        --gmCapable=1
+        --priority1=248
+        --priority2=248
+        --logAnnounceInterval=0
+        --logSyncInterval=-3
+        --syncReceiptTimeout=3
+        --neighborPropDelayThresh=10000000
+        --min_neighbor_prop_delay=-20000000
+        --assume_two_step=1
+        --path_trace_enabled=1
+        --follow_up_info=1
+        --transportSpecific=0x1
+        --ptp_dst_mac=01:80:C2:00:00:0E
+        --network_transport=L2
+        --delay_mechanism=P2P
+    )
+    in_dut ptp4l -i dut0 -S -m "${gptp_settings[@]}" >"$dut_files/dut.log" 2>&1 &
     dut_pid=$!
     ;;
 *)
