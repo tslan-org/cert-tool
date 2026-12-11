@@ -49,3 +49,16 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -q -y linuxptp
           sudo scripts/try-on-veth.sh -- CORE-04.1
+      - name: The DUT's log, when a step failed
+        if: failure()
+        run: |
+          uname -r
+          ptp4l -v || true
+          sudo cat tslan-cert-results/veth-dut/dut.log
+      - name: The results, when a step failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: veth-results
+          path: tslan-cert-results/
+          if-no-files-found: ignore
