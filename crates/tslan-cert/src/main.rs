@@ -9,7 +9,7 @@ use tslan_cert_engine::{Harness, Verdict, plural};
 use tslan_cert_report::bundle::Bundle;
 use tslan_cert_report::coverage::Covered;
 use tslan_cert_report::{DutIdentity, Knowledge, RecordedRun, RunReport, TimeStamps};
-use tslan_cert_suites::{Pics, TestCase};
+use tslan_cert_suites::{OperatorNeed, Pics, TestCase};
 use tslan_faulty_dut::Fault;
 
 /// Prints a line, as `println!` does, but ends the program with the
@@ -87,6 +87,17 @@ enum Command {
         /// pics.toml, manifest.json and the captures.
         #[arg(long, default_value = "tslan-cert-results")]
         out: PathBuf,
+        /// The ALSA capture device, such as plughw:1,0, that records the DUT's audio outputs.
+        #[arg(long, value_name = "DEVICE")]
+        audio_in: Option<String>,
+        /// The channels --audio-in records, up to 8 (default 2).
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "audio_in",
+            value_parser = clap::value_parser!(u16).range(1..=8)
+        )]
+        audio_in_channels: Option<u16>,
         /// Tests to run, by test ID (CORE-04.1) or requirement ID (CORE-04).
         tests: Vec<String>,
     },
@@ -313,7 +324,11 @@ enum Target<'a> {
 /// The harness the tests of a run share: a port's, opened once. The
 /// simulated device starts afresh for each test instead.
 enum Shared {
-    Sim(Option<Fault>),
+    Sim {
+        fault: Option<Fault>,
+        /// The simulated audio input's channels; 0 for none.
+        audio_inputs: u16,
+    },
     #[cfg(target_os = "linux")]
     Port(Box<tslan_cert_engine::port::PortHarness>),
 }
@@ -364,8 +379,8 @@ fn read_identity(
 }
 
 impl Shared {
-    /// Opens the harness, and prints what it runs against.
-    fn open(target: &Target) -> Result<(Self, Dut), String> {
+    /// Opens the harness and prints what it runs against.
+    fn open(target: &Target, audio_in: Option<AudioIn>) -> Result<(Self, Dut), String> {
         match target {
             Target::Sim(fault) => {
                 let description = match fault {
@@ -377,8 +392,15 @@ impl Shared {
                     ),
                 };
                 say!("{description}");
+                let audio_inputs = audio_in.map_or(0, |audio_in| audio_in.channels);
+                if audio_inputs > 0 {
+                    say!("a simulated audio input on the DUT's audio outputs 1 to {audio_inputs}");
+                }
                 Ok((
-                    Self::Sim(*fault),
+                    Self::Sim {
+                        fault: *fault,
+                        audio_inputs,
+                    },
                     Dut {
                         description,
                         identity: DutIdentity::default(),
@@ -390,9 +412,21 @@ impl Shared {
                 restore_links_when_stopped()?;
                 let mut harness = tslan_cert_engine::port::PortHarness::open(&[interface])
                     .map_err(|error| format!("cannot test on {interface}: {error}"))?;
-                harness.set_operator(show_operator);
+                harness.set_operator(TerminalOperator { lines: None });
                 say!("the DUT cabled to {interface}");
                 say!("{}", harness.timing().describe());
+                if let Some(audio_in) = audio_in {
+                    tslan_cert_engine::audio_input::AudioInput::check()?;
+                    harness.set_audio_input(tslan_cert_engine::audio_input::AudioInput::new(
+                        audio_in.device,
+                        audio_in.channels,
+                    ));
+                    say!(
+                        "audio input {}, its channels 1 to {1} on the DUT's audio outputs 1 to {1}",
+                        audio_in.device,
+                        audio_in.channels
+                    );
+                }
                 let mut atdecc = tslan_cert_engine::atdecc::Atdecc::new(&harness);
                 let identity = match atdecc.entity(&mut harness, 0) {
                     Ok(entity) => {
@@ -424,19 +458,34 @@ impl Shared {
         }
     }
 
-    /// Who answers what the tests ask of the operator.
-    fn operator(&self) -> &'static str {
-        match self {
-            Self::Sim(_) => "the simulated DUT plays the operator",
+    /// What the operator does for the tests with `need`.
+    fn operator(&self, need: OperatorNeed) -> &'static str {
+        match (self, need) {
+            (Self::Sim { .. }, _) => "the simulated DUT plays the operator",
             #[cfg(target_os = "linux")]
-            Self::Port(_) => "stay by the DUT, and answer each call from tslan-cert when asked",
+            (Self::Port(_), OperatorNeed::AnswerCalls) => {
+                "stay by the DUT, and answer each call from tslan-cert when asked"
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::ListenToOutputs) => {
+                "stay where you hear the DUT's audio outputs, and answer y or n when asked where a tone plays"
+            }
+        }
+    }
+
+    /// The channels of the audio input on the DUT's audio outputs.
+    fn audio_inputs(&self) -> u16 {
+        match self {
+            Self::Sim { audio_inputs, .. } => *audio_inputs,
+            #[cfg(target_os = "linux")]
+            Self::Port(harness) => harness.audio_inputs(),
         }
     }
 
     /// How the run's frames are timed.
     fn time_stamps(&self) -> TimeStamps {
         match self {
-            Self::Sim(_) => TimeStamps::Simulated,
+            Self::Sim { .. } => TimeStamps::Simulated,
             #[cfg(target_os = "linux")]
             Self::Port(harness) => match harness.timing() {
                 tslan_cert_engine::port::Timing::Hardware { .. } => TimeStamps::Hardware,
@@ -448,9 +497,13 @@ impl Shared {
     /// Runs one test, recording its frames.
     fn run(&mut self, case: &TestCase, pics: &Pics, knowledge: &Knowledge) -> RecordedRun {
         match self {
-            Self::Sim(fault) => {
+            Self::Sim {
+                fault,
+                audio_inputs,
+            } => {
                 let device = tslan_faulty_dut::device(pics, *fault, false);
                 let mut harness = SimHarness::new(device, SimConfig::default());
+                harness.set_audio_inputs(*audio_inputs);
                 let ports: Vec<String> = (0..harness.port_count())
                     .map(|port| format!("simulated port {port}"))
                     .collect();
@@ -469,7 +522,7 @@ impl Shared {
     /// What to warn about once the tests have run.
     fn warning(&self) -> Option<String> {
         match self {
-            Self::Sim(_) => None,
+            Self::Sim { .. } => None,
             #[cfg(target_os = "linux")]
             Self::Port(harness) => (harness.unstamped() > 0).then(|| {
                 format!(
@@ -491,6 +544,15 @@ struct RunOptions<'a> {
     quick: bool,
     certify: bool,
     out: &'a Path,
+    audio_in: Option<AudioIn<'a>>,
+}
+
+/// The tester's audio input on the DUT's audio outputs.
+#[derive(Debug, Clone, Copy)]
+struct AudioIn<'a> {
+    device: &'a str,
+    /// The channels it records, from the DUT's output 1 up.
+    channels: u16,
 }
 
 /// Why a PICS cannot be certified against, if it cannot: it claims no
@@ -533,7 +595,7 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
             ));
         }
     }
-    let (mut shared, dut) = Shared::open(target)?;
+    let (mut shared, dut) = Shared::open(target, options.audio_in)?;
     let time_stamps = shared.time_stamps();
     if options.certify && time_stamps != TimeStamps::Hardware {
         return Err(
@@ -572,22 +634,30 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
             ""
         }
     );
-    let operator: Vec<&str> = applying
-        .iter()
-        .filter(|case| tslan_cert_suites::operator_task(case, pics).is_some())
-        .map(|case| case.id)
-        .collect();
-    if !operator.is_empty() {
+    let audio_inputs = shared.audio_inputs();
+    let mut needs: std::collections::BTreeMap<OperatorNeed, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for case in &applying {
+        if let Some(need) = tslan_cert_suites::operator_need(case, pics, audio_inputs) {
+            needs.entry(need).or_default().push(case.id);
+        }
+    }
+    for (need, tests) in &needs {
         say!(
-            "warning: {} an operator at the DUT ({}), as the DUT does not answer tslan-cert's \
-             calls without a person: {}",
-            if operator.len() == 1 {
+            "warning: {} an operator at the DUT ({}), {}: {}",
+            if tests.len() == 1 {
                 "1 test needs"
             } else {
                 "these tests need"
             },
-            operator.join(", "),
-            shared.operator()
+            tests.join(", "),
+            match need {
+                OperatorNeed::AnswerCalls =>
+                    "as the DUT does not answer tslan-cert's calls without a person",
+                OperatorNeed::ListenToOutputs =>
+                    "as no audio input (--audio-in) records the DUT's audio outputs",
+            },
+            shared.operator(*need)
         );
     }
     say!();
@@ -677,17 +747,60 @@ fn verify(
     Ok(ExitCode::from(verification.exit_code()))
 }
 
-/// Shows the operator what a test asks of them, ringing the terminal's
-/// bell when the output is one.
+/// The operator at the terminal, answering questions with y or n.
 #[cfg(target_os = "linux")]
-fn show_operator(task: tslan_cert_engine::OperatorTask) {
-    use std::io::IsTerminal as _;
-    let bell = if std::io::stdout().is_terminal() {
-        "\x07"
-    } else {
-        ""
-    };
-    say!("{bell}operator: {}, now", task.instruction());
+struct TerminalOperator {
+    /// The lines typed at the terminal, once a question starts reading them.
+    lines: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl tslan_cert_engine::port::Operator for TerminalOperator {
+    fn ask(&mut self, task: tslan_cert_engine::OperatorTask) -> bool {
+        use std::io::IsTerminal as _;
+        let bell = if std::io::stdout().is_terminal() {
+            "\x07"
+        } else {
+            ""
+        };
+        if !task.is_question() {
+            say!("{bell}operator: {}, now", task.instruction());
+            return true;
+        }
+        if !std::io::stdin().is_terminal() {
+            return false;
+        }
+        let lines = self.lines.get_or_insert_with(|| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            receiver
+        });
+        // Drop what was typed before the question.
+        while lines.try_recv().is_ok() {}
+        say!("{bell}operator: {} [y/n]", task.instruction());
+        true
+    }
+
+    fn answer(&mut self) -> Option<bool> {
+        let lines = self.lines.as_ref()?;
+        while let Ok(line) = lines.try_recv() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Some(true),
+                "n" | "no" => return Some(false),
+                _ => say!("operator: answer y or n"),
+            }
+        }
+        None
+    }
 }
 
 fn fault(name: Option<&str>) -> Result<Option<Fault>, String> {
@@ -811,6 +924,8 @@ fn main() -> ExitCode {
             quick,
             certify,
             out,
+            audio_in,
+            audio_in_channels,
             tests,
         } => target(port.as_deref(), sim, fault.as_deref()).and_then(|target| {
             let fault = match &target {
@@ -823,6 +938,10 @@ fn main() -> ExitCode {
                 quick,
                 certify,
                 out: &out,
+                audio_in: audio_in.as_deref().map(|device| AudioIn {
+                    device,
+                    channels: audio_in_channels.unwrap_or(2),
+                }),
             };
             run(&target, &pics, &options)
         }),

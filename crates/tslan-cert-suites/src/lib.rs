@@ -65,6 +65,8 @@ pub enum Observes {
     /// From the frames, and the DUT's own state read through GET_AVB_INFO
     /// or a test agent; without those the test is inconclusive.
     WireAndManagement,
+    /// From the frames, and what the DUT's audio outputs play.
+    WireAndOutputs,
 }
 
 impl Observes {
@@ -72,8 +74,18 @@ impl Observes {
         match self {
             Self::Wire => "the wire",
             Self::WireAndManagement => "the wire and the DUT's state",
+            Self::WireAndOutputs => "the wire and the DUT's audio outputs",
         }
     }
+}
+
+/// What a test needs of the operator at the DUT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OperatorNeed {
+    /// To answer each call from tslan-cert.
+    AnswerCalls,
+    /// To say where tslan-cert's tones play from the DUT's audio outputs.
+    ListenToOutputs,
 }
 
 /// One test.
@@ -209,10 +221,15 @@ pub fn all() -> Vec<&'static TestCase> {
     all
 }
 
-/// What a test asks the operator to do at the DUT, if anything. A
-/// profile's module whose tests need the operator answers here.
-pub fn operator_task(case: &TestCase, pics: &Pics) -> Option<tslan_cert_engine::OperatorTask> {
-    calling::operator_task(case.id, pics)
+/// What a test needs of the operator, if anything, with `audio_inputs` outputs recorded.
+pub fn operator_need(case: &TestCase, pics: &Pics, audio_inputs: u16) -> Option<OperatorNeed> {
+    if calling::needs_operator(case.id, pics) {
+        Some(OperatorNeed::AnswerCalls)
+    } else if audio::needs_operator(case.id, audio_inputs) {
+        Some(OperatorNeed::ListenToOutputs)
+    } else {
+        None
+    }
 }
 
 /// Every requirement covered without a test. A profile's module adds its

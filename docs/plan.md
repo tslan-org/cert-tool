@@ -83,6 +83,7 @@ Seven choices keep it simple to set up and run:
 | A bridge | Three such ports: one for each emulated endpoint or neighbor bridge, and one spare for propagation tests | A dual or quad I226 card, or an N100 mini-PC with four I226 ports, about $150 to $200 |
 | AVB Wireless, an AP or a station | An Intel AX210 Wi-Fi card, for FTM, monitor mode and radiotap TSF | About $20 |
 | Robotics Tier 2 bridges | Ports that schedule transmissions (TAS) and preempt frames | I226 for TAS; preemption needs a NIC and kernel that support it, checked by `doctor` |
+| Which channel each of the DUT's audio outputs plays (optional) | A sound card input on the tester computer, cabled to the outputs, recorded with `arecord`; without one, the operator listens | Any USB audio interface, about $30 |
 | Presentation time at the DUT's analog output (optional, for development) | A media probe: an ESP32-P4 board with the ES8389 hat, synchronized by gPTP, that timestamps the DUT's analog output in gPTP time | About $60 |
 
 Most tests need nothing but the one port. The ports must stamp frames
@@ -347,7 +348,7 @@ captures checkable, and certification rests on that.
 | AVB Core 0.9 | talker, listener, bridge | 1 port for an endpoint, 3 for a bridge | Pdelay, Announce and Sync intervals and receipt timeouts; `asCapable` after 2 to 5 exchanges; `Pdelay_Resp` within 15 ms; link delay of −80 to 0 ns tolerated; several responders; `tu` on a grandmaster change; MRP timers, EndMark, MRPDUs split, malformed MRPDUs; Domain declarations for each class and adopting the neighbor's; MVRP before the stream; TSpec and shaping; the stream ID and the bindings across a restart; starting on Listener Ready with no ACMP; answering CONNECT_TX; Listener Ready from the advertisement alone; discarding other formats; the Working Clock: fast start, fixed port roles, Sync at −7 and −6, plausibility, holdover and loss, domain 1 undisturbed by domain 0 | Restarts need a remote restart or an operator. A bridge's 50 ms grandmaster change needs two emulated grandmasters on two ports. Shaping is measured from hardware receive stamps |
 | AVB Lite 1.0 | endpoint | 1 port, with the tester acting as a non-AVB switch; a real unmanaged switch optional | the fallback conditions, and no promotion back; the beacon; GET_LITE_STATUS and SET_LITE_CONFIG; the PTP profile, the Grandmaster Link TLV and the link-speed correction; CVU SRP messages, timing, admission and refusal; VLAN and priority marks; pacing; EEE and PAUSE off | Presentation-time accuracy needs the media probe or the DUT's counters |
 | AVB Wireless 1.1 | AP, station | an AX210, as station to test an AP, as AP to test a station | Mode A and Mode B time; individually addressed Announce and Signaling; unicast translation; the BSSID carrier; ACMP copies; admission by frame budget; Class A only when allowed; UP and PCP; GET_WIRELESS_STATUS | FTM support varies by chip and firmware; airtime and regulatory domain vary by bench |
-| Basic Audio 1.1, Extended Audio 1.1 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest | Whether a listener plays audio correctly: GET_COUNTERS, the media probe, or the operator |
+| Basic Audio 1.1, Extended Audio 1.1 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
 | Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit; pacing across the frame period; the presentation-time rule; formats in the descriptors; the frame rate in VIDEO_CLUSTER | Whether a listener shows the picture: its counters, or the operator |
 | Voice Assistant 1.0 | voice endpoint, assistant | 1 port | the voice unit; capture channel kinds; the protocol's commands within 240 ms and its status codes; unsolicited responses and events; gates that keep bindings; CONTROL descriptors; the voice activity byte's placement and zero bits | Whether voice activity is detected correctly needs speech at the microphone: the probe or a speaker, later |
 | AV Calling 0.1 | call endpoint, call entity | 1 port | the whole call protocol, with the tester as the other side: probing, ringing, retries, timers, ring limits, no sound or pictures before an answer, unbinding at the end, formats and classes; VENDOR_UNIQUE_SUPPORTED | "Starts the call application" needs it closed, an operator step |
@@ -537,6 +538,12 @@ Taken 2026-12-10:
   answer each call, and `run` names them in a warning before the first
   test. CALL-19.1, on AUTO_ANSWERED, stays for devices that answer
   alone.
+- BA-07.2 checks that a listener plays the stream's channels from the
+  lowest up, at its audio outputs. The operator says where a 1 kHz
+  tone plays, one channel at a time, or an audio input on the tester
+  computer records the outputs (`--audio-in`), with a tone of its own
+  in each channel. `listener_channels` in the PICS says how many
+  channels the listener plays.
 
 ## Risks
 

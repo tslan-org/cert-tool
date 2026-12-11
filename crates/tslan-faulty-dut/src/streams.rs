@@ -11,6 +11,8 @@
 //! [`FaultyDut::stop_stream_output`] start and stop an output without
 //! MSRP, as AVB Lite's CVU SRP does.
 
+use std::collections::VecDeque;
+
 use atdecc::StreamFormat;
 use tslan_cert_engine::pics::{Pics, SrClass, StreamPortPics};
 use tslan_cert_engine::srp::{AafLayout, Tag, aaf_format, aaf_pdu, class_domain, class_intervals};
@@ -182,6 +184,8 @@ pub struct StreamInput {
     pub locked: bool,
     /// What it has counted.
     pub counters: InputCounters,
+    /// Each AAF frame's interleaved samples it played lately, with their arrival time.
+    pub played: VecDeque<(Nanos, Vec<i32>)>,
     /// When it next probes its talker.
     pub next_probe: Option<Nanos>,
     /// Probes sent since it was bound.
@@ -252,6 +256,7 @@ pub(crate) fn inputs(pics: &Pics) -> Vec<StreamInput> {
             vlan: None,
             locked: false,
             counters: InputCounters::default(),
+            played: VecDeque::new(),
             next_probe: None,
             probes: 0,
         })

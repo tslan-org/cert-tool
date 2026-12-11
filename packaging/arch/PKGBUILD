@@ -8,7 +8,8 @@ url='https://github.com/tslan-org/cert-tool'
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'iproute2')
 makedepends=('cargo' 'alsa-lib')
-optdepends=('linuxptp: the default device at the far end of try-on-veth.sh')
+optdepends=('linuxptp: the default device at the far end of try-on-veth.sh'
+            'alsa-utils: arecord, for run --audio-in')
 source=("cert-tool-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 

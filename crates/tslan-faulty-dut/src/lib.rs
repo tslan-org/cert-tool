@@ -64,6 +64,7 @@ pub use crate::wireless::WirelessFault;
 
 use crate::gptp::GptpPort;
 use tslan_cert_engine::pics::Pics;
+use tslan_cert_engine::playback::AudioRecording;
 use tslan_cert_engine::sim::{Emission, SimDevice};
 use tslan_cert_engine::{Frame, MacAddress, Nanos, OperatorTask, PortIndex, SECOND};
 
@@ -228,6 +229,8 @@ pub struct FaultyDut {
     assistant: Option<voice::Assistant>,
     calling: Option<calling::CallSide>,
     lite: lite::LiteEndpoint,
+    /// The output the simulated operator was asked about last, and when.
+    tone_question: Option<(Nanos, u16)>,
 }
 
 impl FaultyDut {
@@ -262,6 +265,7 @@ impl FaultyDut {
             assistant: voice::Assistant::for_pics(pics, fault),
             calling: calling::CallSide::for_pics(pics, fault),
             lite: lite::LiteEndpoint::new(pics, mac, lite::fault(fault)),
+            tone_question: None,
         }
     }
 
@@ -405,6 +409,17 @@ impl SimDevice for FaultyDut {
     }
 
     fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
-        self.ask_calling_operator(now, task)
+        match task {
+            OperatorTask::AnswerCall => self.ask_calling_operator(now, task),
+            OperatorTask::ConfirmTone { output } => self.ask_listening_operator(now, output),
+        }
+    }
+
+    fn operator_answer(&mut self, now: Nanos) -> Option<bool> {
+        self.listening_answer(now)
+    }
+
+    fn audio_outputs(&mut self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
+        self.played_outputs(from, to)
     }
 }

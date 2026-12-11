@@ -29,7 +29,8 @@ use tslan_cert_engine::pics::{
     AudioPics, DeviceInfo, Pics, PictureSize, ProfileClaim, Role, SrClass, StreamPortPics,
     StreamsPics, VideoPics,
 };
-use tslan_cert_engine::{MILLISECOND, Nanos};
+use tslan_cert_engine::playback::{self, AudioRecording};
+use tslan_cert_engine::{MILLISECOND, Nanos, SECOND};
 
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
@@ -53,6 +54,8 @@ pub enum MediaFault {
     OversizeAudio,
     /// BA-07: a mono talker's audio in the second channel.
     SecondChannel,
+    /// BA-07: a listener whose output 1 plays channel 2, and channel 1 nowhere.
+    ListenerSkipsFirst,
     /// EA-01: no Class A at 48 kHz, on an Extended Audio endpoint.
     NoClassAAt48,
     /// EA-02: 96 and 192 kHz in 24-bit samples packed in 3 octets.
@@ -105,7 +108,7 @@ pub enum MediaFault {
 
 impl MediaFault {
     /// Every media fault.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::PackedSamples,
         Self::NoClassB,
         Self::NoClassA,
@@ -113,6 +116,7 @@ impl MediaFault {
         Self::NoSixteenInClassA,
         Self::OversizeAudio,
         Self::SecondChannel,
+        Self::ListenerSkipsFirst,
         Self::NoClassAAt48,
         Self::PackedHighRates,
         Self::NoClassAAt192,
@@ -148,6 +152,7 @@ impl FaultKind for MediaFault {
             Self::NoSixteenInClassA => "no-16-channels-in-class-a",
             Self::OversizeAudio => "oversize-audio",
             Self::SecondChannel => "second-channel",
+            Self::ListenerSkipsFirst => "listener-skips-first-channel",
             Self::NoClassAAt48 => "no-class-a-at-48k",
             Self::PackedHighRates => "packed-high-rates",
             Self::NoClassAAt192 => "no-class-a-at-192k",
@@ -181,7 +186,7 @@ impl FaultKind for MediaFault {
             Self::StereoOnly => "BA-04",
             Self::NoSixteenInClassA => "BA-05",
             Self::OversizeAudio => "BA-06",
-            Self::SecondChannel => "BA-07",
+            Self::SecondChannel | Self::ListenerSkipsFirst => "BA-07",
             Self::NoClassAAt48 => "EA-01",
             Self::PackedHighRates => "EA-02",
             Self::NoClassAAt192 => "EA-03",
@@ -216,6 +221,7 @@ impl FaultKind for MediaFault {
             Self::NoSixteenInClassA => "lists 2, 8 and 32 channels in Class A, but not 16",
             Self::OversizeAudio => "lists and sends 32 channels in Class B, 1560-octet AVTPDUs",
             Self::SecondChannel => "sends its mono audio in the second channel",
+            Self::ListenerSkipsFirst => "plays the stream from its second channel, at output 1",
             Self::NoClassAAt48 => "lists no Class A at 48 kHz",
             Self::PackedHighRates => "lists 96 and 192 kHz in 24-bit samples packed in 3 octets",
             Self::NoClassAAt192 => "lists no Class A at 192 kHz",
@@ -252,9 +258,9 @@ impl FaultKind for MediaFault {
             Self::OversizeAudio => {
                 basic_audio_with(SrClass::B, wide, aaf_24_in_32(BASIC_RATE, SrClass::B, 2))
             }
-            Self::NoClassA | Self::StereoOnly | Self::NoSixteenInClassA | Self::SecondChannel => {
-                basic_audio()
-            }
+            Self::NoClassA | Self::StereoOnly | Self::NoSixteenInClassA => basic_audio(),
+            Self::SecondChannel => basic_audio_talker(),
+            Self::ListenerSkipsFirst => basic_audio_listener(),
             Self::NoClassAAt48 => extended_audio(),
             Self::PackedHighRates => extended_audio_with([
                 (SrClass::B, aaf_24_in_32(BASIC_RATE, SrClass::B, 2)),
@@ -330,6 +336,67 @@ pub(crate) fn fault(fault: Option<Fault>) -> Option<MediaFault> {
     }
 }
 
+/// How long the listener keeps what it played.
+pub(crate) const KEEP_PLAYED: Nanos = 4 * SECOND;
+
+/// How long the simulated operator listens before answering.
+const OPERATOR_LISTENS: Nanos = SECOND;
+
+impl FaultyDut {
+    /// What its outputs played from `from` to `to`: output 1 plays input 1's channel 1, and so on.
+    pub(crate) fn played_outputs(&self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
+        let outputs = usize::from(self.pics.audio.listener_channels);
+        if outputs == 0 {
+            return None;
+        }
+        let input = self.srp.inputs.first()?;
+        let layout = aaf::Layout::of(input.format)?;
+        let channels = usize::from(layout.channels);
+        let skipped = usize::from(fault(self.fault) == Some(MediaFault::ListenerSkipsFirst));
+        let mut recording = AudioRecording {
+            rate: layout.sample_rate,
+            channels: vec![Vec::new(); outputs],
+        };
+        for (_, words) in input
+            .played
+            .iter()
+            .filter(|(time, _)| (from..=to).contains(time))
+        {
+            for samples in words.chunks_exact(channels) {
+                for (output, played) in recording.channels.iter_mut().enumerate() {
+                    let word = samples.get(output + skipped).copied().unwrap_or(0);
+                    played.push((f64::from(word) / 2_147_483_648.0) as f32);
+                }
+            }
+        }
+        Some(recording)
+    }
+
+    /// Asks the simulated operator at `now` whether the tone plays from `output` alone.
+    pub(crate) fn ask_listening_operator(&mut self, now: Nanos, output: u16) -> bool {
+        if self.pics.audio.listener_channels == 0 {
+            return false;
+        }
+        self.tone_question = Some((now, output));
+        true
+    }
+
+    /// After a second: yes when the asked output plays, and no other does.
+    pub(crate) fn listening_answer(&mut self, now: Nanos) -> Option<bool> {
+        let (asked, output) = self.tone_question?;
+        if now < asked + OPERATOR_LISTENS {
+            return None;
+        }
+        self.tone_question = None;
+        let Some(heard) = self.played_outputs(asked, now) else {
+            return Some(false);
+        };
+        Some(heard.channels.iter().enumerate().all(|(index, samples)| {
+            (playback::level(samples) > playback::SILENCE) == (index + 1 == usize::from(output))
+        }))
+    }
+}
+
 // ---------------------------------------------------------------------
 // The sample PICS
 
@@ -378,6 +445,7 @@ fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -
             sample_rates: [BASIC_RATE].into(),
             channel_counts: [2, 8, 16, 32].into(),
             talker_channels: 1,
+            listener_channels: 2,
         },
         streams: StreamsPics {
             outputs: vec![port(class, output)],
@@ -386,6 +454,26 @@ fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -
         },
         ..Pics::endpoint()
     }
+}
+
+/// [`basic_audio`] as a talker alone.
+fn basic_audio_talker() -> Pics {
+    let mut pics = basic_audio();
+    pics.device = named("basic audio talker");
+    pics.roles = [Role::Talker].into();
+    pics.streams.inputs.clear();
+    pics.audio.listener_channels = 0;
+    pics
+}
+
+/// [`basic_audio`] as a listener alone, with stereo outputs.
+fn basic_audio_listener() -> Pics {
+    let mut pics = basic_audio();
+    pics.device = named("basic audio listener");
+    pics.roles = [Role::Listener].into();
+    pics.streams.outputs.clear();
+    pics.audio.talker_channels = 0;
+    pics
 }
 
 /// An Extended Audio talker and listener with a stream each way at 48,

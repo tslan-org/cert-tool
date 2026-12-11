@@ -29,6 +29,8 @@ use raw_ether::clock::{HardwareClock, SystemClock};
 use raw_ether::stamped::{self, StampedSocket};
 
 use crate::atdecc;
+use crate::audio_input::AudioInput;
+use crate::playback::AudioRecording;
 use crate::sim::{Emission, SimDevice};
 use crate::{
     Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, OperatorTask, PortIndex, Received,
@@ -114,9 +116,17 @@ pub struct PortHarness {
     unstamped: u64,
     buffer: Vec<u8>,
     given_back: VecDeque<(PortIndex, Received)>,
-    /// Shows the operator what a test asks of them, when someone is there
-    /// to ask.
-    operator: Option<Box<dyn FnMut(OperatorTask) + Send>>,
+    operator: Option<Box<dyn Operator>>,
+    audio_input: Option<AudioInput>,
+}
+
+/// Someone at the DUT who does what the tests ask of them.
+pub trait Operator: Send {
+    /// Asks them to do `task`; `false` when they cannot take it.
+    fn ask(&mut self, task: OperatorTask) -> bool;
+
+    /// Their answer to the question asked last, once they give it.
+    fn answer(&mut self) -> Option<bool>;
 }
 
 fn io_error(context: impl std::fmt::Display, error: io::Error) -> HarnessError {
@@ -305,6 +315,7 @@ impl PortHarness {
             buffer: vec![0; SNAP as usize],
             given_back: VecDeque::new(),
             operator: None,
+            audio_input: None,
         };
         harness.system_offset = harness.read_system_offset();
         Ok(harness)
@@ -455,10 +466,14 @@ impl PortHarness {
         }
     }
 
-    /// Has `operator` show the operator what a test asks of them at the
-    /// DUT. Without one, a test that needs the operator finds no one.
-    pub fn set_operator(&mut self, operator: impl FnMut(OperatorTask) + Send + 'static) {
+    /// Has `operator` do what the tests ask at the DUT.
+    pub fn set_operator(&mut self, operator: impl Operator + 'static) {
         self.operator = Some(Box::new(operator));
+    }
+
+    /// Records the DUT's audio outputs through `input`.
+    pub fn set_audio_input(&mut self, input: AudioInput) {
+        self.audio_input = Some(input);
     }
 
     /// How the tester times frames.
@@ -620,12 +635,32 @@ impl Harness for PortHarness {
     }
 
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
-        match self.operator.as_mut() {
-            Some(operator) => {
-                operator(task);
-                true
-            }
-            None => false,
+        self.operator
+            .as_mut()
+            .is_some_and(|operator| operator.ask(task))
+    }
+
+    fn operator_answer(&mut self) -> Option<bool> {
+        self.operator
+            .as_mut()
+            .and_then(|operator| operator.answer())
+    }
+
+    fn audio_inputs(&self) -> u16 {
+        self.audio_input.as_ref().map_or(0, AudioInput::channels)
+    }
+
+    fn start_recording(&mut self) -> Result<(), HarnessError> {
+        match self.audio_input.as_mut() {
+            Some(input) => input.start().map_err(HarnessError::Io),
+            None => Err(HarnessError::Io("the tester has no audio input".to_owned())),
+        }
+    }
+
+    fn stop_recording(&mut self) -> Result<AudioRecording, HarnessError> {
+        match self.audio_input.as_mut() {
+            Some(input) => input.stop().map_err(HarnessError::Io),
+            None => Err(HarnessError::Io("the tester has no audio input".to_owned())),
         }
     }
 

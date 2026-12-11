@@ -149,6 +149,76 @@ fn run_warns_first_of_the_tests_that_need_an_operator() {
 }
 
 #[test]
+fn run_asks_the_operator_to_listen_unless_an_audio_input_records() {
+    let directory = folder("listening");
+    std::fs::create_dir_all(&directory).unwrap();
+    let pics = directory.join("listener.toml");
+    let listener = tslan_faulty_dut::sample_pics()
+        .into_iter()
+        .find(|pics| pics.claims("audio_basic") && pics.audio.listener_channels == 2)
+        .unwrap();
+    std::fs::write(&pics, listener.to_toml().unwrap()).unwrap();
+    let out = directory.join("bundle");
+    let passed = |output: &str| {
+        output
+            .lines()
+            .any(|line| line.starts_with("BA-07.2 ") && line.contains(" PASS "))
+    };
+
+    let asked = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&out),
+        "BA-07.2",
+    ]);
+    let output = text(&asked);
+    assert_eq!(asked.status.code(), Some(0), "{output}");
+    assert!(
+        output.contains(
+            "warning: 1 test needs an operator at the DUT (BA-07.2), as no audio input \
+             (--audio-in) records the DUT's audio outputs: the simulated DUT plays the operator"
+        ),
+        "{output}"
+    );
+    assert!(passed(&output), "{output}");
+
+    let recorded = tslan_cert(&[
+        "run",
+        "--sim",
+        "--pics",
+        path(&pics),
+        "--out",
+        path(&out),
+        "--audio-in",
+        "simulated",
+        "BA-07.2",
+    ]);
+    let output = text(&recorded);
+    assert_eq!(recorded.status.code(), Some(0), "{output}");
+    assert!(
+        output.contains("a simulated audio input on the DUT's audio outputs 1 to 2"),
+        "{output}"
+    );
+    assert!(!output.contains("an operator at the DUT"), "{output}");
+    assert!(passed(&output), "{output}");
+
+    let too_many = tslan_cert(&[
+        "run",
+        "--sim",
+        "--audio-in",
+        "simulated",
+        "--audio-in-channels",
+        "9",
+    ]);
+    assert_eq!(too_many.status.code(), Some(2));
+    let alone = tslan_cert(&["run", "--sim", "--audio-in-channels", "2"]);
+    assert_eq!(alone.status.code(), Some(2));
+}
+
+#[test]
 fn quick_runs_only_the_short_tests() {
     let directory = folder("quick");
     let run = tslan_cert(&["run", "--sim", "--quick", "--out", path(&directory)]);

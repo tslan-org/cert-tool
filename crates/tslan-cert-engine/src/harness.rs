@@ -8,6 +8,7 @@
 
 use core::fmt;
 
+use crate::playback::AudioRecording;
 use crate::{Frame, MacAddress, Nanos, Received};
 
 /// A tester port, counted from 0.
@@ -41,15 +42,34 @@ impl std::error::Error for HarnessError {}
 pub enum OperatorTask {
     /// Answer the call from tslan-cert that rings on the DUT.
     AnswerCall,
+    /// Say whether the tone plays from audio output `output`, counted from 1, alone.
+    ConfirmTone { output: u16 },
 }
 
 impl OperatorTask {
-    /// What the operator is asked to do, as tslan-cert prints it.
-    pub fn instruction(self) -> &'static str {
+    pub fn instruction(self) -> String {
         match self {
-            Self::AnswerCall => "answer the call from tslan-cert that rings on the DUT",
+            Self::AnswerCall => "answer the call from tslan-cert that rings on the DUT".to_owned(),
+            Self::ConfirmTone { output } => format!(
+                "does a tone play from the DUT's audio output {output}{}, and from none of its \
+                 other outputs?",
+                match output {
+                    1 => " (left, on a stereo device)",
+                    2 => " (right, on a stereo device)",
+                    _ => "",
+                }
+            ),
         }
     }
+
+    /// Whether it is answered through [`Harness::operator_answer`].
+    pub fn is_question(self) -> bool {
+        matches!(self, Self::ConfirmTone { .. })
+    }
+}
+
+fn no_audio_input() -> HarnessError {
+    HarnessError::Io("the tester has no audio input".to_owned())
 }
 
 /// The tester's ports and what can be read of the DUT.
@@ -96,11 +116,29 @@ pub trait Harness {
         true
     }
 
-    /// Asks the operator to do `task` at the DUT, and goes on at once:
-    /// the test sees on the wire whether it was done. `false` when there
-    /// is no one to ask.
+    /// Asks the operator to do `task` and goes on at once; `false` when no one is there.
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         let _ = task;
         false
+    }
+
+    /// The answer to the question asked last, once given.
+    fn operator_answer(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// The DUT outputs the audio input records, its channel 1 on output 1; 0 for none.
+    fn audio_inputs(&self) -> u16 {
+        0
+    }
+
+    /// Starts recording the audio input, and goes on at once.
+    fn start_recording(&mut self) -> Result<(), HarnessError> {
+        Err(no_audio_input())
+    }
+
+    /// Stops recording and gives what was recorded since it started.
+    fn stop_recording(&mut self) -> Result<AudioRecording, HarnessError> {
+        Err(no_audio_input())
     }
 }

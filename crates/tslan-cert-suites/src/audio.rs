@@ -25,10 +25,14 @@ use tslan_cert_engine::media_audio::{
     rate_name,
 };
 use tslan_cert_engine::peer::Control;
+use tslan_cert_engine::playback::{self, APART, OPERATOR_TONE, OutputHeard, TONES, tone_builder};
 use tslan_cert_engine::srp::{
-    Domain, ListenerState, SrpEvent, SrpPeer, TalkerDeclaration, avtp_stream_id,
+    AafLayout, Domain, ListenerState, SrpEvent, SrpPeer, TalkerDeclaration, avtp_stream_id,
+    class_domain,
 };
-use tslan_cert_engine::{Evidence, Harness, HarnessError, Nanos, Outcome, SECOND, Verdict};
+use tslan_cert_engine::{
+    Evidence, Harness, HarnessError, MILLISECOND, Nanos, OperatorTask, Outcome, SECOND, Verdict,
+};
 
 use crate::{Observes, Pics, Role, SrClass, TestCase, UntestedRequirement};
 
@@ -36,7 +40,7 @@ use crate::{Observes, Pics, Role, SrClass, TestCase, UntestedRequirement};
 pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The tests of both audio profiles.
-pub static TESTS: [TestCase; 12] = [
+pub static TESTS: [TestCase; 13] = [
     TestCase {
         id: "BA-01.1",
         requirement: "BA-01",
@@ -139,6 +143,23 @@ pub static TESTS: [TestCase; 12] = [
         run: run_channel_use,
     },
     TestCase {
+        id: PLAYBACK,
+        requirement: "BA-07",
+        title: "Listener plays channels from 1 up",
+        purpose: "Streams AAF to the DUT's first stream input, as its talker, and checks that \
+            the listener plays the stream's channels from the lowest up: channel 1 at its audio \
+            output 1, and so on, for the channels the PICS says it plays (listener_channels). \
+            It puts a 1 kHz tone in one channel at a time and asks the operator whether it \
+            plays from that output alone. With an audio input on the DUT's outputs \
+            (--audio-in), it puts a tone of its own in each channel at once instead, records \
+            the outputs and checks that each plays its own channel's tone.",
+        observes: Observes::WireAndOutputs,
+        duration_seconds: 10,
+        applies: audio_listeners,
+        ports: 1,
+        run: run_playback,
+    },
+    TestCase {
         id: "EA-01.1",
         requirement: "EA-01",
         title: "Class A at 48 kHz, no exemption",
@@ -204,6 +225,19 @@ pub fn audio_endpoints(pics: &Pics) -> Option<&'static str> {
 /// A test for a talker of either audio profile.
 pub fn audio_talkers(pics: &Pics) -> Option<&'static str> {
     audio_endpoints(pics).or_else(|| crate::talkers(pics))
+}
+
+/// A test for a listener of either audio profile.
+pub fn audio_listeners(pics: &Pics) -> Option<&'static str> {
+    audio_endpoints(pics).or_else(|| crate::listeners(pics))
+}
+
+/// The test of what the DUT's listener plays at its outputs.
+pub const PLAYBACK: &str = "BA-07.2";
+
+/// Whether `test` needs the operator to listen, with `audio_inputs` outputs recorded.
+pub fn needs_operator(test: &str, audio_inputs: u16) -> bool {
+    test == PLAYBACK && audio_inputs == 0
 }
 
 /// A test for an endpoint of the Extended Audio Profile.
@@ -969,6 +1003,302 @@ fn run_channel_use(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Ha
     run_aaf_check(harness, &|report| {
         check_channel_use(report, talker_channels)
     })
+}
+
+/// The longest the tester waits for the operator's answer to a question.
+pub const ANSWER_WAIT: Nanos = 60 * SECOND;
+
+/// How long a tone plays before it is asked about or recorded.
+const SETTLE: Nanos = 500 * MILLISECOND;
+
+/// How long the audio input records.
+const RECORD: Nanos = 1500 * MILLISECOND;
+
+/// Where the heard part of a recording starts, in seconds.
+const HEARD_FROM: f64 = 0.3;
+const HEARD_FOR: f64 = 1.0;
+
+/// "channel 1 at output 1", or "channels 1 to 2 at outputs 1 to 2".
+fn channels_at_outputs(count: u16) -> String {
+    if count == 1 {
+        "channel 1 at output 1".to_owned()
+    } else {
+        format!("channels 1 to {count} at outputs 1 to {count}")
+    }
+}
+
+/// BA-07: whether each recorded output plays its own stream channel's tone.
+pub fn check_playback(heard: &[OutputHeard]) -> Finding {
+    if heard.is_empty() {
+        return Finding::inconclusive("the audio input recorded none of the DUT's outputs");
+    }
+    let tone_name = |channel: u16| {
+        let hz = TONES
+            .get(usize::from(channel.max(1)) - 1)
+            .copied()
+            .unwrap_or(0.0);
+        format!("channel {channel}'s {hz:.0} Hz tone")
+    };
+    let mut notes = Vec::new();
+    let mut failures = Vec::new();
+    for output in heard {
+        let levels: Vec<String> = output
+            .tones
+            .iter()
+            .enumerate()
+            .map(|(index, level)| {
+                let channel = u16::try_from(index + 1).unwrap_or(u16::MAX);
+                if level.is_finite() {
+                    format!("{} at {level:.1} dBFS", tone_name(channel))
+                } else {
+                    format!("{} absent", tone_name(channel))
+                }
+            })
+            .collect();
+        notes.push(format!(
+            "output {}: {:.1} dBFS in all; {}",
+            output.output,
+            output.level,
+            levels.join(", ")
+        ));
+        let own = output.output;
+        match output.loudest() {
+            None => failures.push(format!(
+                "output {own} plays none of the tones, at {:.1} dBFS in all",
+                output.level
+            )),
+            Some((channel, _)) if channel != own => failures.push(format!(
+                "output {own} plays {}, not {}",
+                tone_name(channel),
+                tone_name(own)
+            )),
+            Some((_, level)) => {
+                let louder_other = output
+                    .tones
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| index + 1 != usize::from(own))
+                    .map(|(index, other)| (u16::try_from(index + 1).unwrap_or(u16::MAX), *other))
+                    .filter(|(_, other)| *other > level - APART)
+                    .max_by(|one, other| one.1.total_cmp(&other.1));
+                if let Some((channel, other)) = louder_other {
+                    failures.push(format!(
+                        "output {own} plays {} only {:.1} dB below its own",
+                        tone_name(channel),
+                        level - other
+                    ));
+                }
+            }
+        }
+    }
+    let count = u16::try_from(heard.len()).unwrap_or(u16::MAX);
+    Finding::judged(
+        failures,
+        format!(
+            "the listener plays {}, each output its own channel's tone",
+            channels_at_outputs(count)
+        ),
+        notes,
+    )
+}
+
+/// BA-07.2: streams tones to stream input 0, and hears where each plays.
+fn run_playback(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let outputs = pics.audio.listener_channels;
+    if outputs == 0 {
+        return Ok(Outcome::inconclusive(
+            "the PICS does not say how many channels the listener plays (listener_channels)",
+            Vec::new(),
+        ));
+    }
+    let mut atdecc = Atdecc::new(harness);
+    let dut = match crate::srp::dut_entity(&mut atdecc, harness) {
+        Ok(dut) => dut,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut peer = crate::srp::neighbor(harness, pics);
+    let stream = crate::srp::tester_stream(
+        &peer,
+        &mut atdecc,
+        harness,
+        pics,
+        0,
+        class_domain(SrClass::A).vlan_id,
+    );
+    let format = stream.format;
+    let stream_id = stream.stream_id();
+    let Some(layout) = AafLayout::of(format) else {
+        return Ok(Outcome::inconclusive(
+            "the DUT's stream input 0 does not take AAF, the only audio the tester sends",
+            Vec::new(),
+        ));
+    };
+    let played = outputs.min(layout.channels);
+    peer.add_stream(harness.now(), stream, true);
+    let mut evidence = Vec::new();
+    if let Err(outcome) = crate::srp::bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+        peer.finish(harness)?;
+        return Ok(outcome);
+    }
+    if let Err(outcome) =
+        crate::srp::wait_listener_ready(&mut peer, harness, stream_id, &mut evidence)?
+    {
+        crate::srp::tidy_listener(&mut peer, harness, dut)?;
+        return Ok(outcome);
+    }
+    peer.set_sending(harness.now(), stream_id, true);
+    evidence.push(Evidence {
+        time: harness.now(),
+        note: format!(
+            "streams {} channels at {} Hz to stream input 0; the listener plays {played}",
+            layout.channels, layout.sample_rate
+        ),
+    });
+    let finding = if harness.audio_inputs() > 0 {
+        record_outputs(&mut peer, harness, stream_id, format, played, &mut evidence)?
+    } else {
+        ask_about_outputs(&mut peer, harness, stream_id, format, played, &mut evidence)?
+    };
+    peer.set_sending(harness.now(), stream_id, false);
+    crate::srp::tidy_listener(&mut peer, harness, dut)?;
+    Ok(finding.outcome(harness.now(), evidence))
+}
+
+/// Asks the operator about a tone in each of the first `played` channels in turn.
+fn ask_about_outputs(
+    peer: &mut SrpPeer,
+    harness: &mut dyn Harness,
+    stream_id: u64,
+    format: StreamFormat,
+    played: u16,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Finding, HarnessError> {
+    let mut failures = Vec::new();
+    for output in 1..=played {
+        let mut tones = vec![None; usize::from(output)];
+        tones[usize::from(output) - 1] = Some(OPERATOR_TONE);
+        if let Some(stream) = peer.stream_mut(stream_id) {
+            stream.builder = tone_builder(format, tones);
+        }
+        peer.run_for(harness, SETTLE)?;
+        if !harness.ask_operator(OperatorTask::ConfirmTone { output }) {
+            return Ok(Finding::inconclusive(
+                "there is no operator to say where the tone plays, and no audio input records the \
+                 DUT's outputs",
+            ));
+        }
+        evidence.push(Evidence {
+            time: harness.now(),
+            note: format!(
+                "a {OPERATOR_TONE:.0} Hz tone in channel {output} alone; asks the operator whether \
+                 it plays from output {output} alone"
+            ),
+        });
+        let deadline = harness.now() + ANSWER_WAIT;
+        let answer = loop {
+            if let Some(answer) = harness.operator_answer() {
+                break Some(answer);
+            }
+            if harness.now() >= deadline {
+                break None;
+            }
+            peer.run_for(harness, 100 * MILLISECOND)?;
+        };
+        let Some(yes) = answer else {
+            return Ok(Finding::inconclusive(format!(
+                "the operator did not say within {} s whether the tone plays from output {output}",
+                ANSWER_WAIT / SECOND
+            )));
+        };
+        evidence.push(Evidence {
+            time: harness.now(),
+            note: format!("the operator answers {}", if yes { "yes" } else { "no" }),
+        });
+        if !yes {
+            failures.push(format!(
+                "the operator says the tone of channel {output} does not play from output \
+                 {output} alone"
+            ));
+        }
+    }
+    Ok(Finding::judged(
+        failures,
+        format!(
+            "the operator hears {}, each tone from its own output alone",
+            channels_at_outputs(played)
+        ),
+        Vec::new(),
+    ))
+}
+
+/// Records a tone of its own in each of the first `played` channels, and checks each output.
+fn record_outputs(
+    peer: &mut SrpPeer,
+    harness: &mut dyn Harness,
+    stream_id: u64,
+    format: StreamFormat,
+    played: u16,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Finding, HarnessError> {
+    let most = u16::try_from(TONES.len()).unwrap_or(u16::MAX);
+    let recorded = played.min(harness.audio_inputs()).min(most);
+    let tones: Vec<Option<f64>> = TONES
+        .iter()
+        .take(usize::from(recorded))
+        .map(|hz| Some(*hz))
+        .collect();
+    if let Some(stream) = peer.stream_mut(stream_id) {
+        stream.builder = tone_builder(format, tones);
+    }
+    peer.run_for(harness, SETTLE)?;
+    if let Err(error) = harness.start_recording() {
+        return Ok(Finding::inconclusive(format!(
+            "the audio input cannot record: {error}"
+        )));
+    }
+    let named: Vec<String> = TONES
+        .iter()
+        .take(usize::from(recorded))
+        .map(|hz| format!("{hz:.0}"))
+        .collect();
+    evidence.push(Evidence {
+        time: harness.now(),
+        note: format!(
+            "tones of {} Hz in channels 1 to {recorded}; records outputs 1 to {recorded}",
+            named.join(", ")
+        ),
+    });
+    if recorded < played {
+        evidence.push(Evidence {
+            time: harness.now(),
+            note: format!(
+                "the audio input has {} channels, so outputs {} to {played} are not recorded",
+                harness.audio_inputs(),
+                recorded + 1
+            ),
+        });
+    }
+    peer.run_for(harness, RECORD)?;
+    let recording = match harness.stop_recording() {
+        Ok(recording) => recording,
+        Err(error) => {
+            return Ok(Finding::inconclusive(format!(
+                "the audio input did not record: {error}"
+            )));
+        }
+    };
+    let heard_part = recording.part(HEARD_FROM, HEARD_FOR);
+    if heard_part.seconds() < HEARD_FOR / 2.0 {
+        return Ok(Finding::inconclusive(format!(
+            "the audio input recorded only {:.2} s",
+            recording.seconds()
+        )));
+    }
+    let heard: Vec<OutputHeard> = playback::hear(&heard_part, usize::from(recorded))
+        .into_iter()
+        .take(usize::from(recorded))
+        .collect();
+    Ok(check_playback(&heard))
 }
 
 #[cfg(test)]

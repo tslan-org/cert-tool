@@ -25,6 +25,7 @@ A computer with Rust 1.95 or later. Nothing else: the simulated device runs insi
 | A bridge | Three such ports, one for each neighbor tslan-cert plays, and one for propagation tests |
 | AVB Wireless, an access point or a station | An Intel AX210 Wi-Fi card |
 | Robotics Tier 2 bridges | Ports that schedule transmissions (TAS) and preempt frames; `tslan-cert doctor` says whether yours do |
+| An audio listener, optionally | A sound card input on the tester computer, cabled to the device's audio outputs, and `arecord` from alsa-utils; without it, you listen to the outputs yourself |
 
 Today tslan-cert runs on one port, on Linux, as root: it opens raw sockets, turns on the port's hardware time stamps, and takes the link down and up with `ip`. More ports, for bridges, and Wi-Fi are planned. [Connect the device](#4-connect-the-device) walks you through hooking it up.
 
@@ -131,7 +132,7 @@ tslan-cert run --sim
 
 ```text
 simulated DUT, no fault
-153 tests, 10 that apply to the DUT, about 246 s on a cable
+154 tests, 10 that apply to the DUT, about 246 s on a cable
 
 CORE-01.1  PASS          Pdelay_Req intervals                       29 intervals at 1 s, 1000.0 to 1000.0 ms
 CORE-02.1  PASS          Domain 0 intervals and timeouts            11 Announce intervals from 1000.000 ms to 1000.000 ms; ...
@@ -144,7 +145,7 @@ CORE-08.1  PASS          EndMark before padding                     2 MRPDUs wit
 CORE-09.1  NOT APPLICABLE Declarations split into MRPDUs             the PICS lists no stream output
 ...
 
-153 tests: 10 PASS, 143 NOT APPLICABLE
+154 tests: 10 PASS, 144 NOT APPLICABLE
 results in tslan-cert-results/results.json
 report in tslan-cert-results/report.html, with junit.xml, pics.toml, manifest.json and 10 captures
 ```
@@ -175,7 +176,7 @@ CORE-03.1  FAIL          asCapable after 2 to 5 exchanges           asCapable TR
 1 test: 1 FAIL
 ```
 
-Under a test that failed or could not decide, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes. `tslan-cert faults` lists 218 of them.
+Under a test that failed or could not decide, the tool prints the requirement it checks, with its section in the profile, and the evidence, timed from the start of the test. Each fault breaks one requirement: the tests of that requirement fail, and every other test passes. `tslan-cert faults` lists 219 of them.
 
 To see how each requirement of a profile is covered, by a test or by a stated reason:
 
@@ -380,6 +381,7 @@ version = "0.9-draft"
 sample_rates = [48000, 96000]
 channel_counts = [2, 8]
 talker_channels = 1               # the channels of audio its talker has to send, 1 for a mono microphone
+listener_channels = 2             # the channels its listener plays, from its audio output 1 up, 2 for stereo
 ```
 
 Each profile's own items are a table of their own. An item tslan-cert does not know is refused, so a misspelled one cannot pass unnoticed. `--avb-lite` on the command line is the same as `avb_lite = true`. The roles are `talker`, `listener`, `bridge` and `controller`, and those the profiles add: `access-point`, `station`, `voice-endpoint`, `assistant`, `call-endpoint`, `call-entity`, `motion-controller`, `safety-supervisor`, `actuator` and `sensor-talker`.
@@ -559,7 +561,7 @@ To try a run on a port without a device, `scripts/try-on-veth.sh` runs the tests
 
 **Stream reservation (AVB Core).** tslan-cert takes the place of the device's bridge port: it runs MSRP and MVRP, declares the SR class Domains, advertises its own streams to the device's listener and declares Listener Ready for its talker's streams. It also answers gPTP, so the device stays asCapable. It uses the device's ATDECC as a controller would: CONNECT_TX to its talker, CONNECT_RX to bind its listener to a stream tslan-cert sends, GET_STREAM_FORMAT to send in its input's format, and GET_COUNTERS to see what its listener drops. These tests take about 4 minutes on a cable, and the two restart tests up to 3 minutes more.
 
-**Audio and video.** The tests send CONNECT_TX to each output, which also probes it, then join its stream as an MSRP listener, so the device's talker must stream once it sees Listener Ready. During BA-07.1, feed signal into the talker's inputs: if every channel is silent, the test ends INCONCLUSIVE. A video listener's picture requirements, BV-18, BV-19 and BV-21 to BV-26, are DECLARED: you confirm them from the pictures. BV-15 cannot be seen from the wire.
+**Audio and video.** The tests send CONNECT_TX to each output, which also probes it, then join its stream as an MSRP listener, so the device's talker must stream once it sees Listener Ready. During BA-07.1, feed signal into the talker's inputs: if every channel is silent, the test ends INCONCLUSIVE. BA-07.2 streams tones at -20 dBFS to the listener's first stream input and checks that channel 1 plays from audio output 1, channel 2 from output 2 and so on, for the channels `listener_channels` gives. By default it puts a 1 kHz tone in one channel at a time and asks you on the terminal whether it plays from that output and no other. Answer `y` or `n` within 60 s, or the test ends INCONCLUSIVE; it also ends INCONCLUSIVE when tslan-cert's input is not a terminal. With `--audio-in DEVICE`, a sound card input on the tester computer records the outputs instead, its channel 1 cabled to output 1 and so on, for as many channels as `--audio-in-channels` gives (2 by default, up to 8). Each channel then gets a tone of its own, from 500 Hz for channel 1 to 2900 Hz for channel 8, and tslan-cert records 1.5 s with `arecord`. Each output must play its own channel's tone above -60 dBFS and at least 20 dB above any other. Name the input as `arecord -L` lists it; a `plughw:` device converts to the 48 kHz 32-bit samples tslan-cert records. `run` warns before the first test when BA-07.2 needs you. The tones are audible, so keep the volume moderate. A video listener's picture requirements, BV-18, BV-19 and BV-21 to BV-26, are DECLARED: you confirm them from the pictures. BV-15 cannot be seen from the wire.
 
 **Voice Assistant.** The voice stream tests, VA-07.1, VA-08.1 and VA-11.1, have the device stream its capture output to tslan-cert, set its capture format with SET_STREAM_FORMAT, and put it back after. During VA-07.1, speak near the device: in silence the voice activity byte is zero, and the test ends INCONCLUSIVE. VA-11.1 closes the gates, restarts the device with REBOOT, checks that they are open after, and leaves them as it found them. To test an assistant, tslan-cert plays a voice endpoint and watches how the assistant registers and polls.
 
@@ -814,6 +816,8 @@ Anyone can check any listing: clone the certifications repository and run `tslan
 | | `--out DIR`: where results go (default `tslan-cert-results`) | Today |
 | | `--quick`: only the tests that take under 15 s on a cable | Today |
 | | `--certify`: a certification run, on a port with hardware time stamps, with `--pics` | Today |
+| | `--audio-in DEVICE`: records the device's audio outputs through this ALSA capture device, such as `plughw:1,0`, instead of asking you where tones play; with `--sim`, a simulated input | Today |
+| | `--audio-in-channels N`: the channels `--audio-in` records, its channel 1 on the device's output 1 (default 2, up to 8) | Today |
 | | `--non-interactive` | Planned |
 | `tslan-cert sim-dut` | `--port INTERFACE`: plays the simulated device on that port, a device for trying tslan-cert; `--pics FILE`; `--fault NAME` | Today |
 | `tslan-cert doctor` | `--port INTERFACE`, once for each port: checks the ports are ready for a run | Today |

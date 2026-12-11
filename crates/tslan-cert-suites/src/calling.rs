@@ -504,11 +504,9 @@ pub const OPERATOR_TESTS: &[&str] = &[
     "CALL-31.1",
 ];
 
-/// What the operator is asked to do in test `test` on the DUT, if
-/// anything.
-pub fn operator_task(test: &str, pics: &Pics) -> Option<OperatorTask> {
-    (!pics.calling.auto_answer && OPERATOR_TESTS.contains(&test))
-        .then_some(OperatorTask::AnswerCall)
+/// Whether `test` needs the operator to answer its calls on the DUT.
+pub fn needs_operator(test: &str, pics: &Pics) -> bool {
+    !pics.calling.auto_answer && OPERATOR_TESTS.contains(&test)
 }
 
 /// A call the DUT took, and its first CALL_RINGING.

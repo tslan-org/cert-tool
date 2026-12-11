@@ -9,11 +9,13 @@ use std::collections::BTreeMap;
 use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, AcmpStatus, Acmpdu};
 use ::atdecc::{EntityId, MacAddress as AtdeccMac, StreamId};
 use avb_mrp::msrp::ListenerState;
+use avb_stream::aaf;
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::srp::{AafHeader, AafLayout, avtp_stream_id};
 use tslan_cert_engine::{Frame, MacAddress, Nanos, SECOND};
 
 use crate::FaultyDut;
+use crate::media::KEEP_PLAYED;
 use crate::srp::SrpFault;
 use crate::streams::Binding;
 
@@ -242,7 +244,7 @@ impl FaultyDut {
     /// to its stream, and those not in the input's format apart.
     pub(crate) fn handle_stream_pdu(
         &mut self,
-        _now: Nanos,
+        now: Nanos,
         frame: &Frame,
         _out: &mut Vec<Emission>,
     ) {
@@ -250,6 +252,7 @@ impl FaultyDut {
             return;
         };
         let accepts_any = self.srp_fault() == Some(SrpFault::AcceptsAnyFormat);
+        let plays_audio = self.pics.audio.listener_channels > 0;
         for input in &mut self.srp.inputs {
             if input
                 .binding
@@ -272,6 +275,21 @@ impl FaultyDut {
             if !input.locked {
                 input.locked = true;
                 input.counters.media_locked = input.counters.media_locked.wrapping_add(1);
+            }
+            if plays_audio
+                && let Some(layout) = aaf::Layout::of(input.format)
+                && let Some((_, data)) = aaf::Header::decode(&frame.payload)
+            {
+                let mut words = Vec::new();
+                aaf::read_words(data, &layout, &mut words);
+                input.played.push_back((now, words));
+                while input
+                    .played
+                    .front()
+                    .is_some_and(|(time, _)| *time + KEEP_PLAYED < now)
+                {
+                    input.played.pop_front();
+                }
             }
         }
     }

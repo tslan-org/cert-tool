@@ -22,6 +22,7 @@ name = "basic audio endpoint"
 sample_rates = [48000]
 channel_counts = [2, 8, 16, 32]
 talker_channels = 1
+listener_channels = 2
 
 [[streams.outputs]]
 class = "b"

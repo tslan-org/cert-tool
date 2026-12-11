@@ -988,6 +988,7 @@ impl FaultyDut {
                     call.person_answers(now);
                 }
             }
+            OperatorTask::ConfirmTone { .. } => return false,
         }
         true
     }

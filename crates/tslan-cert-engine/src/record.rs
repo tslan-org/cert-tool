@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 
+use crate::playback::AudioRecording;
 use crate::{Frame, Harness, HarnessError, MacAddress, Nanos, OperatorTask, PortIndex, Received};
 
 /// Whether the tester sent a frame or received it.
@@ -141,6 +142,22 @@ impl Harness for RecordingHarness<'_> {
 
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         self.inner.ask_operator(task)
+    }
+
+    fn operator_answer(&mut self) -> Option<bool> {
+        self.inner.operator_answer()
+    }
+
+    fn audio_inputs(&self) -> u16 {
+        self.inner.audio_inputs()
+    }
+
+    fn start_recording(&mut self) -> Result<(), HarnessError> {
+        self.inner.start_recording()
+    }
+
+    fn stop_recording(&mut self) -> Result<AudioRecording, HarnessError> {
+        self.inner.stop_recording()
     }
 }
 

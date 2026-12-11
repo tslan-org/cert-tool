@@ -385,7 +385,7 @@ fn classes(pics: &Pics) -> Vec<SrClass> {
 }
 
 /// A neighbor that declares the Domain of each class the DUT supports.
-fn neighbor(harness: &mut dyn Harness, pics: &Pics) -> SrpPeer {
+pub(crate) fn neighbor(harness: &mut dyn Harness, pics: &Pics) -> SrpPeer {
     let mut peer = SrpPeer::new(harness, 0);
     let now = harness.now();
     for class in classes(pics) {
@@ -395,7 +395,10 @@ fn neighbor(harness: &mut dyn Harness, pics: &Pics) -> SrpPeer {
 }
 
 /// The DUT's entity ID, as ADP finds it.
-fn dut_entity(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Result<EntityId, Outcome> {
+pub(crate) fn dut_entity(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+) -> Result<EntityId, Outcome> {
     atdecc
         .entity(harness, 0)
         .map(|entity| entity.id)
@@ -512,7 +515,7 @@ fn start_dut_stream(
 
 /// A tester stream for the DUT's stream input `input`: in its format and
 /// class, on `vlan`.
-fn tester_stream(
+pub(crate) fn tester_stream(
     peer: &SrpPeer,
     atdecc: &mut Atdecc,
     harness: &mut dyn Harness,
@@ -542,7 +545,7 @@ fn tester_stream(
 
 /// Binds the DUT's stream input 0 to the tester's stream output 0, or
 /// gives the outcome that says why it cannot.
-fn bind_first_input(
+pub(crate) fn bind_first_input(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,
@@ -570,7 +573,7 @@ fn bind_first_input(
 
 /// Waits up to 10 s for the DUT's Listener Ready, or Ready Failed, for
 /// `stream_id`, or gives the outcome that says it did not come.
-fn wait_listener_ready(
+pub(crate) fn wait_listener_ready(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     stream_id: u64,
@@ -595,7 +598,7 @@ fn wait_listener_ready(
 }
 
 /// Undoes a binding and the tester's declarations, tidily for a real DUT.
-fn tidy_listener(
+pub(crate) fn tidy_listener(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,

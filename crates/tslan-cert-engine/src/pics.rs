@@ -168,6 +168,8 @@ pub struct AudioPics {
     /// How many channels of audio its talker has to send, such as 1 for
     /// a mono microphone, whatever the stream size; 0 when not given.
     pub talker_channels: u16,
+    /// The channels its listener plays, from audio output 1 up; 0 when not given.
+    pub listener_channels: u16,
 }
 
 /// The Voice Assistant items: the DUT's voice unit.
@@ -611,6 +613,7 @@ mod tests {
 
             [audio]
             talker_channels = 1
+            listener_channels = 2
             "#,
         )
         .unwrap();
@@ -620,6 +623,7 @@ mod tests {
         );
         assert!(pics.video.h264 && !pics.video.mjpeg_restart_markers);
         assert_eq!(pics.audio.talker_channels, 1);
+        assert_eq!(pics.audio.listener_channels, 2);
         assert_eq!(PictureSize::Hd1080.pixels(), (1920, 1080));
         assert_eq!(Pics::from_toml(&pics.to_toml().unwrap()).unwrap(), pics);
     }

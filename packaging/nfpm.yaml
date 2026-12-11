@@ -39,12 +39,14 @@ overrides:
       - iproute2
     suggests:
       - linuxptp
+      - alsa-utils
   rpm:
     depends:
       - glibc >= 2.34
       - iproute
     suggests:
       - linuxptp
+      - alsa-utils
 
 rpm:
   group: Applications/System

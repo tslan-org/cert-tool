@@ -11,6 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
+use crate::playback::AudioRecording;
 use crate::{
     Frame, Harness, HarnessError, MICROSECOND, MacAddress, Nanos, OperatorTask, PortIndex,
     Received, SECOND,
@@ -65,6 +66,18 @@ pub trait SimDevice {
     fn ask_operator(&mut self, now: Nanos, task: OperatorTask) -> bool {
         let _ = (now, task);
         false
+    }
+
+    /// The answer by `now` to the question asked last, from a device playing the operator.
+    fn operator_answer(&mut self, now: Nanos) -> Option<bool> {
+        let _ = now;
+        None
+    }
+
+    /// What its audio outputs played from `from` to `to`, from output 1 up; `None` if none.
+    fn audio_outputs(&mut self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
+        let _ = (from, to);
+        None
     }
 }
 
@@ -141,6 +154,10 @@ pub struct SimHarness {
     next_order: u64,
     emissions: Vec<Emission>,
     given_back: VecDeque<(PortIndex, Received)>,
+    /// The channels of the simulated audio input on the device's outputs; 0 for none.
+    audio_inputs: u16,
+    /// When the audio input started recording, while it is.
+    recording_since: Option<Nanos>,
 }
 
 impl SimHarness {
@@ -155,11 +172,18 @@ impl SimHarness {
             next_order: 0,
             emissions: Vec::new(),
             given_back: VecDeque::new(),
+            audio_inputs: 0,
+            recording_since: None,
         };
         for port in 0..ports {
             harness.device.set_link(harness.now, port, true);
         }
         harness
+    }
+
+    /// Cables a simulated audio input of `channels` channels to the device's outputs.
+    pub fn set_audio_inputs(&mut self, channels: u16) {
+        self.audio_inputs = channels;
     }
 
     fn schedule(&mut self, time: Nanos, event: Event) {
@@ -316,5 +340,38 @@ impl Harness for SimHarness {
 
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         self.device.ask_operator(self.now, task)
+    }
+
+    fn operator_answer(&mut self) -> Option<bool> {
+        self.device.operator_answer(self.now)
+    }
+
+    fn audio_inputs(&self) -> u16 {
+        self.audio_inputs
+    }
+
+    fn start_recording(&mut self) -> Result<(), HarnessError> {
+        if self.audio_inputs == 0 {
+            return Err(HarnessError::Io("the tester has no audio input".to_owned()));
+        }
+        self.recording_since = Some(self.now);
+        Ok(())
+    }
+
+    fn stop_recording(&mut self) -> Result<AudioRecording, HarnessError> {
+        let since = self
+            .recording_since
+            .take()
+            .ok_or_else(|| HarnessError::Io("the audio input is not recording".to_owned()))?;
+        let mut recording = self
+            .device
+            .audio_outputs(since, self.now)
+            .ok_or_else(|| HarnessError::Io("the simulated DUT has no audio outputs".to_owned()))?;
+        // The input records its own channel count, whatever the device plays.
+        let length = recording.channels.first().map_or(0, Vec::len);
+        recording
+            .channels
+            .resize(usize::from(self.audio_inputs), vec![0.0; length]);
+        Ok(recording)
     }
 }

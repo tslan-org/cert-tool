@@ -9,6 +9,8 @@
 //!   on a cable takes milliseconds here, with the same result every run.
 //! - `port`: the harness on the tester's network ports, Linux only. It
 //!   times frames by the ports' PTP hardware clock.
+//! - [`playback`]: tones for a listener, and which of them each recorded DUT output plays.
+//! - `audio_input`: the tester's audio input, recorded with `arecord`, Linux only.
 //! - [`peer`]: emulated neighbors built on the protocol crates, that
 //!   behave as the standards say or misbehave on request.
 //! - [`atdecc`]: the tester's ATDECC controller, which reads the DUT's
@@ -24,6 +26,8 @@
 //!   model, sensor model included.
 
 pub mod atdecc;
+#[cfg(target_os = "linux")]
+pub mod audio_input;
 pub mod bridge_peer;
 pub mod calling;
 pub mod calling_streams;
@@ -40,6 +44,7 @@ pub mod media_audio;
 pub mod media_video;
 pub mod peer;
 pub mod pics;
+pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod port;
 pub mod record;
