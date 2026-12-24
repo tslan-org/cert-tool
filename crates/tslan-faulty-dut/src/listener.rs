@@ -50,6 +50,17 @@ impl FaultyDut {
             self.emit_acmp(&response, out);
             return;
         }
+        let controller = pdu.controller_entity_id;
+        let binds = pdu.message_type != AcmpMessageType::GET_RX_STATE_COMMAND;
+        if binds && self.entity.locked_against(now, controller) {
+            self.fill_rx_state(index, &mut response);
+            response.status = AcmpStatus::CONTROLLER_NOT_AUTHORIZED;
+            self.emit_acmp(&response, out);
+            return;
+        }
+        if binds {
+            self.entity.acts_for(controller);
+        }
         match pdu.message_type {
             AcmpMessageType::CONNECT_RX_COMMAND => {
                 let binding = Binding {
@@ -69,6 +80,7 @@ impl FaultyDut {
                     input.destination = None;
                     input.vlan = None;
                     input.locked = false;
+                    input.stopped = false;
                     input.probes = 0;
                 }
                 input.next_probe = Some(now);
@@ -80,6 +92,7 @@ impl FaultyDut {
                 input.destination = None;
                 input.vlan = None;
                 input.locked = false;
+                input.stopped = false;
                 input.next_probe = None;
             }
             _ => {}
@@ -270,6 +283,7 @@ impl FaultyDut {
             if input
                 .binding
                 .is_none_or(|binding| binding.stream_id != stream_id)
+                || input.stopped
             {
                 continue;
             }

@@ -29,7 +29,8 @@ use tslan_cert_engine::tscf::{
 };
 use tslan_cert_engine::{Frame, MILLISECOND, MacAddress, Nanos, SECOND, Verdict};
 
-use crate::robotics::{claim, robot_settings, stream_descriptor, stream_port_descriptor};
+use crate::claim;
+use crate::robotics::{robot_settings, stream_descriptor, stream_port_descriptor};
 use crate::{Fault, FaultKind, FaultyDut};
 
 /// A Robotics TSCF Streams Profile requirement broken on purpose.
@@ -356,10 +357,7 @@ pub(crate) fn sensor_talker_pics() -> Pics {
     robotics.sensor_streams = sensor_streams();
     robotics.event_streams = event_streams();
     Pics {
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("robotics_tscf", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("robotics_tscf")],
         roles: [Role::SensorTalker].into(),
         robotics,
         sr_classes: [SrClass::A, SrClass::B, SrClass::C].into(),
@@ -376,10 +374,7 @@ pub(crate) fn controller_pics() -> Pics {
     robotics.command_stream.described = true;
     robotics.setpoint_streams = setpoint_streams();
     Pics {
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("robotics_tscf", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("robotics_tscf")],
         roles: [Role::MotionController].into(),
         robotics,
         working_clock: true,
@@ -394,10 +389,7 @@ pub(crate) fn controller_pics() -> Pics {
 /// setpoints.
 pub(crate) fn listener_pics() -> Pics {
     Pics {
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("robotics_tscf", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("robotics_tscf")],
         roles: [Role::Actuator].into(),
         robotics: robot_settings(),
         ..Pics::default()

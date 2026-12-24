@@ -42,7 +42,6 @@ use tslan_cert_engine::pics::SrClass;
 use tslan_cert_engine::srp::{
     AafHeader, ListenerState, StreamFrame, TalkerDeclaration, avtp_stream_id, class_domain,
 };
-use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::voice_streams::{carries_sound, listen_to_output, stop_listening};
 use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, OperatorTask, Outcome, SECOND,
@@ -55,24 +54,10 @@ use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 /// The AV Calling requirements covered without a test.
 pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
-        requirement: "CALL-05",
-        how: Untested::NotTestable(
-            "a stream's capture time can be seen only at the DUT's camera and microphone, with \
-             the media probe, which tslan-cert does not have yet",
-        ),
-    },
-    UntestedRequirement {
         requirement: "CALL-06",
         how: Untested::NotTestable(
             "when sound and pictures leave the DUT can be seen only at its speaker and display, \
              with the media probe, which tslan-cert does not have yet",
-        ),
-    },
-    UntestedRequirement {
-        requirement: "CALL-07",
-        how: Untested::NotTestable(
-            "the delay between sound and pictures at capture can be seen only with the media \
-             probe, which tslan-cert does not have yet",
         ),
     },
     UntestedRequirement {
@@ -2739,14 +2724,9 @@ impl Caller {
         descriptor_type: DescriptorType,
         index: u16,
     ) -> Result<Option<Vec<StreamFormat>>, Stop> {
-        let read = srp_atdecc::with_stream_descriptor(
-            atdecc,
-            harness,
-            0,
-            descriptor_type,
-            index,
-            |read| read.formats().collect::<Vec<_>>(),
-        );
+        let read = atdecc.with_stream_descriptor(harness, 0, descriptor_type, index, |read| {
+            read.formats().collect::<Vec<_>>()
+        });
         match read {
             Ok(formats) => Ok(Some(formats)),
             Err(AtdeccError::Refused { status, .. })

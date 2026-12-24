@@ -97,7 +97,7 @@ pub struct ProfileClaim {
     /// The profile's key, its file name in tslan-org/profiles without
     /// `.md`, such as `avb_core`.
     pub key: String,
-    /// Its version, such as `0.9-draft`.
+    /// Its version, such as `1.0-draft`.
     pub version: String,
 }
 
@@ -453,6 +453,9 @@ pub struct VideoPics {
     pub mjpeg_restart_markers: bool,
     /// The frames per second its talker sends; 0 when not given.
     pub frame_rate: u32,
+    /// The rate of the link to the DUT in Mb/s, which sets the formats it
+    /// must have; 0 reads it from the tester's port.
+    pub link_rate_mbps: u32,
 }
 
 /// Why a PICS file could not be used.
@@ -482,7 +485,7 @@ impl Pics {
         Self {
             profiles: vec![ProfileClaim {
                 key: "avb_core".to_owned(),
-                version: "0.9-draft".to_owned(),
+                version: "1.0-draft".to_owned(),
             }],
             roles: [Role::Talker, Role::Listener].into(),
             sr_classes: [SrClass::A, SrClass::B].into(),
@@ -653,7 +656,7 @@ mod tests {
             roles = ["talker", "bridge"]
             sr_classes = ["a"]
             restart = "atdecc-reboot"
-            profiles = [{ key = "avb_core", version = "0.9-draft" }]
+            profiles = [{ key = "avb_core", version = "1.0-draft" }]
 
             [device]
             name = "studio-mic"
@@ -674,6 +677,7 @@ mod tests {
             mjpeg_sizes = ["720p", "1080p"]
             h264 = true
             frame_rate = 30
+            link_rate_mbps = 1000
 
             [audio]
             talker_channels = 1
@@ -686,6 +690,7 @@ mod tests {
             [PictureSize::Hd720, PictureSize::Hd1080].into()
         );
         assert!(pics.video.h264 && !pics.video.mjpeg_restart_markers);
+        assert_eq!(pics.video.link_rate_mbps, 1000);
         assert_eq!(pics.audio.talker_channels, 1);
         assert_eq!(pics.audio.listener_channels, 2);
         assert_eq!(PictureSize::Hd1080.pixels(), (1920, 1080));

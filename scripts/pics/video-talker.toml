@@ -8,7 +8,7 @@
 # 0x030200800001a05a is CVF MJPEG, progressive, type 1, 1280 × 720 (160
 # and 90 blocks of 8); 0x0302010000000000 is CVF H.264.
 profiles = [
-    { key = "avb_core", version = "0.9-draft" },
+    { key = "avb_core", version = "1.0-draft" },
     { key = "video_basic", version = "1.0-draft" },
 ]
 roles = ["talker"]

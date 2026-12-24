@@ -10,12 +10,15 @@
 //! the actuator must take the tester's clock for its Working Clock: one
 //! that never arms ends its tests INCONCLUSIVE.
 
+use atdecc::{DescriptorType, EntityId};
 use gptp::MessageType;
 use gptp::link::CMLDS;
-use tslan_cert_engine::atdecc::Atdecc;
+use tslan_cert_engine::atdecc::{Atdecc, unsolicited};
 use tslan_cert_engine::domain1::{DOMAIN, TimeEvent, TimePeer, WorkingClockEvent};
+use tslan_cert_engine::entity_model::read_summary;
 use tslan_cert_engine::peer::{Control, GptpPeer, PeerEvent, clock_identity};
 use tslan_cert_engine::pics::{Restart, Role, StaticStream};
+use tslan_cert_engine::restart;
 use tslan_cert_engine::robotics::{
     self, ControlFormat, ControlHeader, Direction, GPC_MSG_ID, ROBOT_WIDE_GROUP, RoboticsFrame,
     SafetyState, command, defaults, estop, fault, kind, maap, status, system,
@@ -888,7 +891,7 @@ fn epoch_after_restart(
     evidence: &mut Vec<Evidence>,
 ) -> Result<Result<(), Outcome>, HarnessError> {
     let mut atdecc = Atdecc::new(harness);
-    match robotics_atdecc::reboot(&mut atdecc, harness, 0) {
+    match restart::reboot(&mut atdecc, harness, 0) {
         Ok(answered) => evidence.push(note(
             harness.now(),
             if answered {
@@ -1856,7 +1859,7 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
         }
     };
     let mut evidence = vec![note(harness.now(), entity.to_string())];
-    let model = match robotics_atdecc::read_model(&mut atdecc, harness, 0) {
+    let model = match read_summary(&mut atdecc, harness, 0) {
         Ok(model) => model,
         Err(error) => {
             return Ok(Outcome::fail(
@@ -1865,7 +1868,6 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
             ));
         }
     };
-    use robotics_atdecc::DescriptorType;
     for (descriptor_type, name) in [
         (DescriptorType::CONTROL, "CONTROL"),
         (DescriptorType::MEMORY_OBJECT, "MEMORY_OBJECT"),
@@ -1876,14 +1878,9 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
                 evidence,
             ));
         }
-        if let Err(error) = robotics_atdecc::read_descriptor(
-            &mut atdecc,
-            harness,
-            0,
-            model.configuration,
-            descriptor_type,
-            0,
-        ) {
+        if let Err(error) =
+            atdecc.read_descriptor(harness, 0, model.configuration, descriptor_type, 0)
+        {
             return Ok(Outcome::fail(
                 format!("{name} 0 does not read: {error}"),
                 evidence,
@@ -1913,7 +1910,7 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
             evidence,
         ));
     }
-    if let Err(error) = robotics_atdecc::register_unsolicited(&mut atdecc, harness, 0) {
+    if let Err(error) = atdecc.register_unsolicited(harness, 0) {
         return Ok(Outcome::fail(
             format!("REGISTER_UNSOLICITED_NOTIFICATION: {error}"),
             evidence,
@@ -1952,7 +1949,7 @@ fn state_change_notified(
     harness: &mut dyn Harness,
     pics: &Pics,
     atdecc: &Atdecc,
-    entity: robotics_atdecc::EntityId,
+    entity: EntityId,
 ) -> Result<Result<usize, Outcome>, HarnessError> {
     let mut session = match session(harness, pics) {
         Ok(session) => session,
@@ -1979,7 +1976,10 @@ fn state_change_notified(
     Ok(Ok(session
         .kept
         .iter()
-        .filter(|received| robotics_atdecc::unsolicited(received, entity, controller).is_some())
+        .filter_map(unsolicited)
+        .filter(|notification| {
+            notification.entity == entity && notification.controller == controller
+        })
         .count()))
 }
 

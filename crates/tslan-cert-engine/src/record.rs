@@ -140,6 +140,10 @@ impl Harness for RecordingHarness<'_> {
         self.inner.precise_time_stamps()
     }
 
+    fn link_rate_mbps(&self, port: PortIndex) -> Option<u32> {
+        self.inner.link_rate_mbps(port)
+    }
+
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         self.inner.ask_operator(task)
     }
@@ -665,6 +669,16 @@ mod tests {
         assert!(!RecordingHarness::new(&mut imprecise).precise_time_stamps());
         let mut sim = SimHarness::new(Box::new(Echo), SimConfig::default());
         assert!(RecordingHarness::new(&mut sim).precise_time_stamps());
+    }
+
+    #[test]
+    fn passes_on_the_link_rate() {
+        let config = SimConfig {
+            link_rate_mbps: Some(100),
+            ..SimConfig::default()
+        };
+        let mut sim = SimHarness::new(Box::new(Echo), config);
+        assert_eq!(RecordingHarness::new(&mut sim).link_rate_mbps(0), Some(100));
     }
 
     fn sample() -> Capture {

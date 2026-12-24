@@ -151,7 +151,7 @@ pub fn message_name(message: CallMessageType) -> &'static str {
 
 /// A status's name, as IEEE 1722.1-2021 Table 7-141 gives it.
 pub fn status_name(status: u8) -> String {
-    crate::voice::status_name(status)
+    crate::atdecc::status_name(atdecc::AemStatus(status))
 }
 
 /// CALL_RING's fields: the caller's name, then, from protocol version 3,

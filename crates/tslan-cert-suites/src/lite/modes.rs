@@ -9,7 +9,6 @@ use avb_mrp::mrpdu;
 use gptp::Message;
 use tslan_cert_engine::lite::{PDELAY_DESTINATION, beacon, msrp, untag};
 use tslan_cert_engine::restart;
-use tslan_cert_engine::robotics_atdecc::register_unsolicited;
 use tslan_cert_engine::{Frame, OperatorTask, Received};
 
 use super::*;
@@ -912,7 +911,7 @@ pub(super) fn unsolicited(
     peer.cycle_link(harness, 2 * SECOND)?;
     let up = harness.now();
     peer.run_until(harness, up + UP_SETTLE, &mut |_| Control::Continue)?;
-    match register_unsolicited(&mut atdecc, harness, 0) {
+    match atdecc.register_unsolicited(harness, 0) {
         Ok(()) => {}
         Err(AtdeccError::Refused { status, .. }) => {
             return Ok(Outcome::fail(

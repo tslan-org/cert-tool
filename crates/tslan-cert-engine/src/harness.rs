@@ -200,6 +200,13 @@ pub trait Harness {
         true
     }
 
+    /// The rate of the link on a tester port in Mb/s, if the harness knows
+    /// it.
+    fn link_rate_mbps(&self, port: PortIndex) -> Option<u32> {
+        let _ = port;
+        None
+    }
+
     /// Asks the operator to do `task` and goes on at once; `false` when no one is there.
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         let _ = task;

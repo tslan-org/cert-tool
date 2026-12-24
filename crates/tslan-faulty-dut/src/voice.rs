@@ -28,6 +28,7 @@ use tslan_cert_engine::{
 };
 
 use crate::atdecc::ETHERTYPE;
+use crate::entity::EntityModel;
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
 
@@ -60,9 +61,6 @@ pub enum VoiceFault {
     /// Takes its playback stream only in 6 channels, not a stream size
     /// of the Basic Audio Profile's.
     SixChannelPlayback,
-    /// Sets AUX but offers its capture stream in 8 channels only with a
-    /// `bit_depth` of 24.
-    NoWideCapture,
     /// Writes the voice activity byte into every capture channel.
     VoiceByteOnEveryChannel,
     /// Writes the voice activity byte at a `bit_depth` of 24 too.
@@ -106,7 +104,6 @@ impl VoiceFault {
         Self::NoRegistration,
         Self::FastStatusPolling,
         Self::SixChannelPlayback,
-        Self::NoWideCapture,
         Self::VoiceByteOnEveryChannel,
         Self::VoiceByteAt24,
         Self::GateNotSilent,
@@ -138,7 +135,6 @@ impl FaultKind for VoiceFault {
             Self::NoRegistration => "assistant-skips-registration",
             Self::FastStatusPolling => "fast-voice-status-polling",
             Self::SixChannelPlayback => "six-channel-voice-playback",
-            Self::NoWideCapture => "no-32-bit-eight-channel-capture",
             Self::VoiceByteOnEveryChannel => "voice-byte-on-every-channel",
             Self::VoiceByteAt24 => "voice-byte-at-24-bits",
             Self::GateNotSilent => "capture-gate-not-silent",
@@ -167,7 +163,6 @@ impl FaultKind for VoiceFault {
             Self::NoRegistration => "VA-15",
             Self::FastStatusPolling => "VA-18",
             Self::SixChannelPlayback => "VA-01",
-            Self::NoWideCapture => "VA-03",
             Self::VoiceByteOnEveryChannel => "VA-07",
             Self::VoiceByteAt24 => "VA-08",
             Self::GateNotSilent | Self::GateSurvivesRestart => "VA-11",
@@ -197,7 +192,6 @@ impl FaultKind for VoiceFault {
             Self::NoRegistration => "as an assistant, never registers with an endpoint",
             Self::FastStatusPolling => "as an assistant, polls GET_VOICE_STATUS every 300 ms",
             Self::SixChannelPlayback => "takes its playback stream only in 6 channels",
-            Self::NoWideCapture => "offers 8 capture channels at a bit_depth of 24 but not of 32",
             Self::VoiceByteOnEveryChannel => "writes the voice activity byte into every channel",
             Self::VoiceByteAt24 => "writes the voice activity byte at a bit_depth of 24",
             Self::GateNotSilent => "sends sound again 30 ms after its capture gate closes",
@@ -501,14 +495,9 @@ pub(crate) struct VoiceUnit {
     state: State,
     /// Reads of its capabilities, which the drifting fault counts.
     capability_reads: u32,
-    /// The controllers registered for unsolicited notifications, and the
-    /// MAC address each registered from.
-    registered: Vec<(EntityId, MacAddress)>,
-    /// The sequence ID of its next unsolicited notification.
-    unsolicited_sequence: u16,
     controls: Vec<VoiceControl>,
-    /// Controls set since the last notifications were sent.
-    changed_controls: Vec<u16>,
+    /// Its microphone mute was set since the last event.
+    mute_changed: bool,
     /// The DUT's restarts it has seen, to drop its state after each.
     seen_restarts: u16,
     /// Its latest event, which VOICE_EVENT returns.
@@ -543,10 +532,8 @@ impl VoiceUnit {
             fault,
             state: State::default(),
             capability_reads: 0,
-            registered: Vec::new(),
-            unsolicited_sequence: 0,
             controls: controls(fault),
-            changed_controls: Vec::new(),
+            mute_changed: false,
             seen_restarts: 0,
             latest_event: Event::default(),
             wake_word_at: None,
@@ -682,12 +669,6 @@ impl VoiceUnit {
             .map_or(0.0, |(_, gain)| *gain)
     }
 
-    fn next_unsolicited_sequence(&mut self) -> u16 {
-        let sequence = self.unsolicited_sequence;
-        self.unsolicited_sequence = self.unsolicited_sequence.wrapping_add(1);
-        sequence
-    }
-
     /// The control a command's payload names, if it names one of the
     /// voice endpoint's.
     fn control_index(&self, payload: &[u8]) -> Option<u16> {
@@ -724,28 +705,17 @@ impl FaultyDut {
     }
 
     /// Sends an unsolicited GET_VOICE_STATUS to every registered
-    /// controller.
-    fn notify_voice_status(&mut self, out: &mut Vec<Emission>) {
-        let entity = self.entity_id();
-        let Some(unit) = self.voice.as_mut() else {
+    /// controller but `except`, whose command changed the status.
+    fn notify_voice_status(&mut self, except: Option<EntityId>, out: &mut Vec<Emission>) {
+        let Some(unit) = self.voice.as_ref() else {
             return;
         };
         if unit.fault == Some(VoiceFault::NoUnsolicitedStatus) {
             return;
         }
         let data = unit.status().encode();
-        let mut notifications = Vec::new();
-        for (controller, mac) in unit.registered.clone() {
-            let header = AecpHeader {
-                message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
-                status: AemStatus::SUCCESS.0,
-                target_entity_id: entity,
-                controller_entity_id: controller,
-                sequence_id: unit.next_unsolicited_sequence(),
-            };
-            notifications.push((mac, header));
-        }
-        for (mac, header) in notifications {
+        let message_type = AecpMessageType::VENDOR_UNIQUE_RESPONSE;
+        for (mac, header) in self.notification_headers(message_type, except) {
             let message = VoiceMessage {
                 unsolicited: true,
                 command: VoiceCommand::GET_VOICE_STATUS,
@@ -767,6 +737,8 @@ impl FaultyDut {
         let Ok(pdu) = VendorUniquePdu::decode(&frame.payload) else {
             return;
         };
+        let controller = pdu.header.controller_entity_id;
+        let locked = self.entity.locked_against(now, controller);
         let response_header = |status: AemStatus| AecpHeader {
             message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
             status: status.0,
@@ -808,6 +780,9 @@ impl FaultyDut {
                 }
                 VoiceCommand::GET_VOICE_STATUS => {
                     (AemStatus::SUCCESS, unit.status().encode(), false)
+                }
+                VoiceCommand::SET_VOICE_STATE if locked => {
+                    (AemStatus::ENTITY_LOCKED, unit.state.encode(), false)
                 }
                 VoiceCommand::SET_VOICE_STATE => match State::decode(message.data) {
                     Ok(requested)
@@ -852,23 +827,18 @@ impl FaultyDut {
                 let gated = unit.state.state_flags & state::GATE_CAPTURE != 0;
                 unit.leak_at = gated.then_some(now + GATE_LEAKS);
             }
-            self.notify_voice_status(out);
+            self.notify_voice_status(Some(controller), out);
         }
     }
 
     /// Whether an AEM command is for the voice endpoint's controls or
-    /// notifications, which [`voice_aem_response`](Self::voice_aem_response)
+    /// its capture format, which [`voice_aem_response`](Self::voice_aem_response)
     /// answers.
     pub(crate) fn answers_voice_aem(&self, command_type: AemCommandType, payload: &[u8]) -> bool {
         let Some(unit) = self.voice.as_ref() else {
             return false;
         };
         match command_type {
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION
-            | AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => true,
-            AemCommandType::READ_DESCRIPTOR => payload.get(4..).is_some_and(|target| {
-                unit.control_index(target).is_some() || self.is_capture(target)
-            }),
             AemCommandType::GET_CONTROL | AemCommandType::SET_CONTROL => {
                 unit.control_index(payload).is_some()
             }
@@ -879,8 +849,37 @@ impl FaultyDut {
         }
     }
 
+    /// Whether a fault keeps it from telling other controllers of what
+    /// `command_type` changed.
+    pub(crate) fn voice_mutes(&self, command_type: AemCommandType) -> bool {
+        command_type == AemCommandType::SET_CONTROL
+            && self
+                .voice
+                .as_ref()
+                .is_some_and(|unit| unit.fault == Some(VoiceFault::SilentControls))
+    }
+
+    /// Adds its capture STREAM_OUTPUT and its CONTROLs to `model`.
+    pub(crate) fn add_voice_descriptors(&self, model: &mut EntityModel) {
+        let Some(unit) = self.voice.as_ref() else {
+            return;
+        };
+        let index = self.pics.voice.capture_output;
+        if let Some(output) = self.srp.outputs.get(usize::from(index)) {
+            model.add(stream_output_descriptor(
+                index,
+                output.class,
+                output.payload.format(),
+                &capture_formats(output.class),
+            ));
+        }
+        for (index, control) in (0u16..).zip(&unit.controls) {
+            model.add(control.descriptor(index));
+        }
+    }
+
     /// The answer to an AEM command for the voice endpoint's controls and
-    /// notifications: `aem_response` calls it for those
+    /// capture format: `aem_response` calls it for those
     /// [`answers_voice_aem`](Self::answers_voice_aem) takes.
     pub(crate) fn voice_aem_response(
         &mut self,
@@ -901,18 +900,6 @@ impl FaultyDut {
     ) -> Option<(AemStatus, Vec<u8>)> {
         let unit = self.voice.as_mut()?;
         match command_type {
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION
-            | AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                Some((AemStatus::SUCCESS, payload.to_vec()))
-            }
-            AemCommandType::READ_DESCRIPTOR => {
-                let target = payload.get(4..)?;
-                let index = unit.control_index(target)?;
-                let control = &unit.controls[usize::from(index)];
-                let mut response = payload.get(..4)?.to_vec();
-                response.extend_from_slice(&control.descriptor(index));
-                Some((AemStatus::SUCCESS, response))
-            }
             AemCommandType::GET_CONTROL => {
                 let index = unit.control_index(payload)?;
                 let control = &unit.controls[usize::from(index)];
@@ -934,7 +921,7 @@ impl FaultyDut {
                         let value = value.clamp(control.minimum, control.maximum);
                         if value != control.current {
                             control.current = value;
-                            unit.changed_controls.push(index);
+                            unit.mute_changed |= index == MUTE_CONTROL;
                         }
                         AemStatus::SUCCESS
                     }
@@ -948,9 +935,8 @@ impl FaultyDut {
         }
     }
 
-    /// Sees every frame the DUT receives: keeps the controllers that
-    /// register for unsolicited notifications, and sends the
-    /// notifications of the controls set since the last frame.
+    /// Sees every frame the DUT receives, for its assistant and the time
+    /// it follows, and raises the event of a mute that the frame set.
     pub(crate) fn handle_voice_frame(
         &mut self,
         now: Nanos,
@@ -960,73 +946,20 @@ impl FaultyDut {
         self.handle_assistant_frame(now, frame, out);
         self.follow_restart();
         self.follow_voice_time(now, frame);
-        let entity = self.entity_id();
         let Some(unit) = self.voice.as_mut() else {
             return;
         };
-        if frame.ethertype == ETHERTYPE
-            && let Ok(pdu) = AemPdu::decode(&frame.payload)
-            && pdu.header.message_type == AecpMessageType::AEM_COMMAND
-            && pdu.header.target_entity_id == entity
-        {
-            let controller = pdu.header.controller_entity_id;
-            match pdu.command_type {
-                AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
-                    unit.registered
-                        .retain(|(registered, _)| *registered != controller);
-                    unit.registered.push((controller, frame.source));
-                }
-                AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                    unit.registered
-                        .retain(|(registered, _)| *registered != controller);
-                }
-                _ => {}
-            }
-        }
-        let mut changed = std::mem::take(&mut unit.changed_controls);
-        let mute_changed = changed.contains(&MUTE_CONTROL);
-        if unit.fault == Some(VoiceFault::SilentControls) {
-            changed.clear();
-        }
-        let mut notifications = Vec::new();
-        for index in changed {
-            let control = &unit.controls[usize::from(index)];
-            let mut payload = DescriptorType::CONTROL.0.to_be_bytes().to_vec();
-            payload.extend_from_slice(&index.to_be_bytes());
-            payload.extend_from_slice(&control.value_bytes(control.current));
-            for (controller, mac) in unit.registered.clone() {
-                let header = AecpHeader {
-                    message_type: AecpMessageType::AEM_RESPONSE,
-                    status: AemStatus::SUCCESS.0,
-                    target_entity_id: entity,
-                    controller_entity_id: controller,
-                    sequence_id: unit.next_unsolicited_sequence(),
-                };
-                notifications.push((mac, header, payload.clone()));
-            }
-        }
-        for (mac, header, payload) in notifications {
-            let pdu = AemPdu {
-                header,
-                unsolicited: true,
-                controller_request: false,
-                command_type: AemCommandType::SET_CONTROL,
-                payload: &payload,
-            };
-            let mut bytes = vec![0; AecpHeader::LEN + 2 + payload.len()];
-            if let Ok(length) = pdu.encode(&mut bytes) {
-                bytes.truncate(length);
-                self.emit(mac, ETHERTYPE, bytes, VOICE_TURNAROUND, None, out);
-            }
-        }
-        if mute_changed {
+        if std::mem::take(&mut unit.mute_changed) {
+            let setter = AecpHeader::decode(&frame.payload)
+                .ok()
+                .map(|(header, _)| header.controller_entity_id);
             let muted = self.voice.as_ref().is_some_and(VoiceUnit::muted);
             let detected = if muted {
                 event_type::MIC_MUTED
             } else {
                 event_type::MIC_UNMUTED
             };
-            self.raise_voice_event(now, detected, 0, out);
+            self.raise_voice_event(now, detected, 0, setter, out);
         }
     }
 
@@ -1076,16 +1009,17 @@ impl FaultyDut {
 
     /// Detects an event at `now`: numbers it one more than the latest,
     /// stamps it, and sends it to every registered controller, then again
-    /// with the same number (§4.6).
+    /// with the same number (§4.6). The status that changes with it goes to
+    /// all but `cause`, the controller whose command caused it.
     fn raise_voice_event(
         &mut self,
         now: Nanos,
         detected: u8,
         span: Nanos,
+        cause: Option<EntityId>,
         out: &mut Vec<Emission>,
     ) {
         let time = self.voice_time(now);
-        let entity = self.entity_id();
         let Some(unit) = self.voice.as_mut() else {
             return;
         };
@@ -1107,15 +1041,9 @@ impl FaultyDut {
             VOICE_TURNAROUND
         };
         let mut sends = Vec::new();
-        for (controller, mac) in unit.registered.clone() {
-            for repeat in [0, EVENT_REPEAT] {
-                let header = AecpHeader {
-                    message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
-                    status: AemStatus::SUCCESS.0,
-                    target_entity_id: entity,
-                    controller_entity_id: controller,
-                    sequence_id: unit.next_unsolicited_sequence(),
-                };
+        let message_type = AecpMessageType::VENDOR_UNIQUE_RESPONSE;
+        for repeat in [0, EVENT_REPEAT] {
+            for (mac, header) in self.notification_headers(message_type, None) {
                 sends.push((mac, header, delay + repeat));
             }
         }
@@ -1132,7 +1060,7 @@ impl FaultyDut {
                 self.emit(mac, ETHERTYPE, bytes, at, None, out);
             }
         }
-        self.notify_voice_status(out);
+        self.notify_voice_status(cause, out);
     }
 
     /// When the voice unit next has something to do.
@@ -1171,10 +1099,10 @@ impl FaultyDut {
             self.leak_capture_gate();
         }
         if local_sound {
-            self.notify_voice_status(out);
+            self.notify_voice_status(None, out);
         }
         if wake_word {
-            self.raise_voice_event(now, event_type::WAKE_WORD, WAKE_WORD_SPAN, out);
+            self.raise_voice_event(now, event_type::WAKE_WORD, WAKE_WORD_SPAN, None, out);
         }
     }
 }
@@ -1544,15 +1472,10 @@ fn narrow(format: StreamFormat) -> StreamFormat {
 
 /// The formats the capture output offers in `class`: AAF in 32-bit
 /// integers at 48 kHz and 2 channels, with a `bit_depth` of 24, and of
-/// 32 for the voice activity byte (§2.2). The fault adds 8 channels at a
-/// `bit_depth` of 24 alone.
-fn capture_formats(class: SrClass, fault: Option<VoiceFault>) -> Vec<StreamFormat> {
+/// 32 for the voice activity byte (§2.2).
+fn capture_formats(class: SrClass) -> Vec<StreamFormat> {
     let wide = aaf_format(48_000, 2, class_intervals(class));
-    let mut formats = vec![narrow(wide), wide];
-    if fault == Some(VoiceFault::NoWideCapture) {
-        formats.push(narrow(aaf_format(48_000, 8, class_intervals(class))));
-    }
-    formats
+    vec![narrow(wide), wide]
 }
 
 /// What the capture stream sends: the voice on channel 1, in bursts of
@@ -1662,7 +1585,7 @@ fn capture_payload(
         return None;
     }
     let fault = self::fault(fault);
-    let formats = capture_formats(output.sr_class(), fault);
+    let formats = capture_formats(output.sr_class());
     let format = formats.get(1).or(formats.first()).copied()?;
     Some(Box::new(CapturePayload::new(format, false, fault)))
 }
@@ -1693,7 +1616,6 @@ fn stream_output_descriptor(
     bytes[74..82].copy_from_slice(&current.0.to_be_bytes());
     bytes[82..84].copy_from_slice(&(FORMATS_OFFSET as u16).to_be_bytes());
     bytes[84..86].copy_from_slice(&(formats.len() as u16).to_be_bytes());
-    bytes[128..132].copy_from_slice(&2_000_000u32.to_be_bytes());
     for (slot, format) in formats.iter().enumerate() {
         let at = FORMATS_OFFSET + 8 * slot;
         bytes[at..at + 8].copy_from_slice(&format.0.to_be_bytes());
@@ -1714,20 +1636,14 @@ impl FaultyDut {
             && u16::from_be_bytes([index_high, index_low]) == self.pics.voice.capture_output
     }
 
-    /// The answer to READ_DESCRIPTOR, GET_STREAM_FORMAT or
-    /// SET_STREAM_FORMAT for the capture output, which offers two bit
-    /// depths; `None` for any other command.
+    /// The answer to GET_STREAM_FORMAT or SET_STREAM_FORMAT for the capture
+    /// output, which offers two bit depths; `None` for any other command.
     fn capture_aem_answer(
         &mut self,
         command_type: AemCommandType,
         payload: &[u8],
     ) -> Option<(AemStatus, Vec<u8>)> {
-        let target = if command_type == AemCommandType::READ_DESCRIPTOR {
-            payload.get(4..)?
-        } else {
-            payload
-        };
-        if !self.is_capture(target) {
+        if !self.is_capture(payload) {
             return None;
         }
         let unit = self.voice.as_ref()?;
@@ -1736,18 +1652,9 @@ impl FaultyDut {
         let index = self.pics.voice.capture_output;
         let output = self.srp.outputs.get_mut(usize::from(index))?;
         let current = output.payload.format();
-        let formats = capture_formats(output.class, fault);
+        let formats = capture_formats(output.class);
         let mut response = payload.get(..4)?.to_vec();
         match command_type {
-            AemCommandType::READ_DESCRIPTOR => {
-                response.extend_from_slice(&stream_output_descriptor(
-                    index,
-                    output.class,
-                    current,
-                    &formats,
-                ));
-                Some((AemStatus::SUCCESS, response))
-            }
             AemCommandType::GET_STREAM_FORMAT => {
                 response.extend_from_slice(&current.0.to_be_bytes());
                 Some((AemStatus::SUCCESS, response))

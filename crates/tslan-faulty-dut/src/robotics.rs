@@ -9,14 +9,14 @@
 //! grandmaster and runs on the DUT's own clock. The actuator takes the
 //! simulated time for its Working Clock, as if locked to the tester's.
 //!
-//! The module also holds the ATDECC entity model of the robotics and
-//! TSCF samples, and answers REBOOT, READ_DESCRIPTOR and the unsolicited
-//! notification commands for them.
+//! The module also holds the ATDECC descriptors of the robotics and TSCF
+//! samples, answers REBOOT for them, and tells the registered controllers
+//! of each change of the safety state.
 
-use ::atdecc::{AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, EntityId};
+use ::atdecc::{AemCommandType, DescriptorType, StreamFormat};
 use tslan_cert_engine::domain1_status::{StatusFlags, WorkingClockStatus};
 use tslan_cert_engine::gptp_pics::GptpPics;
-use tslan_cert_engine::pics::{Pics, ProfileClaim, Restart, RoboticsPics, Role, StaticStream};
+use tslan_cert_engine::pics::{Pics, Restart, RoboticsPics, Role, StaticStream};
 use tslan_cert_engine::robotics::{
     self, ControlFormat, ControlHeader, Direction, Framing, GPC_MSG_ID, Heartbeat, JointCommand,
     JointState, ROBOT_WIDE_GROUP, RoboticsFrame, RoboticsMessage, SafetyState, Tag, command,
@@ -25,6 +25,8 @@ use tslan_cert_engine::robotics::{
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, Verdict};
 
+use crate::claim;
+use crate::entity::EntityModel;
 use crate::{Fault, FaultKind, FaultyDut};
 
 /// A Robotics Profile requirement broken on purpose.
@@ -318,13 +320,6 @@ pub(crate) fn fault(fault: Option<Fault>) -> Option<RoboticsFault> {
 }
 
 /// A profile claim.
-pub(crate) fn claim(key: &str, version: &str) -> ProfileClaim {
-    ProfileClaim {
-        key: key.to_owned(),
-        version: version.to_owned(),
-    }
-}
-
 /// The streams and settings of the samples' robot: a 250 Hz cycle, an
 /// actuator in slot 1 of 3, in group 2.
 pub(crate) fn robot_settings() -> RoboticsPics {
@@ -384,10 +379,7 @@ pub(crate) fn grandmaster_gptp() -> GptpPics {
 /// Working Clock grandmaster.
 pub(crate) fn controller_pics() -> Pics {
     Pics {
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("robotics", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("robotics")],
         roles: [Role::MotionController, Role::SafetySupervisor].into(),
         restart: Restart::AtdeccReboot,
         robotics: described_robot_settings(),
@@ -400,10 +392,7 @@ pub(crate) fn controller_pics() -> Pics {
 /// A smart actuator.
 pub(crate) fn actuator_pics() -> Pics {
     Pics {
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("robotics", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("robotics")],
         roles: [Role::Actuator].into(),
         robotics: described_robot_settings(),
         working_clock: true,
@@ -434,12 +423,6 @@ pub(crate) fn tool_pics() -> Pics {
 pub(crate) fn sample_pics() -> Vec<Pics> {
     vec![controller_pics(), actuator_pics(), tool_pics()]
 }
-
-/// The entity model ID of the robotics samples.
-const ENTITY_MODEL_ID: u64 = 0x0200_5e10_0000_0002;
-
-/// How long the DUT takes to answer or notify over ATDECC.
-const NOTIFY_DELAY: Nanos = 300 * MICROSECOND;
 
 /// The time the state frames' `avtp_timestamp` adds to the observation:
 /// the stream's maximum transit time.
@@ -748,13 +731,11 @@ pub(crate) struct RoboticsNode {
     actuator: Option<Actuator>,
     boots: u32,
     rebooting_until: Option<Nanos>,
-    /// The descriptors of its entity model, by type and index.
-    model: Vec<(u16, u16, Vec<u8>)>,
-    /// The controllers registered for unsolicited notifications.
-    registered: Vec<(EntityId, MacAddress)>,
-    /// The controller and address of the last AECP command.
-    last_sender: Option<(EntityId, MacAddress)>,
-    unsolicited_sequence: u16,
+    /// What it adds to the entity model, by type and index.
+    descriptors: Vec<(u16, u16, Vec<u8>)>,
+    /// The streams it sends and receives without a reservation, by
+    /// descriptor type and index: their IDs and destinations.
+    static_streams: Vec<((DescriptorType, u16), (u64, MacAddress))>,
     /// Its MAAP claim, if it is a hot-swappable tool.
     tool: Option<MaapTool>,
 }
@@ -764,7 +745,6 @@ impl RoboticsNode {
         let robotics = pics.claims("robotics");
         let tscf = pics.claims("robotics_tscf");
         let own_fault = self::fault(fault);
-        let entity_id = EntityId::from_mac(::atdecc::MacAddress(mac.0));
         Self {
             fault: own_fault,
             local_gpc_msg_id: crate::tscf::local_gpc_msg_id(fault),
@@ -782,10 +762,8 @@ impl RoboticsNode {
             actuator: None,
             boots: 0,
             rebooting_until: None,
-            model: entity_model(pics, fault, entity_id),
-            registered: Vec::new(),
-            last_sender: None,
-            unsolicited_sequence: 0,
+            descriptors: descriptors(pics, fault),
+            static_streams: static_streams(pics),
             tool: (robotics && pics.has_role(Role::Actuator) && pics.robotics.hot_swappable)
                 .then(|| MaapTool::new(mac)),
         }
@@ -793,6 +771,13 @@ impl RoboticsNode {
 
     fn has_role(&self) -> bool {
         self.controller_role || self.supervisor_role || self.actuator_role
+    }
+
+    /// Whether its descriptors include a stream.
+    pub(crate) fn describes_streams(&self) -> bool {
+        self.descriptors.iter().any(|(kind, ..)| {
+            *kind == DescriptorType::STREAM_INPUT.0 || *kind == DescriptorType::STREAM_OUTPUT.0
+        })
     }
 
     fn has(&self, fault: RoboticsFault) -> bool {
@@ -1562,124 +1547,128 @@ impl FaultyDut {
         }
     }
 
-    /// Notes the controller and address of an AECP command, for a
-    /// registration that may follow.
-    pub(crate) fn robotics_note_sender(&mut self, controller: EntityId, source: MacAddress) {
-        self.robotics.last_sender = Some((controller, source));
-    }
-
     /// Sends an unsolicited notification of a safety state change to each
     /// registered controller: GET_CONTROL of CONTROL 0, the safety state.
     fn notify_change(&mut self, before: Option<SafetyState>, out: &mut Vec<Emission>) {
         let after = self.safety_state();
-        if before == after || self.robotics.has(RoboticsFault::NoUnsolicitedNotifications) {
+        if before == after {
             return;
         }
         let Some(state) = after else {
             return;
         };
-        let target = self.entity_id();
-        let registered = self.robotics.registered.clone();
-        for (controller, address) in registered {
-            self.robotics.unsolicited_sequence = self.robotics.unsolicited_sequence.wrapping_add(1);
-            let mut payload = vec![0; 5];
-            payload[..2].copy_from_slice(&::atdecc::DescriptorType::CONTROL.0.to_be_bytes());
-            payload[4] = state.code() as u8;
-            let notification = AemPdu {
-                header: AecpHeader {
-                    message_type: AecpMessageType::AEM_RESPONSE,
-                    status: AemStatus::SUCCESS.0,
-                    target_entity_id: target,
-                    controller_entity_id: controller,
-                    sequence_id: self.robotics.unsolicited_sequence,
-                },
-                unsolicited: true,
-                controller_request: false,
-                command_type: AemCommandType::GET_CONTROL,
-                payload: &payload,
-            };
-            let mut bytes = vec![0; AecpHeader::LEN + 2 + payload.len()];
-            if let Ok(length) = notification.encode(&mut bytes) {
-                bytes.truncate(length);
-                let frame = Frame {
-                    destination: address,
-                    source: self.mac,
-                    ethertype: crate::atdecc::ETHERTYPE,
-                    payload: bytes,
-                };
-                push(out, frame, NOTIFY_DELAY);
-            }
-        }
+        let mut payload = vec![0; 5];
+        payload[..2].copy_from_slice(&DescriptorType::CONTROL.0.to_be_bytes());
+        payload[4] = state.code() as u8;
+        self.notify(AemCommandType::GET_CONTROL, &payload, None, out);
     }
 
-    /// Whether the robotics module answers this AEM command.
+    /// Whether a fault keeps it from sending any unsolicited notification.
+    pub(crate) fn robotics_mutes_notifications(&self) -> bool {
+        self.robotics.has(RoboticsFault::NoUnsolicitedNotifications)
+    }
+
+    /// Whether the robotics module answers this AEM command: REBOOT, for a
+    /// robotics role.
     pub(crate) fn robotics_answers(&self, command_type: AemCommandType) -> bool {
-        let node = &self.robotics;
-        match command_type {
-            AemCommandType::REBOOT => node.has_role(),
-            AemCommandType::READ_DESCRIPTOR
-            | AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION
-            | AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => !node.model.is_empty(),
-            _ => false,
+        command_type == AemCommandType::REBOOT && self.robotics.has_role()
+    }
+
+    /// Restarts its robotics roles, which come back a moment after `now`.
+    pub(crate) fn restart_robotics(&mut self, now: Nanos) {
+        self.robotics.rebooting_until = Some(now + REBOOT_TIME);
+        self.robotics.boots = self.robotics.boots.wrapping_add(1);
+        self.robotics.controller = None;
+        self.robotics.supervisor = None;
+        self.robotics.actuator = None;
+        self.entity.restart();
+    }
+
+    /// Whether the robotics modules describe a part of a robot.
+    pub(crate) fn is_described_robot(&self) -> bool {
+        !self.robotics.descriptors.is_empty()
+    }
+
+    /// Adds the descriptors of its robotics and TSCF roles to `model`.
+    pub(crate) fn add_robotics_descriptors(&self, model: &mut EntityModel) {
+        for (_, _, descriptor) in &self.robotics.descriptors {
+            model.add(descriptor.clone());
         }
     }
 
-    /// Answers the AEM commands `robotics_answers` takes.
-    pub(crate) fn robotics_aem_response(
-        &mut self,
-        now: Nanos,
-        command_type: AemCommandType,
-        payload: &[u8],
-    ) -> (AemStatus, Vec<u8>) {
-        match command_type {
-            AemCommandType::REBOOT => {
-                self.robotics.rebooting_until = Some(now + REBOOT_TIME);
-                self.robotics.boots = self.robotics.boots.wrapping_add(1);
-                self.robotics.controller = None;
-                self.robotics.supervisor = None;
-                self.robotics.actuator = None;
-                self.robotics.registered.clear();
-                (AemStatus::SUCCESS, payload.to_vec())
-            }
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
-                if let Some(sender) = self.robotics.last_sender
-                    && !self.robotics.registered.contains(&sender)
-                {
-                    self.robotics.registered.push(sender);
-                }
-                (AemStatus::SUCCESS, payload.to_vec())
-            }
-            AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                if let Some(sender) = self.robotics.last_sender {
-                    self.robotics.registered.retain(|entry| *entry != sender);
-                }
-                (AemStatus::SUCCESS, payload.to_vec())
-            }
-            _ => self.robotics_read_descriptor(payload),
-        }
-    }
-
-    /// READ_DESCRIPTOR from the entity model.
-    fn robotics_read_descriptor(&self, payload: &[u8]) -> (AemStatus, Vec<u8>) {
-        let Some(request) = payload.get(..8) else {
-            return (AemStatus::BAD_ARGUMENTS, payload.to_vec());
-        };
-        let descriptor_type = u16::from_be_bytes([request[4], request[5]]);
-        let index = u16::from_be_bytes([request[6], request[7]]);
-        let found = self
-            .robotics
-            .model
+    /// The stream ID and destination of a stream it has without a
+    /// reservation.
+    pub(crate) fn static_stream(
+        &self,
+        descriptor_type: DescriptorType,
+        index: u16,
+    ) -> Option<(u64, MacAddress)> {
+        self.robotics
+            .static_streams
             .iter()
-            .find(|(kind, number, _)| *kind == descriptor_type && *number == index);
-        match found {
-            Some((_, _, descriptor)) => {
-                let mut response = request[..4].to_vec();
-                response.extend_from_slice(descriptor);
-                (AemStatus::SUCCESS, response)
-            }
-            None => (AemStatus::NO_SUCH_DESCRIPTOR, payload.to_vec()),
-        }
+            .find(|(described, _)| *described == (descriptor_type, index))
+            .map(|(_, stream)| *stream)
     }
+
+    /// The format that the robotics modules describe a stream with.
+    pub(crate) fn static_format(
+        &self,
+        descriptor_type: DescriptorType,
+        index: u16,
+    ) -> Option<StreamFormat> {
+        let stream = descriptor_type == DescriptorType::STREAM_INPUT
+            || descriptor_type == DescriptorType::STREAM_OUTPUT;
+        let (_, _, bytes) =
+            self.robotics.descriptors.iter().find(|(kind, number, _)| {
+                stream && (*kind, *number) == (descriptor_type.0, index)
+            })?;
+        let octets = bytes.get(74..82)?.try_into().ok()?;
+        Some(StreamFormat(u64::from_be_bytes(octets)))
+    }
+}
+
+/// The static streams of the robotics and TSCF roles, by descriptor.
+fn static_streams(pics: &Pics) -> Vec<((DescriptorType, u16), (u64, MacAddress))> {
+    let settings = &pics.robotics;
+    let robotics = pics.claims("robotics");
+    let tscf = pics.claims("robotics_tscf");
+    let streams = Streams::from_pics(settings);
+    let output = DescriptorType::STREAM_OUTPUT;
+    let input = DescriptorType::STREAM_INPUT;
+    let mut found = Vec::new();
+    if (robotics || tscf) && pics.has_role(Role::MotionController) {
+        let index = settings.command_stream.descriptor_index;
+        found.push(((output, index), streams.command));
+    }
+    if robotics && pics.has_role(Role::SafetySupervisor) {
+        let index = settings.heartbeat_stream.descriptor_index;
+        found.push(((output, index), streams.heartbeat));
+    }
+    if robotics && pics.has_role(Role::Actuator) {
+        found.push(((input, 0), streams.command));
+        found.push(((input, 1), streams.heartbeat));
+        found.push(((output, 0), streams.state));
+    }
+    let provisioned = |stream: &StaticStream| Some((stream.id()?, stream.destination_mac()?));
+    if tscf && pics.has_role(Role::MotionController) {
+        found.extend(
+            settings.setpoint_streams.iter().filter_map(|stream| {
+                Some(((output, stream.descriptor_index), provisioned(stream)?))
+            }),
+        );
+    }
+    if tscf && pics.has_role(Role::SensorTalker) {
+        let sensors = settings
+            .sensor_streams
+            .iter()
+            .chain(&settings.event_streams);
+        found.extend(
+            (0u16..)
+                .zip(sensors)
+                .filter_map(|(index, stream)| Some(((output, index), provisioned(stream)?))),
+        );
+    }
+    found
 }
 
 /// Writes a name into a 64-octet string field.
@@ -1717,7 +1706,6 @@ pub(crate) fn stream_descriptor(
     out[74..82].copy_from_slice(&format.to_be_bytes());
     out[82..84].copy_from_slice(&138u16.to_be_bytes());
     out[84..86].copy_from_slice(&1u16.to_be_bytes());
-    out[128..132].copy_from_slice(&2_000_000u32.to_be_bytes());
     out[132..134].copy_from_slice(&146u16.to_be_bytes());
     out.extend_from_slice(&format.to_be_bytes());
     out
@@ -1737,41 +1725,6 @@ pub(crate) fn stream_port_descriptor(
     out[14..16].copy_from_slice(&clusters.0.to_be_bytes());
     out[16..18].copy_from_slice(&maps.1.to_be_bytes());
     out[18..20].copy_from_slice(&maps.0.to_be_bytes());
-    out
-}
-
-/// The ENTITY descriptor.
-fn entity_descriptor(entity_id: EntityId, name: &str, sources: u16, sinks: u16) -> Vec<u8> {
-    let mut out = vec![0; 312];
-    out[..2].copy_from_slice(&::atdecc::DescriptorType::ENTITY.0.to_be_bytes());
-    out[4..12].copy_from_slice(&entity_id.0.to_be_bytes());
-    out[12..20].copy_from_slice(&ENTITY_MODEL_ID.to_be_bytes());
-    // AEM_SUPPORTED, GPTP_SUPPORTED and AEM_INTERFACE_INDEX_VALID.
-    out[20..24].copy_from_slice(&0x0004_0408u32.to_be_bytes());
-    out[24..26].copy_from_slice(&sources.to_be_bytes());
-    out[28..30].copy_from_slice(&sinks.to_be_bytes());
-    write_name(&mut out[48..112], name);
-    write_name(&mut out[116..180], "1.0.0");
-    out[308..310].copy_from_slice(&1u16.to_be_bytes());
-    out
-}
-
-/// The CONFIGURATION descriptor, counting the model's other descriptors.
-fn configuration_descriptor(descriptors: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
-    let mut counts: Vec<(u16, u16)> = Vec::new();
-    for (descriptor_type, _, _) in descriptors {
-        match counts.iter_mut().find(|(kind, _)| kind == descriptor_type) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((*descriptor_type, 1)),
-        }
-    }
-    let mut out = descriptor_header(::atdecc::DescriptorType::CONFIGURATION.0, 0, "robot", 74);
-    out[70..72].copy_from_slice(&(counts.len() as u16).to_be_bytes());
-    out[72..74].copy_from_slice(&74u16.to_be_bytes());
-    for (descriptor_type, count) in counts {
-        out.extend_from_slice(&descriptor_type.to_be_bytes());
-        out.extend_from_slice(&count.to_be_bytes());
-    }
     out
 }
 
@@ -1795,15 +1748,9 @@ fn control_descriptor(index: u16, name: &str) -> Vec<u8> {
     out
 }
 
-/// The DUT's entity model, if its PICS claims the Robotics Profile or the
-/// Robotics TSCF Streams Profile: the descriptors after ENTITY and
-/// CONFIGURATION come from each role.
-fn entity_model(
-    pics: &Pics,
-    fault: Option<Fault>,
-    entity_id: EntityId,
-) -> Vec<(u16, u16, Vec<u8>)> {
-    use ::atdecc::DescriptorType;
+/// The descriptors of each role that a PICS claims in the Robotics Profile
+/// or the Robotics TSCF Streams Profile.
+fn descriptors(pics: &Pics, fault: Option<Fault>) -> Vec<(u16, u16, Vec<u8>)> {
     let robotics = pics.claims("robotics");
     let mut descriptors: Vec<(u16, u16, Vec<u8>)> = Vec::new();
     let gpc = tslan_cert_engine::tscf::TscfFormat::single(robotics::ACF_GPC);
@@ -1848,29 +1795,5 @@ fn entity_model(
         }
     }
     descriptors.extend(crate::tscf::descriptors(pics, fault));
-    if descriptors.is_empty() {
-        return descriptors;
-    }
-    let count = |descriptor_type: DescriptorType| {
-        descriptors
-            .iter()
-            .filter(|(kind, _, _)| *kind == descriptor_type.0)
-            .count() as u16
-    };
-    let sources = count(DescriptorType::STREAM_OUTPUT);
-    let sinks = count(DescriptorType::STREAM_INPUT);
-    let mut model = vec![
-        (
-            DescriptorType::ENTITY.0,
-            0,
-            entity_descriptor(entity_id, "tslan robot part", sources, sinks),
-        ),
-        (
-            DescriptorType::CONFIGURATION.0,
-            0,
-            configuration_descriptor(&descriptors),
-        ),
-    ];
-    model.extend(descriptors);
-    model
+    descriptors
 }

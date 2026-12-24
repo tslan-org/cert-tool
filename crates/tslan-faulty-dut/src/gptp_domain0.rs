@@ -55,6 +55,8 @@ pub(crate) struct Domain0 {
     announce_receipt_timeout: u8,
     sync_receipt_timeout: u8,
     heard: Option<Heard>,
+    /// The path trace of that Announce.
+    heard_path: Vec<u64>,
     sync_expires: Option<Nanos>,
     was_capable: bool,
     /// Until when it only listens, after its port became asCapable, so the
@@ -103,6 +105,7 @@ impl Domain0 {
                 _ => 3,
             },
             heard: None,
+            heard_path: Vec::new(),
             sync_expires: None,
             was_capable: false,
             listening_until: None,
@@ -293,6 +296,22 @@ impl FaultyDut {
         }
     }
 
+    /// Its current grandmaster's clock identity, if it has one.
+    pub(crate) fn grandmaster(&self) -> Option<u64> {
+        self.domain0.grandmaster
+    }
+
+    /// The clock identities that time comes to it through, from its
+    /// grandmaster's to its own.
+    pub(crate) fn time_path(&self) -> Vec<u64> {
+        let mut path = match self.domain0.heard {
+            Some(_) if !self.domain0.leading => self.domain0.heard_path.clone(),
+            _ => Vec::new(),
+        };
+        path.push(self.gptp.own.clock.0);
+        path
+    }
+
     /// Since when the grandmaster has been another, if it changed.
     pub(crate) fn grandmaster_changed(&self) -> Option<Nanos> {
         self.domain0.grandmaster_changed
@@ -421,6 +440,10 @@ impl FaultyDut {
                 }
                 let lasts = interval(message.header.log_interval)
                     * Nanos::from(self.domain0.announce_receipt_timeout);
+                self.domain0.heard_path = message
+                    .path_trace()
+                    .map(|path| path.iter().map(|clock| clock.0).collect())
+                    .unwrap_or_else(|| vec![announce.grandmaster.0]);
                 self.domain0.heard = Some(Heard {
                     rank: rank_of(&announce),
                     source: message.header.source,

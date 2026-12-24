@@ -180,6 +180,8 @@ pub struct StreamInput {
     pub destination: Option<MacAddress>,
     /// The stream's VLAN, once the talker registers it.
     pub vlan: Option<u16>,
+    /// STOP_STREAMING stopped it: it leaves its stream's frames alone.
+    pub stopped: bool,
     /// It is receiving its stream: media locked.
     pub locked: bool,
     /// What it has counted.
@@ -254,6 +256,7 @@ pub(crate) fn inputs(pics: &Pics) -> Vec<StreamInput> {
             binding: None,
             destination: None,
             vlan: None,
+            stopped: false,
             locked: false,
             counters: InputCounters::default(),
             played: VecDeque::new(),

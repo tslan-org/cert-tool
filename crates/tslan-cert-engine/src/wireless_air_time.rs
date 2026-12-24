@@ -1082,27 +1082,30 @@ fn describe(parameters: &FtmParameters) -> String {
     )
 }
 
-/// WL-04.2: the station's initial FTM Requests ask for one burst of three
-/// frames (two on a retry) as soon as possible, sized for log -5, or for
-/// its own interval once the access point refused the log -5 sizing.
-pub fn burst_parameters(air: &Air) -> Outcome {
-    let (Some(station), Some(bssid)) = (air.station, air.bssid) else {
-        return unknown_dut();
+/// The burst sizes a station may ask for, and which its requests did.
+struct BurstSizes<'a> {
+    own_log: i8,
+    recommended: (u8, u8),
+    own: (u8, u8),
+    asked: usize,
+    good: Vec<&'a Asked<'a>>,
+    /// Sized for its own interval, the log -5 ones never refused before.
+    unasked: Vec<&'a Asked<'a>>,
+    interim: Vec<&'a Asked<'a>>,
+    refused: bool,
+}
+
+fn burst_sizes<'a>(asked: &'a [Asked<'a>], own_log: i8) -> BurstSizes<'a> {
+    let mut sizes = BurstSizes {
+        own_log,
+        recommended: burst_shape(&FtmParameters::for_sync(RECOMMENDED_LOG, 3)),
+        own: burst_shape(&FtmParameters::for_sync(own_log, 3)),
+        asked: asked.len(),
+        good: Vec::new(),
+        unasked: Vec::new(),
+        interim: Vec::new(),
+        refused: false,
     };
-    let own_log = air.pics.wireless.log_sync_interval.unwrap_or(-3);
-    let recommended = burst_shape(&FtmParameters::for_sync(RECOMMENDED_LOG, 3));
-    let own = burst_shape(&FtmParameters::for_sync(own_log, 3));
-    let asked = initial_requests(air, station, bssid);
-    if asked.is_empty() {
-        return Outcome::inconclusive(
-            format!("the station sent no initial FTM Request to {bssid}"),
-            Vec::new(),
-        );
-    }
-    let mut unjustified = Vec::new();
-    let mut interim = Vec::new();
-    let mut good = Vec::new();
-    let mut recommended_refused = false;
     for (index, request) in asked.iter().enumerate() {
         let parameters = &request.parameters;
         let after_refusal = index > 0
@@ -1113,70 +1116,127 @@ pub fn burst_parameters(air: &Air) -> Outcome {
             parameters.ftms_per_burst == 3 || (parameters.ftms_per_burst == 2 && after_refusal);
         let shape_right = frames_right && parameters.bursts_exponent == 0 && parameters.asap;
         let shape = burst_shape(parameters);
-        if !shape_right || (shape != recommended && shape != own) {
-            interim.push(request);
-        } else if shape == recommended || own_log <= RECOMMENDED_LOG || recommended_refused {
-            good.push(request);
+        if !shape_right || (shape != sizes.recommended && shape != sizes.own) {
+            sizes.interim.push(request);
+        } else if shape == sizes.recommended || own_log <= RECOMMENDED_LOG || sizes.refused {
+            sizes.good.push(request);
         } else {
-            unjustified.push(request);
+            sizes.unasked.push(request);
         }
-        if shape == recommended
+        if shape == sizes.recommended
             && request
                 .answer
                 .is_some_and(|answer| answer.status == STATUS_INCAPABLE)
         {
-            recommended_refused = true;
+            sizes.refused = true;
         }
     }
-    let collect = |requests: &[&Asked]| {
-        let mut evidence = Vec::new();
-        for request in requests {
-            push_evidence(
-                &mut evidence,
-                seen(request.frame, describe(&request.parameters)),
-            );
-        }
-        evidence
-    };
-    let requests_named = plural(asked.len(), "initial FTM Request", "initial FTM Requests");
-    if !unjustified.is_empty() {
-        return warn(
-            format!(
-                "{} of {requests_named} ask for the Burst Duration and Min Delta FTM of the \
-                 station's own log {own_log} ({}, {}) though the access point never refused \
-                 those of log -5 ({}, {}), which the profile recommends",
-                unjustified.len(),
-                own.0,
-                own.1,
-                recommended.0,
-                recommended.1
-            ),
-            collect(&unjustified),
+    sizes
+}
+
+fn requests_seen(requests: &[&Asked<'_>]) -> Vec<Evidence> {
+    let mut evidence = Vec::new();
+    for request in requests {
+        push_evidence(
+            &mut evidence,
+            seen(request.frame, describe(&request.parameters)),
         );
     }
-    if !interim.is_empty() {
+    evidence
+}
+
+/// The initial FTM Requests of the station under test, if it sent any.
+fn station_bursts<'a>(air: &'a Air<'a>) -> Result<Vec<Asked<'a>>, Outcome> {
+    let (Some(station), Some(bssid)) = (air.station, air.bssid) else {
+        return Err(unknown_dut());
+    };
+    let asked = initial_requests(air, station, bssid);
+    if asked.is_empty() {
+        return Err(Outcome::inconclusive(
+            format!("the station sent no initial FTM Request to {bssid}"),
+            Vec::new(),
+        ));
+    }
+    Ok(asked)
+}
+
+/// WL-04.2: the station's initial FTM Requests ask for one burst of three
+/// frames (two on a retry) as soon as possible, sized for log -5 or for
+/// its own interval.
+pub fn burst_parameters(air: &Air) -> Outcome {
+    let asked = match station_bursts(air) {
+        Ok(asked) => asked,
+        Err(outcome) => return outcome,
+    };
+    let sizes = burst_sizes(&asked, air.pics.wireless.log_sync_interval.unwrap_or(-3));
+    let requests_named = plural(sizes.asked, "initial FTM Request", "initial FTM Requests");
+    if !sizes.interim.is_empty() {
         return Outcome::inconclusive(
             format!(
                 "{} of {requests_named} ask for other burst parameters: interim parameters \
                  conform only with asCapable FALSE and the grant reported, which WL-04.1 reads \
                  over ATDECC",
-                interim.len()
+                sizes.interim.len()
             ),
-            collect(&interim),
+            requests_seen(&sizes.interim),
         );
     }
-    let refusal_note = if recommended_refused {
-        format!(", or for log {own_log} once the access point refused that")
-    } else {
-        String::new()
-    };
+    let mut conforming = sizes.good;
+    conforming.extend(sizes.unasked);
     Outcome::pass(
         format!(
             "all {requests_named} ask for one burst of 3 frames (2 on a retry) as soon as \
-             possible, sized for log -5 ({}, {}){refusal_note}",
-            recommended.0, recommended.1
+             possible, sized for log -5 ({}, {}) or for log {} ({}, {})",
+            sizes.recommended.0, sizes.recommended.1, sizes.own_log, sizes.own.0, sizes.own.1
         ),
-        collect(&good),
+        requests_seen(&conforming),
+    )
+}
+
+/// WL-56.1: the station asks for the log -5 sizing, and for its own only
+/// once the access point refused that.
+pub fn log_minus_5_bursts(air: &Air) -> Outcome {
+    let asked = match station_bursts(air) {
+        Ok(asked) => asked,
+        Err(outcome) => return outcome,
+    };
+    let sizes = burst_sizes(&asked, air.pics.wireless.log_sync_interval.unwrap_or(-3));
+    let requests_named = plural(sizes.asked, "initial FTM Request", "initial FTM Requests");
+    if !sizes.unasked.is_empty() {
+        return warn(
+            format!(
+                "{} of {requests_named} ask for the Burst Duration and Min Delta FTM of the \
+                 station's own log {} ({}, {}) though the access point never refused those of \
+                 log -5 ({}, {}), which the profile recommends",
+                sizes.unasked.len(),
+                sizes.own_log,
+                sizes.own.0,
+                sizes.own.1,
+                sizes.recommended.0,
+                sizes.recommended.1
+            ),
+            requests_seen(&sizes.unasked),
+        );
+    }
+    if sizes.good.is_empty() {
+        return Outcome::inconclusive(
+            format!("{requests_named} ask for interim burst parameters only"),
+            requests_seen(&sizes.interim),
+        );
+    }
+    Outcome::pass(
+        format!(
+            "{} of {requests_named} ask for the sizing of log -5 ({}, {}){}",
+            sizes.good.len(),
+            sizes.recommended.0,
+            sizes.recommended.1,
+            if sizes.refused {
+                format!(", or for log {} once that was refused", sizes.own_log)
+            } else {
+                String::new()
+            }
+        ),
+        requests_seen(&sizes.good),
     )
 }
 
@@ -2213,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn own_interval_parameters_need_a_refusal() {
+    fn own_interval_parameters_before_a_refusal_warn() {
         let pics = station(WirelessMode::ModeAFtm);
         let ok = granted(STATUS_SUCCESSFUL, 0);
         let incapable = granted(STATUS_INCAPABLE, 0);
@@ -2226,8 +2286,12 @@ mod tests {
         ]);
         let (verdict, summary) = after_refusal.verdict(&pics, "WL-04.2");
         assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let (verdict, summary) = after_refusal.verdict(&pics, "WL-56.1");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
         let unasked = station_requests(&[(0, own, ok), (ms(125), own, ok)]);
-        let (verdict, _) = unasked.verdict(&pics, "WL-04.2");
+        let (verdict, summary) = unasked.verdict(&pics, "WL-04.2");
+        assert_eq!(verdict, Verdict::Pass, "{summary}");
+        let (verdict, _) = unasked.verdict(&pics, "WL-56.1");
         assert_eq!(verdict, Verdict::Warn);
         let mut larger = FtmParameters::for_sync(-3, 8);
         larger.min_delta = 20;

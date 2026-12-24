@@ -5,7 +5,6 @@
 
 use ::atdecc::DescriptorType;
 use tslan_cert_engine::lite::tagged_frame;
-use tslan_cert_engine::srp_atdecc;
 
 use super::modes::{ask_vlan, no_operator};
 use super::*;
@@ -417,8 +416,9 @@ fn aaf_frame(
 
 /// Frames the DUT's stream input 0 has received, when it reports them.
 fn frames_received(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Option<u32> {
-    let counters =
-        srp_atdecc::counters(atdecc, harness, 0, DescriptorType::STREAM_INPUT, 0).ok()?;
+    let counters = atdecc
+        .counters(harness, 0, DescriptorType::STREAM_INPUT, 0)
+        .ok()?;
     counters.stream_input()?.frames_rx
 }
 

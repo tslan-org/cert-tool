@@ -836,6 +836,11 @@ impl FaultyDut {
         }
     }
 
+    /// Whether it answers the Working Clock status query.
+    pub(crate) fn answers_working_clock_status(&self) -> bool {
+        self.domain1.running || self.domain1.fault == Some(Domain1Fault::StatusWithoutWorkingClock)
+    }
+
     /// Answers the Working Clock status query.
     pub(crate) fn handle_domain1_status(
         &mut self,
@@ -851,14 +856,13 @@ impl FaultyDut {
         };
         let status = self.working_clock_status(now);
         let fault = self.domain1.fault;
-        let response =
-            if !self.domain1.running && fault != Some(Domain1Fault::StatusWithoutWorkingClock) {
-                encode_response(&pdu, Err(NOT_IMPLEMENTED))
-            } else if interface == 0 || fault == Some(Domain1Fault::StatusForAnyInterface) {
-                encode_response(&pdu, Ok(&status))
-            } else {
-                encode_response(&pdu, Err(NO_SUCH_DESCRIPTOR))
-            };
+        let response = if !self.answers_working_clock_status() {
+            encode_response(&pdu, Err(NOT_IMPLEMENTED))
+        } else if interface == 0 || fault == Some(Domain1Fault::StatusForAnyInterface) {
+            encode_response(&pdu, Ok(&status))
+        } else {
+            encode_response(&pdu, Err(NO_SUCH_DESCRIPTOR))
+        };
         self.emit(
             frame.source,
             crate::atdecc::ETHERTYPE,

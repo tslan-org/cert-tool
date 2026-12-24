@@ -921,6 +921,7 @@ impl FaultyDut {
         self.srp.restart_at = None;
         self.srp.restarting_until = Some(now + RESTART_TIME);
         self.srp.restarts = self.srp.restarts.wrapping_add(1);
+        self.entity.restart();
         for output in &mut self.srp.outputs {
             output.streaming = false;
         }

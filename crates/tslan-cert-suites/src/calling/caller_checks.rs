@@ -6,7 +6,6 @@ use super::*;
 
 use tslan_cert_engine::calling::{CALLEE_ENTITY, EntityPolicy, NOT_SUPPORTED, TESTER_NAME, reason};
 use tslan_cert_engine::calling_streams::add_call_streams_in;
-use tslan_cert_engine::media::stream_format;
 
 /// How long the tester waits for the DUT to probe its call entity.
 const PROBE_WAIT: Nanos = 3 * SECOND;
@@ -329,7 +328,7 @@ impl Callee {
         atdecc: &mut Atdecc,
         output: u16,
     ) -> Result<StreamFormat, Stop> {
-        match stream_format(atdecc, harness, 0, DescriptorType::STREAM_OUTPUT, output) {
+        match atdecc.stream_format(harness, 0, DescriptorType::STREAM_OUTPUT, output) {
             Ok(format) => Ok(format),
             Err(AtdeccError::Harness(error)) => Err(Stop::Harness(error)),
             Err(error) => Err(self.inconclusive(format!(

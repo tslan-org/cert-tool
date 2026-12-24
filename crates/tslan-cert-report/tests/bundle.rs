@@ -340,7 +340,7 @@ fn a_requirement_with_no_test_fails_coverage() {
     assert_only_failed(&verification, &["coverage"]);
     assert!(
         detail(&verification, "coverage").contains(&format!(
-            "avb_core 0.9-draft: {without} of its {} requirements have no test",
+            "avb_core 1.0-draft: {without} of its {} requirements have no test",
             core.requirements.len()
         )),
         "{}",

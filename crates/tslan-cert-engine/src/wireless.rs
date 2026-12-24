@@ -1,26 +1,25 @@
 //! The tester's side of AVB Wireless's status query (AVB Wireless Profile
 //! §5): GET_WIRELESS_STATUS and SET_WIRELESS_CONFIG, which are AECP vendor
-//! unique commands under the AVB Lite MA-S, and the AEM commands a test
-//! of a wireless interface needs besides: GET_AVB_INFO of any
-//! AVB_INTERFACE, and registering for unsolicited notifications.
+//! unique commands under the AVB Lite MA-S.
 //!
 //! [`Atdecc`] finds the DUT's entity and sends the AEM commands. As there,
 //! every other frame received while waiting for an answer is given back
 //! to the harness.
 
 use atdecc::acmp::{AcmpFlags, AcmpMessageType, AcmpStatus, Acmpdu};
-use atdecc::aem::{self, Addressing};
 use atdecc::wireless::{
     WIRELESS_PROTOCOL_ID, WirelessCommandType, WirelessMessage, encode_get_wireless_status,
     encode_set_wireless_config,
 };
 use atdecc::{
-    AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, EncodeError,
-    EntityCapabilities, EntityId, MacAddress as AtdeccMac, StreamId, VendorUniquePdu,
+    Adpdu, AecpHeader, AecpMessageType, EncodeError, EntityId, MacAddress as AtdeccMac, StreamId,
+    VendorUniquePdu,
 };
 
-use crate::atdecc::{ADP_DESTINATION, Atdecc, AtdeccError, AvbInfo, ETHERTYPE, Entity};
-use crate::{Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, PortIndex, Received};
+use crate::atdecc::{
+    ADP_DESTINATION, Atdecc, AtdeccError, ETHERTYPE, Entity, advertised, receive_matching,
+};
+use crate::{Frame, Harness, MILLISECOND, MacAddress, Nanos, PortIndex, Received};
 
 pub use atdecc::AemStatus;
 pub use atdecc::wireless::{
@@ -80,40 +79,6 @@ pub struct Search {
     pub found: Option<(u16, StatusReply)>,
     /// Each interface asked, and its answer's status.
     pub asked: Vec<(u16, AemStatus)>,
-}
-
-/// An AEM status's name, for messages.
-pub fn status_name(status: AemStatus) -> String {
-    status
-        .name()
-        .map_or_else(|| format!("status {}", status.0), str::to_owned)
-}
-
-/// Receives until `deadline`, until `matches` takes a frame from `port`,
-/// giving every other frame back to the harness when done.
-fn receive_matching<T>(
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    deadline: Nanos,
-    matches: &mut dyn FnMut(&Received) -> Option<T>,
-) -> Result<Option<T>, HarnessError> {
-    let mut others = Vec::new();
-    let found = loop {
-        match harness.receive(deadline) {
-            Ok(Some((from, received))) => {
-                if from == port
-                    && let Some(value) = matches(&received)
-                {
-                    break Ok(Some(value));
-                }
-                others.push((from, received));
-            }
-            Ok(None) => break Ok(None),
-            Err(error) => break Err(error),
-        }
-    };
-    harness.give_back(others);
-    found
 }
 
 /// A status query response, as [`wireless_response`] reads it.
@@ -184,77 +149,6 @@ pub fn wait_unsolicited(
         unsolicited_status(received, entity, controller).map(|status| (received.time, status))
     })?;
     Ok(found)
-}
-
-/// GET_AVB_INFO of any AVB_INTERFACE of the DUT's entity on `port`.
-pub fn avb_info_of(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    interface: u16,
-) -> Result<AvbInfo, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_AVB_INFO",
-        AemCommandType::GET_AVB_INFO,
-        &|addressing, out| aem::encode_get_avb_info(addressing, interface, out),
-    )?;
-    AvbInfo::decode(&payload).map_err(|_| AtdeccError::Malformed("GET_AVB_INFO"))
-}
-
-/// Registers the tester's controller for the DUT's unsolicited
-/// notifications.
-pub fn register_unsolicited(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<(), AtdeccError> {
-    atdecc
-        .command(
-            harness,
-            port,
-            "REGISTER_UNSOLICITED_NOTIFICATION",
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION,
-            &|addressing, out| aem::encode_register_unsolicited(addressing, out),
-        )
-        .map(|_| ())
-}
-
-/// Encodes DEREGISTER_UNSOLICITED_NOTIFICATION.
-fn encode_deregister(addressing: Addressing, out: &mut [u8]) -> Result<usize, EncodeError> {
-    AemPdu {
-        header: AecpHeader {
-            message_type: AecpMessageType::AEM_COMMAND,
-            status: AemStatus::SUCCESS.0,
-            target_entity_id: addressing.target,
-            controller_entity_id: addressing.controller,
-            sequence_id: addressing.sequence_id,
-        },
-        unsolicited: false,
-        controller_request: false,
-        command_type: AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION,
-        payload: &[],
-    }
-    .encode(out)
-}
-
-/// Takes the tester's controller off the DUT's list for unsolicited
-/// notifications.
-pub fn deregister_unsolicited(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<(), AtdeccError> {
-    atdecc
-        .command(
-            harness,
-            port,
-            "DEREGISTER_UNSOLICITED_NOTIFICATION",
-            AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION,
-            &encode_deregister,
-        )
-        .map(|_| ())
 }
 
 /// Writes a status query command, given its target, controller and
@@ -498,30 +392,6 @@ pub fn parse_entity_id(text: &str) -> Option<EntityId> {
     u64::from_str_radix(&digits, 16).ok().map(EntityId)
 }
 
-/// The entity `id` advertises, if a frame is its ENTITY_AVAILABLE.
-fn advertised_by(received: &Received, id: EntityId) -> Option<Entity> {
-    if received.frame.ethertype != ETHERTYPE {
-        return None;
-    }
-    let adpdu = Adpdu::decode(&received.frame.payload).ok()?;
-    if adpdu.message_type != AdpMessageType::ENTITY_AVAILABLE || adpdu.entity_id != id {
-        return None;
-    }
-    let interface = if adpdu
-        .entity_capabilities
-        .contains(EntityCapabilities::AEM_INTERFACE_INDEX_VALID)
-    {
-        adpdu.interface_index
-    } else {
-        0
-    };
-    Some(Entity {
-        id,
-        mac: received.frame.source,
-        interface,
-    })
-}
-
 /// The DUT's entity on `port`. Where several entities answer there, as
 /// when the stations' ADP crosses an access point, it is the one the
 /// PICS names in `named` (`device.entity_id`), asked for by its ID.
@@ -553,62 +423,11 @@ pub fn dut_entity(
     )?;
     let deadline = harness.now() + NAMED_DISCOVER_WAIT;
     let entity = receive_matching(harness, port, deadline, &mut |received| {
-        advertised_by(received, id)
+        advertised(received).filter(|entity| entity.id == id)
     })?
     .ok_or(AtdeccError::NoEntity)?;
     atdecc.assume_entity(port, entity);
     Ok(entity)
-}
-
-/// Sends LOCK_ENTITY, or with `unlock` its undoing, to `entity` on `port`
-/// as the controller `controller`, another than the tester's own, and
-/// gives back the status of its answer, if one came.
-pub fn lock_entity_as(
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    entity: Entity,
-    controller: EntityId,
-    unlock: bool,
-    sequence: u16,
-) -> Result<Option<AemStatus>, HarnessError> {
-    let addressing = Addressing {
-        target: entity.id,
-        controller,
-        sequence_id: sequence,
-    };
-    let mut payload = [0; 64];
-    let Ok(length) = aem::encode_lock_entity(addressing, unlock, &mut payload) else {
-        return Ok(None);
-    };
-    let source = harness.mac(port);
-    for _ in 0..COMMAND_TRIES {
-        harness.send(
-            port,
-            &Frame {
-                destination: entity.mac,
-                source,
-                ethertype: ETHERTYPE,
-                payload: payload[..length].to_vec(),
-            },
-        )?;
-        let deadline = harness.now() + COMMAND_WAIT;
-        let answer = receive_matching(harness, port, deadline, &mut |received| {
-            if received.frame.ethertype != ETHERTYPE {
-                return None;
-            }
-            let pdu = AemPdu::decode(&received.frame.payload).ok()?;
-            let ours = pdu.header.message_type == AecpMessageType::AEM_RESPONSE
-                && pdu.header.target_entity_id == entity.id
-                && pdu.header.controller_entity_id == controller
-                && pdu.header.sequence_id == sequence
-                && pdu.command_type == AemCommandType::LOCK_ENTITY;
-            ours.then_some(AemStatus(pdu.header.status))
-        })?;
-        if answer.is_some() {
-            return Ok(answer);
-        }
-    }
-    Ok(None)
 }
 
 /// A GET_WIRELESS_STATUS response, solicited or not, in an AECPDU's
@@ -786,8 +605,11 @@ pub fn unbind_listener(
 
 #[cfg(test)]
 mod tests {
+    use atdecc::{AdpMessageType, EntityCapabilities};
+
     use super::*;
     use crate::MICROSECOND;
+    use crate::atdecc::status_name;
     use crate::sim::{Emission, SimConfig, SimDevice, SimHarness};
 
     const DEVICE: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x77]);

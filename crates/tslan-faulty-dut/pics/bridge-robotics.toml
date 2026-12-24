@@ -4,7 +4,7 @@
 # Clock on (the time comes in on port 1 and goes out on 2 and 3), and
 # port 0, which faces outside the robot.
 profiles = [
-    { key = "avb_core", version = "0.9-draft" },
+    { key = "avb_core", version = "1.0-draft" },
     { key = "robotics", version = "1.0-draft" },
     { key = "robotics_tscf", version = "1.0-draft" },
 ]

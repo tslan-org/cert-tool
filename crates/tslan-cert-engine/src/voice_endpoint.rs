@@ -2,11 +2,11 @@
 //! Assistant Profile, §4).
 //!
 //! [`EndpointPeer`] advertises itself in ADP with VENDOR_UNIQUE_SUPPORTED,
-//! answers ENTITY_DISCOVER, the four commands of the voice protocol and
-//! REGISTER_UNSOLICITED_NOTIFICATION, answers every other AEM command
-//! NOT_IMPLEMENTED, and logs every AECP command addressed to it, with its
-//! time and sender, for the tests to judge. A test can have it detect a
-//! voice event, which it sends to its registered controllers.
+//! answers ENTITY_DISCOVER and the four commands of the voice protocol, has
+//! a [`ModelResponder`] with no descriptors answer AEM commands, and logs
+//! every AECP command addressed to it, with its time and sender, for the
+//! tests to judge. A test can have it detect a voice event, which it sends
+//! to its registered controllers.
 
 use atdecc::{
     AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
@@ -14,6 +14,8 @@ use atdecc::{
 };
 
 use crate::atdecc::{ADP_DESTINATION, ETHERTYPE};
+use crate::entity_model::EntityModel;
+use crate::model_responder::ModelResponder;
 use crate::peer::Control;
 use crate::voice::{
     Capabilities, ChannelEntry, Event, PROTOCOL_ID, State, Status, VoiceCommand, VoiceMessage,
@@ -75,12 +77,14 @@ pub struct EndpointPeer {
     pub status: Status,
     /// Every AECP command addressed to it, in order.
     pub log: Vec<ReceivedCommand>,
-    /// The controllers registered for its unsolicited notifications.
-    pub registered: Vec<EntityId>,
+    /// It answers the AEM commands, and keeps the controllers registered
+    /// for its unsolicited notifications.
+    pub responder: ModelResponder,
     /// The latest event it sent, which VOICE_EVENT returns.
     pub latest_event: Event,
-    /// Each registered controller and the MAC address it registered from.
-    registered_from: Vec<(EntityId, MacAddress)>,
+    /// The controllers sent its events with no registration, each with
+    /// its MAC address.
+    also_told: Vec<(EntityId, MacAddress)>,
     /// The sequence ID of its next unsolicited response.
     unsolicited_sequence: u16,
     next_advertisement: Option<Nanos>,
@@ -120,9 +124,9 @@ impl EndpointPeer {
                 ..Status::default()
             },
             log: Vec::new(),
-            registered: Vec::new(),
+            responder: ModelResponder::new(entity, EntityModel::default()),
             latest_event: Event::default(),
-            registered_from: Vec::new(),
+            also_told: Vec::new(),
             unsolicited_sequence: 0x3c00,
             next_advertisement: None,
             available_index: 0,
@@ -258,44 +262,12 @@ impl EndpointPeer {
                 let Ok(command) = AemPdu::decode(payload) else {
                     return Ok(None);
                 };
-                let controller = header.controller_entity_id;
-                let status = match command.command_type {
-                    AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
-                        if !self.registered.contains(&controller) {
-                            self.registered.push(controller);
-                        }
-                        self.registered_from
-                            .retain(|(registered, _)| *registered != controller);
-                        self.registered_from
-                            .push((controller, received.frame.source));
-                        AemStatus::SUCCESS
-                    }
-                    AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                        self.registered
-                            .retain(|registered| *registered != controller);
-                        self.registered_from
-                            .retain(|(registered, _)| *registered != controller);
-                        AemStatus::SUCCESS
-                    }
-                    _ => AemStatus::NOT_IMPLEMENTED,
-                };
-                let response = AemPdu {
-                    header: AecpHeader {
-                        message_type: AecpMessageType::AEM_RESPONSE,
-                        status: status.0,
-                        ..header
-                    },
-                    unsolicited: false,
-                    controller_request: false,
-                    command_type: command.command_type,
-                    payload: command.payload,
-                };
-                let mut bytes = vec![0; AecpHeader::LEN + 2 + command.payload.len()];
-                let bytes = match response.encode(&mut bytes) {
-                    Ok(length) => bytes[..length].to_vec(),
-                    Err(_) => Vec::new(),
-                };
-                (CommandKind::Aem(command.command_type), bytes)
+                if command.command_type == AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION {
+                    self.also_told
+                        .retain(|(told, _)| *told != header.controller_entity_id);
+                }
+                let reply = self.responder.answer(received).unwrap_or_default();
+                (CommandKind::Aem(command.command_type), reply)
             }
             other => (CommandKind::Other(other), Vec::new()),
         };
@@ -383,12 +355,8 @@ impl EndpointPeer {
     /// Sends its events to `controller` at `destination` too, as though
     /// that controller had registered for its notifications.
     pub fn send_events_to(&mut self, controller: EntityId, destination: MacAddress) {
-        if !self
-            .registered_from
-            .iter()
-            .any(|(registered, _)| *registered == controller)
-        {
-            self.registered_from.push((controller, destination));
+        if !self.also_told.iter().any(|(told, _)| *told == controller) {
+            self.also_told.push((controller, destination));
         }
     }
 
@@ -396,7 +364,16 @@ impl EndpointPeer {
     /// registered controller, as §4.6 lets an endpoint.
     pub fn repeat_event(&mut self, harness: &mut dyn Harness) -> Result<(), HarnessError> {
         let data = self.latest_event.encode();
-        for (controller, destination) in self.registered_from.clone() {
+        let mut receivers = self.responder.registered().to_vec();
+        for told in &self.also_told {
+            if !receivers
+                .iter()
+                .any(|(controller, _)| *controller == told.0)
+            {
+                receivers.push(*told);
+            }
+        }
+        for (controller, destination) in receivers {
             let header = AecpHeader {
                 message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
                 status: AemStatus::SUCCESS.0,

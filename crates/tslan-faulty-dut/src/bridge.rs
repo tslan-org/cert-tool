@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tslan_cert_engine::peer::clock_identity;
-use tslan_cert_engine::pics::{Pics, ProfileClaim, Role, SrClass};
+use tslan_cert_engine::pics::{Pics, Role, SrClass};
 use tslan_cert_engine::sim::{Emission, SimDevice};
 use tslan_cert_engine::{Frame, MacAddress, Nanos, PortIndex, SECOND};
 
@@ -30,6 +30,7 @@ use crate::bridge_domain1::{BridgeWorkingClock, DOMAIN1_TOKEN};
 use crate::bridge_forward::Forwarding;
 use crate::bridge_gptp::BridgeGptp;
 use crate::bridge_mrp::BridgeMrp;
+use crate::claim;
 use crate::{Fault, FaultKind};
 
 /// How many ports the simulated bridge has.
@@ -269,17 +270,10 @@ pub(crate) fn fault(fault: Option<Fault>) -> Option<BridgeFault> {
     }
 }
 
-fn claim(key: &str, version: &str) -> ProfileClaim {
-    ProfileClaim {
-        key: key.to_owned(),
-        version: version.to_owned(),
-    }
-}
-
 /// An AVB Core bridge with SR classes A and B.
 pub fn bridge_pics() -> Pics {
     let mut pics = Pics {
-        profiles: vec![claim("avb_core", "0.9-draft")],
+        profiles: vec![claim("avb_core")],
         roles: [Role::Bridge].into(),
         sr_classes: [SrClass::A, SrClass::B].into(),
         ..Pics::default()
@@ -302,8 +296,8 @@ const EXTERNAL_PORTS: [u8; 1] = [0];
 /// robot.
 pub fn robotics_tscf_pics() -> Pics {
     let mut pics = bridge_pics();
-    pics.profiles.push(claim("robotics", "1.0-draft"));
-    pics.profiles.push(claim("robotics_tscf", "1.0-draft"));
+    pics.profiles.push(claim("robotics"));
+    pics.profiles.push(claim("robotics_tscf"));
     pics.sr_classes.insert(SrClass::C);
     pics.bridge.working_clock_ports = WORKING_CLOCK_PORTS.to_vec();
     pics.bridge.external_ports = EXTERNAL_PORTS.to_vec();
@@ -316,7 +310,7 @@ pub fn robotics_tscf_pics() -> Pics {
 /// Robotics TSCF tests stay out.
 fn robotics_pics() -> Pics {
     let mut pics = bridge_pics();
-    pics.profiles.push(claim("robotics", "1.0-draft"));
+    pics.profiles.push(claim("robotics"));
     pics.sr_classes.insert(SrClass::C);
     pics.bridge.working_clock_ports = WORKING_CLOCK_PORTS.to_vec();
     pics.robotics.tier = 1;
@@ -335,7 +329,7 @@ fn robotics_external_pics() -> Pics {
 /// C: what its faults are tried on, so that the Robotics tests stay out.
 fn tscf_pics() -> Pics {
     let mut pics = bridge_pics();
-    pics.profiles.push(claim("robotics_tscf", "1.0-draft"));
+    pics.profiles.push(claim("robotics_tscf"));
     pics.sr_classes.insert(SrClass::C);
     pics
 }
@@ -344,7 +338,7 @@ fn tscf_pics() -> Pics {
 /// C, so it is an SRP domain boundary for it.
 pub fn tscf_pics_without_class_c() -> Pics {
     let mut pics = bridge_pics();
-    pics.profiles.push(claim("robotics_tscf", "1.0-draft"));
+    pics.profiles.push(claim("robotics_tscf"));
     pics
 }
 

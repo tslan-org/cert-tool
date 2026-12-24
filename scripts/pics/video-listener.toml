@@ -9,7 +9,7 @@
 # second takes MJPEG of type 0 at 720p (0x030200800000a05a), the third
 # H.264 (0x0302010000000000).
 profiles = [
-    { key = "avb_core", version = "0.9-draft" },
+    { key = "avb_core", version = "1.0-draft" },
     { key = "video_basic", version = "1.0-draft" },
 ]
 roles = ["listener"]

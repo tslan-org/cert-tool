@@ -9,7 +9,7 @@ avb_lite = true
 
 [[profiles]]
 key = "avb_core"
-version = "0.9-draft"
+version = "1.0-draft"
 
 [[profiles]]
 key = "avb_lite"

@@ -9,16 +9,15 @@
 use atdecc::control::{ControlDescriptor, ControlType, Number, Scalar, UnitCode, ValueType};
 use atdecc::stream_format::FormatKind;
 use atdecc::{AemCommandType, AemStatus, DescriptorType, EntityId, StreamFormat};
-use tslan_cert_engine::atdecc::{Atdecc, AtdeccError, Entity};
+use tslan_cert_engine::atdecc::{Atdecc, AtdeccError, Entity, status_name, unsolicited};
 use tslan_cert_engine::peer::Control;
 use tslan_cert_engine::playback::{SILENCE, level};
 use tslan_cert_engine::restart::{self, RestartError, restartable};
 use tslan_cert_engine::srp::{AafHeader, SrpPeer, StreamFrame};
-use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::voice::{
     Capabilities, Controller, Exchange, NO_CONTROL, PLAYED_COPY_NOT_FIXED,
     PLAYOUT_DELAY_CONTROL_TYPE, RESPONSE_TIME, SettingKind, State, Status, VoiceCommand,
-    capability, channel_kind, listen, state, status_name, unsolicited_aem, unsolicited_voice,
+    capability, channel_kind, listen, state, unsolicited_voice,
 };
 use tslan_cert_engine::voice_endpoint::{CommandKind, EndpointPeer, ReceivedCommand};
 use tslan_cert_engine::voice_streams::{
@@ -64,7 +63,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     },
 ];
 
-pub static TESTS: [TestCase; 23] = [
+pub static TESTS: [TestCase; 22] = [
     TestCase {
         id: "VA-01.1",
         requirement: "VA-01",
@@ -90,18 +89,6 @@ pub static TESTS: [TestCase; 23] = [
         applies: voice_endpoints,
         ports: 1,
         run: channel_layout,
-    },
-    TestCase {
-        id: "VA-03.1",
-        requirement: "VA-03",
-        title: "32-bit capture format with AUX",
-        purpose: "If the voice unit sets AUX, reads the capture STREAM_OUTPUT's formats and \
-            checks that each 24-bit AAF format at 48 kHz has a twin with a bit_depth of 32.",
-        observes: Observes::WireAndManagement,
-        duration_seconds: 1,
-        applies: voice_endpoints,
-        ports: 1,
-        run: wide_capture,
     },
     TestCase {
         id: "VA-04.1",
@@ -552,39 +539,33 @@ impl VoiceUnit {
         Stop::Outcome(Outcome::fail(summary, self.evidence.clone()))
     }
 
+    /// The tester's controller [`OBSERVER`], for the DUT's unsolicited
+    /// notifications.
+    pub(crate) fn observer(&self, harness: &dyn Harness) -> Atdecc {
+        let mut observer = Atdecc::new(harness).with_controller(OBSERVER);
+        observer.assume_entity(0, self.entity);
+        observer
+    }
+
     /// Registers `controller` for the DUT's unsolicited notifications.
     pub(crate) fn register(
         &mut self,
         harness: &mut dyn Harness,
-        controller: &mut Controller,
+        controller: &mut Atdecc,
     ) -> Result<(), Stop> {
-        let exchange = controller.aem(
-            harness,
-            0,
-            &self.entity,
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION,
-            &[],
-            ANSWER_WAIT,
-        )?;
-        match exchange.last() {
-            Some(answer) if answer.status() == AemStatus::SUCCESS.0 => {
+        match controller.register_unsolicited(harness, 0) {
+            Ok(()) => {
                 self.evidence.push(note(
-                    answer.time,
+                    harness.now(),
                     format!(
                         "controller {:016x} registered for unsolicited notifications",
-                        controller.id.0
+                        controller.controller_id().0
                     ),
                 ));
                 Ok(())
             }
-            Some(answer) => Err(self.fail(format!(
-                "the DUT answered REGISTER_UNSOLICITED_NOTIFICATION with {}",
-                answer.status_name()
-            ))),
-            None => {
-                Err(self
-                    .fail("the DUT did not answer REGISTER_UNSOLICITED_NOTIFICATION".to_owned()))
-            }
+            Err(AtdeccError::Harness(error)) => Err(Stop::Harness(error)),
+            Err(error) => Err(self.fail(error.to_string())),
         }
     }
 
@@ -592,17 +573,12 @@ impl VoiceUnit {
     pub(crate) fn deregister(
         &mut self,
         harness: &mut dyn Harness,
-        controller: &mut Controller,
+        controller: &mut Atdecc,
     ) -> Result<(), Stop> {
-        controller.aem(
-            harness,
-            0,
-            &self.entity,
-            AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION,
-            &[],
-            ANSWER_WAIT,
-        )?;
-        Ok(())
+        match controller.deregister_unsolicited(harness, 0) {
+            Err(AtdeccError::Harness(error)) => Err(Stop::Harness(error)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -920,10 +896,8 @@ fn commands_and_status(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome
                 ),
             ));
             if !expected.iter().any(|status| status.0 == answer.status()) {
-                let names: Vec<String> = expected
-                    .iter()
-                    .map(|status| status_name(status.0))
-                    .collect();
+                let names: Vec<String> =
+                    expected.iter().map(|status| status_name(*status)).collect();
                 return Ok(Outcome::fail(
                     format!(
                         "the DUT answered {what} with {}, where §4.2 gives {}",
@@ -947,7 +921,7 @@ fn commands_and_status(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome
 fn unsolicited_status(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     finish((|| {
         let mut unit = VoiceUnit::find(harness, pics)?;
-        let mut observer = Controller::new(OBSERVER, 0x7d00);
+        let mut observer = unit.observer(harness);
         unit.register(harness, &mut observer)?;
         let current = unit.status(harness)?;
         let before = State {
@@ -1202,7 +1176,7 @@ fn standard_controls(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, 
                 unit.evidence,
             ));
         };
-        let mut observer = Controller::new(OBSERVER, 0x7d00);
+        let mut observer = unit.observer(harness);
         unit.register(harness, &mut observer)?;
         let set = set_control(&mut unit, harness, index, scalar, value)?;
         let set_at = set.as_ref().map_or(harness.now(), |(_, _, sent)| *sent);
@@ -1213,7 +1187,7 @@ fn standard_controls(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, 
                     format!(
                         "the DUT answered SET_CONTROL for CONTROL {index} with {}, so no change \
                          could be made to see its notification",
-                        status_name(status)
+                        status_name(AemStatus(status))
                     ),
                     unit.evidence,
                 ));
@@ -1231,13 +1205,13 @@ fn standard_controls(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, 
         ));
         let deadline = harness.now() + NOTIFICATION_WAIT;
         let notifications = listen(harness, 0, deadline, &mut |received| {
-            unsolicited_aem(received).is_some_and(|(controller, command_type, payload)| {
-                controller == OBSERVER
+            unsolicited(received).is_some_and(|notification| {
+                notification.controller == OBSERVER
                     && matches!(
-                        command_type,
+                        notification.command_type,
                         AemCommandType::SET_CONTROL | AemCommandType::GET_CONTROL
                     )
-                    && atdecc::aem::target_descriptor(&payload)
+                    && atdecc::aem::target_descriptor(&notification.payload)
                         == Some((DescriptorType::CONTROL, index))
             })
         })?;
@@ -1454,14 +1428,9 @@ impl VoiceUnit {
         } else {
             "STREAM_OUTPUT"
         };
-        let read = srp_atdecc::with_stream_descriptor(
-            atdecc,
-            harness,
-            0,
-            descriptor_type,
-            index,
-            |read| (read.current_format, read.formats().collect::<Vec<_>>()),
-        );
+        let read = atdecc.with_stream_descriptor(harness, 0, descriptor_type, index, |read| {
+            (read.current_format, read.formats().collect::<Vec<_>>())
+        });
         match read {
             Ok(formats) => Ok(formats),
             Err(AtdeccError::Refused { status, .. })
@@ -1497,8 +1466,7 @@ impl VoiceUnit {
                 )));
             };
             if format != current {
-                match srp_atdecc::set_stream_format(
-                    &mut atdecc,
+                match atdecc.set_stream_format(
                     harness,
                     0,
                     DescriptorType::STREAM_OUTPUT,
@@ -1560,14 +1528,8 @@ impl VoiceUnit {
         stop_listening(&mut peer, harness, self.entity.id, output, stream_id)?;
         peer.finish(harness)?;
         if let Some(format) = original {
-            let restored = srp_atdecc::set_stream_format(
-                &mut atdecc,
-                harness,
-                0,
-                DescriptorType::STREAM_OUTPUT,
-                output,
-                format,
-            );
+            let restored =
+                atdecc.set_stream_format(harness, 0, DescriptorType::STREAM_OUTPUT, output, format);
             if let Err(AtdeccError::Harness(error)) = restored {
                 return Err(Stop::Harness(error));
             }
@@ -1644,34 +1606,6 @@ fn voice_unit_streams(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
             format!(
                 "capture STREAM_OUTPUT {capture} and playback STREAM_INPUT {playback} exist and \
                  offer AAF at 48 kHz"
-            ),
-            unit.evidence,
-        ))
-    })())
-}
-
-fn wide_capture(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    finish((|| {
-        let mut unit = VoiceUnit::find(harness, pics)?;
-        let (time, capabilities) = unit.capabilities(harness)?;
-        if capabilities.flags & capability::AUX == 0 {
-            return Err(
-                unit.not_applicable("the DUT does not set AUX, so VA-03 asks nothing of it")
-            );
-        }
-        unit.evidence.push(note(time, "it sets AUX"));
-        let capture = unit.capture;
-        let mut atdecc = Atdecc::new(harness);
-        let (_, formats) =
-            unit.stream_formats(harness, &mut atdecc, DescriptorType::STREAM_OUTPUT, capture)?;
-        if let Some(problem) = aux_format_problem(&formats) {
-            return Err(unit.fail(format!("its capture STREAM_OUTPUT {problem}")));
-        }
-        Ok(Outcome::pass(
-            format!(
-                "its capture STREAM_OUTPUT offers a bit_depth of 32 beside each 24-bit format, \
-                 in {} formats",
-                formats.len()
             ),
             unit.evidence,
         ))

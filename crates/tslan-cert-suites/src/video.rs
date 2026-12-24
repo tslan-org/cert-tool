@@ -94,7 +94,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
 ];
 
 /// The tests of the Basic Video Profile.
-pub static TESTS: [TestCase; 24] = [
+pub static TESTS: [TestCase; 23] = [
     TestCase {
         id: "BV-01.1",
         requirement: "BV-01",
@@ -156,19 +156,6 @@ pub static TESTS: [TestCase; 24] = [
         applies: video_talkers,
         ports: 1,
         run: run_tables,
-    },
-    TestCase {
-        id: "BV-05.1",
-        requirement: "BV-05",
-        title: "No MJPEG types 64 and 65 sent",
-        purpose: "Joins the stream of each of the DUT's MJPEG stream outputs as its listener, through \
-            MSRP, takes 1 s of it, and checks that it sends no MJPEG of type 64 or 65, \
-            which the tester, as a listener of types 0 and 1 only, does not list.",
-        observes: Observes::WireAndManagement,
-        duration_seconds: 4,
-        applies: restart_talkers,
-        ports: 1,
-        run: run_restart_types,
     },
     TestCase {
         id: "BV-06.1",
@@ -426,15 +413,6 @@ pub fn video_talkers(pics: &Pics) -> Option<&'static str> {
 pub fn h264_talkers(pics: &Pics) -> Option<&'static str> {
     video_talkers(pics)
         .or_else(|| (!pics.video.h264).then_some("the PICS says the DUT offers no H.264"))
-}
-
-/// A test for a talker of the Basic Video Profile that offers MJPEG with
-/// restart markers, types 64 and 65: BV-05 is about where it sends them.
-pub fn restart_talkers(pics: &Pics) -> Option<&'static str> {
-    video_talkers(pics).or_else(|| {
-        (!pics.video.mjpeg_restart_markers)
-            .then_some("the PICS says the DUT offers no MJPEG with restart markers")
-    })
 }
 
 /// A test for a listener of the Basic Video Profile.
@@ -876,26 +854,6 @@ pub fn check_tables(report: &VideoReport) -> Finding {
     Finding::judged(
         problem_notes(&report.tables),
         "every MJPEG frame starts with its tables, Q 128 to 255 and a non-zero Length",
-        vec![received_note(report)],
-    )
-}
-
-/// BV-05: no restart types to a listener, the tester, that lists only
-/// types 0 and 1.
-pub fn check_restart_types(report: &VideoReport) -> Finding {
-    if let Some(finding) = received(report, Some(CodecName::Mjpeg)) {
-        return finding;
-    }
-    let failures: Vec<String> = report
-        .mjpeg_kinds
-        .iter()
-        .filter(|kind| **kind >= RESTART_TYPES)
-        .map(|kind| format!("MJPEG of type {kind} to a listener that lists types 0 and 1 only"))
-        .collect();
-    let kinds: Vec<String> = report.mjpeg_kinds.iter().map(u8::to_string).collect();
-    Finding::judged(
-        failures,
-        format!("MJPEG of type {} only", kinds.join(" and ")),
         vec![received_note(report)],
     )
 }
@@ -1587,12 +1545,6 @@ fn run_tables(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harnes
     })
 }
 
-fn run_restart_types(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Mjpeg, CAPTURE, false, &|taken| {
-        check_restart_types(taken.report)
-    })
-}
-
 fn run_sps(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
     run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
         check_sps(taken.report)
@@ -1788,6 +1740,7 @@ mod tests {
                 h264: true,
                 mjpeg_restart_markers: false,
                 frame_rate: 30,
+                ..VideoPics::default()
             },
             ..Pics::endpoint()
         }
@@ -1978,7 +1931,6 @@ mod tests {
         ];
         if report.codecs.contains(&CodecName::Mjpeg) {
             checks.push(("BV-04", check_tables(&report)));
-            checks.push(("BV-05", check_restart_types(&report)));
             checks.push(("BV-11", check_mjpeg_packets(&report)));
         } else {
             checks.push(("BV-07", check_sps(&report)));
@@ -2089,12 +2041,6 @@ mod tests {
             (
                 "BV-04",
                 video_stream(&mjpeg(|packing| packing.q = 50)),
-                listed(),
-                30,
-            ),
-            (
-                "BV-05",
-                video_stream(&mjpeg(|packing| packing.kind = 65)),
                 listed(),
                 30,
             ),

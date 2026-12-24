@@ -902,13 +902,7 @@ pub(crate) fn capture_output(
     evidence: &mut Vec<Evidence>,
 ) -> Result<Result<Capture, Outcome>, HarnessError> {
     let label = output.label();
-    let info = match media::stream_info(
-        atdecc,
-        harness,
-        0,
-        DescriptorType::STREAM_OUTPUT,
-        output.index,
-    ) {
+    let info = match atdecc.stream_info(harness, 0, DescriptorType::STREAM_OUTPUT, output.index) {
         Ok(info) => info,
         Err(error) => {
             return Ok(Err(Outcome::inconclusive(
@@ -1449,7 +1443,7 @@ mod tests {
                 .iter()
                 .map(|key| ProfileClaim {
                     key: (*key).to_owned(),
-                    version: "1.1-draft".to_owned(),
+                    version: "1.0-draft".to_owned(),
                 })
                 .collect(),
             ..Pics::endpoint()

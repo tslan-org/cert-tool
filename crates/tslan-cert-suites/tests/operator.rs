@@ -51,6 +51,10 @@ impl Harness for Watched {
         self.inner.set_link(port, up)
     }
 
+    fn link_rate_mbps(&self, port: PortIndex) -> Option<u32> {
+        self.inner.link_rate_mbps(port)
+    }
+
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         self.asked += 1;
         self.operator && self.inner.ask_operator(task)

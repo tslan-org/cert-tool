@@ -109,12 +109,22 @@ pub const AIR_CHECKS: &[AirCheckInfo] = &[
         requirement: "WL-04",
         title: "Mode A: FTM burst parameters asked for",
         purpose: "Reads the station's initial FTM Requests: one burst of three frames (two on \
-            a retry), as soon as possible, with the Burst Duration and Min Delta FTM of log -5 \
-            (recommended), or those of its own sync interval after the access point refused \
-            the log -5 ones.",
+            a retry), as soon as possible, with the Burst Duration and Min Delta FTM of log -5, \
+            or those of its own sync interval.",
         applies_to: "stations in Mode A over FTM",
         applies: stations_in_mode_a_ftm,
         run: time::burst_parameters,
+    },
+    AirCheckInfo {
+        id: "WL-56.1",
+        requirement: "WL-56",
+        title: "Mode A: FTM bursts sized for log -5",
+        purpose: "Reads the station's initial FTM Requests, and checks that it asks for the \
+            Burst Duration and Min Delta FTM of log -5, and for those of its own sync interval \
+            only after the access point refused the log -5 ones.",
+        applies_to: "stations in Mode A over FTM",
+        applies: stations_in_mode_a_ftm,
+        run: time::log_minus_5_bursts,
     },
     AirCheckInfo {
         id: "WL-05.1",

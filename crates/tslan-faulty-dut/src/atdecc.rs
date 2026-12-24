@@ -4,21 +4,19 @@
 use ::atdecc::aem::AvbInfoFlags;
 use ::atdecc::{
     AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
-    DescriptorType, EntityCapabilities, EntityId, EntityModelId,
+    DescriptorType, EntityId,
 };
 use tslan_cert_engine::atdecc::ADP_DESTINATION;
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::{Frame, MICROSECOND, MacAddress, Nanos};
 
 use crate::FaultyDut;
+use crate::entity::Sender;
 
 pub use tslan_cert_engine::atdecc::ETHERTYPE;
 
 /// How long the DUT takes to answer an ATDECC message.
 const ATDECC_TURNAROUND: Nanos = 300 * MICROSECOND;
-
-/// Its entity model ID.
-const ENTITY_MODEL_ID: u64 = 0x0200_5e10_0000_0001;
 
 impl FaultyDut {
     pub(crate) fn entity_id(&self) -> EntityId {
@@ -33,9 +31,9 @@ impl FaultyDut {
         })
     }
 
-    /// GET_AVB_INFO's response payload for its one AVB_INTERFACE. A
+    /// GET_AVB_INFO's response payload for its wired AVB_INTERFACE. A
     /// negative link delay goes in two's complement.
-    fn avb_info(&self) -> Vec<u8> {
+    pub(crate) fn avb_info(&self) -> Vec<u8> {
         let delay = self.link_delay().unwrap_or(0);
         let mut flags = AvbInfoFlags::GPTP_ENABLED;
         if self.as_capable() {
@@ -43,7 +41,8 @@ impl FaultyDut {
         }
         let mut payload = vec![0; 20];
         payload[0..2].copy_from_slice(&DescriptorType::AVB_INTERFACE.0.to_be_bytes());
-        payload[4..12].copy_from_slice(&self.gptp.own.clock.0.to_be_bytes());
+        let grandmaster = self.grandmaster().unwrap_or(self.gptp.own.clock.0);
+        payload[4..12].copy_from_slice(&grandmaster.to_be_bytes());
         payload[12..16].copy_from_slice(&(delay as u32).to_be_bytes());
         payload[17] = flags.0;
         payload
@@ -53,13 +52,17 @@ impl FaultyDut {
     /// that answers more commands adds an arm here, before the last.
     pub(crate) fn aem_response(
         &mut self,
-        _now: Nanos,
+        now: Nanos,
+        sender: Sender,
         command_type: AemCommandType,
         payload: &[u8],
     ) -> (AemStatus, Vec<u8>) {
+        if let Some(answer) = self.entity_aem_response(now, sender, command_type, payload) {
+            return answer;
+        }
         match command_type {
             command if self.answers_media_command(command, payload) => {
-                self.media_aem_response(command, payload)
+                self.media_aem_response(payload)
             }
             AemCommandType::GET_AVB_INFO
                 if Self::targets(payload, DescriptorType::AVB_INTERFACE) =>
@@ -71,12 +74,12 @@ impl FaultyDut {
                 self.voice_aem_response(command_type, payload)
             }
             _ if self.robotics_answers(command_type) => {
-                self.robotics_aem_response(_now, command_type, payload)
+                self.restart_robotics(now);
+                (AemStatus::SUCCESS, payload.to_vec())
             }
             command if self.answers_stream_command(command) => {
-                self.stream_aem_response(_now, command, payload)
+                self.stream_aem_response(now, command, payload)
             }
-            command if self.answers_lite_aem(command) => (AemStatus::SUCCESS, payload.to_vec()),
             _ => (AemStatus::NOT_IMPLEMENTED, payload.to_vec()),
         }
     }
@@ -99,18 +102,16 @@ impl FaultyDut {
         };
         let for_it = adpdu.entity_id == EntityId(0) || adpdu.entity_id == self.entity_id();
         if adpdu.message_type == AdpMessageType::ENTITY_DISCOVER && for_it {
-            let available = Adpdu {
+            let mut available = Adpdu {
                 message_type: AdpMessageType::ENTITY_AVAILABLE,
                 valid_time: 31,
                 entity_id: self.entity_id(),
-                entity_model_id: EntityModelId(ENTITY_MODEL_ID),
-                entity_capabilities: EntityCapabilities::AEM_SUPPORTED
-                    | EntityCapabilities::GPTP_SUPPORTED
-                    | self.vendor_unique_capabilities()
-                    | EntityCapabilities::AEM_INTERFACE_INDEX_VALID,
-                gptp_grandmaster_id: ::atdecc::ClockIdentity(self.gptp.own.clock.0),
+                gptp_grandmaster_id: ::atdecc::ClockIdentity(
+                    self.grandmaster().unwrap_or(self.gptp.own.clock.0),
+                ),
                 ..Adpdu::default()
             };
+            self.describe_in_adp(&mut available);
             if let Ok(bytes) = available.to_bytes() {
                 self.emit_atdecc(ADP_DESTINATION, bytes.to_vec(), out);
             }
@@ -125,10 +126,14 @@ impl FaultyDut {
         let Ok((header, _)) = AecpHeader::decode(&frame.payload) else {
             return;
         };
+        if header.message_type == AecpMessageType::AEM_RESPONSE {
+            self.take_controller_answer(now, frame);
+            return;
+        }
         if header.target_entity_id != self.entity_id() {
             return;
         }
-        self.robotics_note_sender(header.controller_entity_id, frame.source);
+        self.entity.hear(now, header.controller_entity_id);
         match header.message_type {
             AecpMessageType::AEM_COMMAND => self.handle_aem_command(now, frame, out),
             AecpMessageType::VENDOR_UNIQUE_COMMAND
@@ -149,12 +154,42 @@ impl FaultyDut {
         }
     }
 
-    /// Answers an AEM command, with `aem_response`.
+    /// Takes a controller's answer to the DUT's own CONTROLLER_AVAILABLE,
+    /// in which the DUT's ID stands as the controller's.
+    fn take_controller_answer(&mut self, now: Nanos, frame: &Frame) {
+        if let Ok(answer) = AemPdu::decode(&frame.payload)
+            && answer.command_type == AemCommandType::CONTROLLER_AVAILABLE
+            && !answer.unsolicited
+            && answer.header.controller_entity_id == self.entity_id()
+        {
+            self.entity.hear(now, answer.header.target_entity_id);
+        }
+    }
+
+    /// Answers an AEM command, and tells the other registered controllers
+    /// of what it changed.
     fn handle_aem_command(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>) {
         let Ok(command) = AemPdu::decode(&frame.payload) else {
             return;
         };
-        let (status, payload) = self.aem_response(now, command.command_type, command.payload);
+        let controller = command.header.controller_entity_id;
+        let sender = Sender {
+            controller,
+            mac: frame.source,
+        };
+        if command.command_type == AemCommandType::REBOOT
+            && !self.entity.locked_against(now, controller)
+        {
+            // The restart drops the registrations.
+            self.notify(
+                AemCommandType::REBOOT,
+                command.payload,
+                Some(controller),
+                out,
+            );
+        }
+        let (status, payload, changed) =
+            self.carry_out(now, sender, command.command_type, command.payload);
         let response = AemPdu {
             header: AecpHeader {
                 message_type: AecpMessageType::AEM_RESPONSE,
@@ -170,6 +205,9 @@ impl FaultyDut {
         if let Ok(length) = response.encode(&mut bytes) {
             bytes.truncate(length);
             self.emit_atdecc(frame.source, bytes, out);
+        }
+        if changed && !self.voice_mutes(command.command_type) {
+            self.notify(command.command_type, &payload, Some(controller), out);
         }
     }
 }

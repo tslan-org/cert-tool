@@ -8,14 +8,14 @@
 //! What happens on the air is checked from a monitor-mode capture, by the
 //! engine's `wireless_air` checks, not by the tests here.
 
-use tslan_cert_engine::atdecc::{Atdecc, AtdeccError, Entity, signed_delay};
+use tslan_cert_engine::atdecc::{
+    Atdecc, AtdeccError, Controllers, Entity, signed_delay, status_name,
+};
 use tslan_cert_engine::pics::WirelessMode;
 use tslan_cert_engine::restart;
-use tslan_cert_engine::srp_atdecc::stream_info;
 use tslan_cert_engine::wireless::{
     AemStatus, AsCapableReason, ConfigReply, DEFINED_FLAGS, MOST_INTERFACES, StatusReply, TimeMode,
-    WirelessConfigFlags, WirelessFlags, WirelessQuery, WirelessStatus, avb_info_of, bind_listener,
-    deregister_unsolicited, dut_entity, lock_entity_as, register_unsolicited, status_name,
+    WirelessConfigFlags, WirelessFlags, WirelessQuery, WirelessStatus, bind_listener, dut_entity,
     unbind_listener, wait_unsolicited,
 };
 use tslan_cert_engine::wireless_air::AIR_CHECKS;
@@ -138,10 +138,10 @@ pub static TESTS: [TestCase; 13] = [
         requirement: "WL-34",
         title: "Status query answered, sent on change",
         purpose: "Asks each AVB_INTERFACE for GET_WIRELESS_STATUS until the wireless one answers \
-            SUCCESS with a status. On an access point that can carry Class A, it then registers \
-            for unsolicited notifications, changes CLASS_A_ALLOWED and changes it back, and \
-            checks that an unsolicited response with the new flags comes within 1 s of each \
-            change.",
+            SUCCESS with a status. On an access point that can carry Class A, a second \
+            controller then registers for unsolicited notifications, the first changes \
+            CLASS_A_ALLOWED and changes it back, and the test checks that an unsolicited \
+            response with the new flags reaches the second within 1 s of each change.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: wireless_entities,
@@ -641,7 +641,7 @@ fn interfaces(
 ) -> Result<u16, HarnessError> {
     let mut count = 0;
     while count < MOST_INTERFACES {
-        match avb_info_of(atdecc, harness, 0, count) {
+        match atdecc.avb_info_of(harness, 0, count) {
             Ok(_) => count += 1,
             Err(AtdeccError::Harness(error)) => return Err(error),
             Err(error) => {
@@ -982,8 +982,9 @@ fn config_for(allowed: bool) -> WirelessConfigFlags {
 }
 
 /// Changes CLASS_A_ALLOWED on an access point and changes it back, each
-/// time waiting for the unsolicited response that must follow: the pass
-/// summary's words, or the outcome when it does not hold.
+/// time waiting for the unsolicited response that must reach another
+/// controller, as AVB Core §5.3 leaves out the one that made the change:
+/// the pass summary's words, or the outcome when it does not hold.
 fn unsolicited_part(
     atdecc: &mut Atdecc,
     query: &mut WirelessQuery,
@@ -991,7 +992,16 @@ fn unsolicited_part(
     located: &Located,
     evidence: &mut Vec<Evidence>,
 ) -> Result<Result<String, Outcome>, HarnessError> {
-    if let Err(error) = register_unsolicited(atdecc, harness, 0) {
+    let entity = match atdecc.entity(harness, 0) {
+        Ok(entity) => entity,
+        Err(error) => {
+            return end_on(error, evidence.clone(), inconclusive, "discovery").map(Err);
+        }
+    };
+    let mut watchers = Controllers::new(harness, 1);
+    watchers.assume_entity(0, entity);
+    let watcher = &mut watchers[0];
+    if let Err(error) = watcher.register_unsolicited(harness, 0) {
         return end_on(
             error,
             evidence.clone(),
@@ -1002,7 +1012,7 @@ fn unsolicited_part(
     }
     evidence.push(note(
         harness.now(),
-        "registered for unsolicited notifications",
+        "a second controller registered for unsolicited notifications",
     ));
     let initially = located
         .status
@@ -1036,7 +1046,7 @@ fn unsolicited_part(
         }
         evidence.push(note(changed_at, format!("CLASS_A_ALLOWED made {state}")));
         let deadline = asked_at + UNSOLICITED_WAIT;
-        let unsolicited = match wait_unsolicited(atdecc, harness, 0, deadline) {
+        let unsolicited = match wait_unsolicited(watcher, harness, 0, deadline) {
             Ok(unsolicited) => unsolicited,
             Err(error) => return end_on(error, evidence.clone(), inconclusive, "waiting").map(Err),
         };
@@ -1060,7 +1070,7 @@ fn unsolicited_part(
         }
         delays.push(time - asked_at);
     }
-    if let Err(error) = deregister_unsolicited(atdecc, harness, 0) {
+    if let Err(error) = watcher.deregister_unsolicited(harness, 0) {
         evidence.push(note(
             harness.now(),
             format!("could not deregister: {error}"),
@@ -1277,6 +1287,20 @@ fn reserved_answers(
     Ok(Ok(problems))
 }
 
+/// LOCK_ENTITY, or its UNLOCK, of the whole entity: the status of the
+/// answer, if one came.
+fn lock(
+    controller: &mut Atdecc,
+    harness: &mut dyn Harness,
+    unlock: bool,
+) -> Result<Option<AemStatus>, HarnessError> {
+    match controller.lock_entity(harness, 0, DescriptorType::ENTITY, 0, unlock) {
+        Ok(answer) => Ok(Some(answer.status)),
+        Err(AtdeccError::Harness(error)) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The lock part of WL-53.1: the problems, or a note when the entity
 /// takes no lock.
 fn lock_answers(
@@ -1290,8 +1314,11 @@ fn lock_answers(
         Ok(entity) => entity,
         Err(error) => return end_on(error, evidence.clone(), inconclusive, "the entity").map(Err),
     };
-    let other = ::atdecc::EntityId(atdecc.controller_id().0 ^ 0x0100);
-    let locked = lock_entity_as(harness, 0, entity, other, false, 0x5301)?;
+    let mut second =
+        Atdecc::new(harness).with_controller(::atdecc::EntityId(atdecc.controller_id().0 ^ 0x0100));
+    second.assume_entity(0, entity);
+    let other = second.controller_id();
+    let locked = lock(&mut second, harness, false)?;
     evidence.push(note(
         harness.now(),
         format!(
@@ -1308,7 +1335,7 @@ fn lock_answers(
     }
     let config = [unchanged_config(&located.status), 0, 0, 0];
     let reply = query.set_config_octets(atdecc, harness, 0, located.interface, config);
-    let unlocked = lock_entity_as(harness, 0, entity, other, true, 0x5302)?;
+    let unlocked = lock(&mut second, harness, true)?;
     evidence.push(note(
         harness.now(),
         format!(
@@ -1688,7 +1715,7 @@ fn mode_b_not_as_capable(harness: &mut dyn Harness, pics: &Pics) -> Result<Outco
         if read > 0 {
             harness.wait_until(harness.now() + POLL_INTERVAL)?;
         }
-        let info = match avb_info_of(&mut atdecc, harness, 0, interface) {
+        let info = match atdecc.avb_info_of(harness, 0, interface) {
             Ok(info) => info,
             Err(error) => {
                 return end_on(
@@ -1747,7 +1774,7 @@ fn round_trip_sane(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Ha
             }
             Err(error) => return end_on(error, evidence, inconclusive, "GET_WIRELESS_STATUS"),
         };
-        let info = match avb_info_of(&mut atdecc, harness, 0, interface) {
+        let info = match atdecc.avb_info_of(harness, 0, interface) {
             Ok(info) => info,
             Err(error) => {
                 return end_on(
@@ -1831,7 +1858,7 @@ fn ftm_grant_agrees(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, H
             evidence,
         ));
     }
-    let info = match avb_info_of(&mut atdecc, harness, 0, located.interface) {
+    let info = match atdecc.avb_info_of(harness, 0, located.interface) {
         Ok(info) => info,
         Err(error) => {
             return end_on(
@@ -1956,7 +1983,7 @@ fn class_reserved(
             evidence.clone(),
         )));
     }
-    let info = match stream_info(atdecc, harness, 0, DescriptorType::STREAM_INPUT, 0) {
+    let info = match atdecc.stream_info(harness, 0, DescriptorType::STREAM_INPUT, 0) {
         Ok(info) => info,
         Err(error) => {
             return end_on(error, evidence.clone(), inconclusive, "GET_STREAM_INFO").map(Err);

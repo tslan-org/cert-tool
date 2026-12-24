@@ -12,10 +12,11 @@
 //!
 //! - `gptp`: a gPTP end station port, the `gptp` crate's link state
 //!   machine on a clock with an offset and a rate of its own.
-//! - `atdecc`: an ATDECC entity with one AVB_INTERFACE. It answers
-//!   ENTITY_DISCOVER, and AEM commands in `FaultyDut::aem_response`:
-//!   GET_AVB_INFO from its port's gPTP state, faults included, and every
-//!   other command NOT_IMPLEMENTED.
+//! - `atdecc`: an ATDECC entity. It answers ENTITY_DISCOVER, and hands
+//!   AEM commands to the modules in `FaultyDut::aem_response`.
+//! - `entity`: the entity's model, which each module adds its descriptors
+//!   to, its names, its lock, and the controllers registered for
+//!   unsolicited notifications.
 //!
 //! A protocol is added with a module of its own, holding its state in a
 //! field of [`FaultyDut`] and its handlers in an `impl FaultyDut` block,
@@ -33,6 +34,7 @@ mod bridge_gptp;
 mod bridge_mrp;
 mod calling;
 mod domain1;
+mod entity;
 mod gptp;
 mod gptp_domain0;
 mod listener;
@@ -102,6 +104,11 @@ pub trait FaultKind {
     fn verdict(&self) -> Verdict {
         Verdict::Fail
     }
+    /// The recommendations it leaves out as well as breaking its
+    /// requirement, whose tests give WARN.
+    fn also_misses(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 impl Fault {
@@ -167,6 +174,31 @@ impl Fault {
     pub fn verdict(self) -> Verdict {
         self.kind().verdict()
     }
+
+    /// The recommendations it also leaves out, whose tests give WARN.
+    pub fn also_misses(self) -> &'static [&'static str] {
+        self.kind().also_misses()
+    }
+}
+
+/// A claim of the profile `key`, at the version the catalog carries.
+pub(crate) fn claim(key: &str) -> tslan_cert_engine::pics::ProfileClaim {
+    static VERSIONS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    let versions = VERSIONS.get_or_init(|| {
+        tslan_cert_catalog::builtin()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|profile| (profile.key, profile.version))
+            .collect()
+    });
+    tslan_cert_engine::pics::ProfileClaim {
+        key: key.to_owned(),
+        version: versions
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(_, version)| version.clone())
+            .unwrap_or_default(),
+    }
 }
 
 /// The PICS of every kind of simulated DUT, each of which every test that
@@ -229,6 +261,7 @@ pub struct FaultyDut {
     /// per million.
     clock_offset: Nanos,
     clock_ppm: f64,
+    entity: entity::EntityState,
     gptp: GptpPort,
     robotics: robotics::RoboticsNode,
     tscf: tscf::SensorTalker,
@@ -259,25 +292,30 @@ impl FaultyDut {
     /// The device a PICS describes.
     pub fn for_pics(pics: &Pics, fault: Option<Fault>, software_time: bool) -> Self {
         let mac = MacAddress([0x02, 0x00, 0x5e, 0x10, 0x00, 0x01]);
-        Self {
+        let robotics = robotics::RoboticsNode::for_pics(pics, fault, mac);
+        let streaming = entity::with_a_stream(pics, robotics.describes_streams());
+        let mut dut = Self {
             pics: pics.clone(),
             fault,
             mac,
             clock_offset: 37 * SECOND + 123_456,
             clock_ppm: 12.5,
+            entity: entity::EntityState::default(),
             gptp: GptpPort::new(mac, gptp::fault(fault), software_time),
-            robotics: robotics::RoboticsNode::for_pics(pics, fault, mac),
+            robotics,
             tscf: tscf::SensorTalker::for_pics(pics, fault),
             tscf_reserved: tscf_srp::ReservedOutputs::for_pics(pics),
             domain0: gptp_domain0::Domain0::new(pics, gptp::fault(fault)),
             domain1: domain1::Domain1::new(pics, mac, domain1::fault(fault), software_time),
-            srp: srp::SrpState::new(pics, fault),
+            srp: srp::SrpState::new(&streaming, fault),
             voice: voice::VoiceUnit::for_pics(pics, fault),
             assistant: voice::Assistant::for_pics(pics, fault),
             calling: calling::CallSide::for_pics(pics, fault),
             lite: lite::LiteEndpoint::new(pics, mac, lite::fault(fault)),
             tone_question: None,
-        }
+        };
+        dut.number_entity_model();
+        dut
     }
 
     /// What it claims to be and do.
@@ -360,7 +398,7 @@ impl FaultyDut {
     fn power_cycle(&mut self, now: Nanos) -> bool {
         let reboot = ::atdecc::AemCommandType::REBOOT;
         if self.robotics_answers(reboot) {
-            self.robotics_aem_response(now + OPERATOR_RESTARTS, reboot, &[]);
+            self.restart_robotics(now + OPERATOR_RESTARTS);
         } else {
             self.schedule_restart(now + OPERATOR_RESTARTS);
         }
@@ -388,6 +426,7 @@ impl SimDevice for FaultyDut {
         due = earliest(due, self.calling_poll_timeout());
         due = earliest(due, self.assistant_poll_timeout());
         due = earliest(due, self.lite_poll_timeout());
+        due = earliest(due, self.entity_poll_timeout());
         due
     }
 
@@ -402,6 +441,8 @@ impl SimDevice for FaultyDut {
         self.handle_calling_timeout(now, out);
         self.handle_assistant_timeout(now, out);
         self.handle_lite_timeout(now, out);
+        self.handle_entity_timeout(now, out);
+        self.follow_entity_state(out);
     }
 
     fn handle_frame(
@@ -421,6 +462,7 @@ impl SimDevice for FaultyDut {
         }
         self.handle_voice_frame(now, frame, out);
         self.handle_calling_frame(now, frame, out);
+        self.follow_entity_state(out);
     }
 
     fn handle_transmitted(&mut self, now: Nanos, token: u64, out: &mut Vec<Emission>) {

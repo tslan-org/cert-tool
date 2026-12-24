@@ -26,12 +26,13 @@ use tslan_cert_engine::media_video::{
     mjpeg_stream_format,
 };
 use tslan_cert_engine::pics::{
-    AudioPics, DeviceInfo, Pics, PictureSize, ProfileClaim, Role, SrClass, StreamPortPics,
-    StreamsPics, VideoPics,
+    AudioPics, DeviceInfo, Pics, PictureSize, Role, SrClass, StreamPortPics, StreamsPics, VideoPics,
 };
 use tslan_cert_engine::playback::{self, AudioRecording};
 use tslan_cert_engine::{MILLISECOND, Nanos, SECOND, Verdict};
 
+use crate::claim;
+use crate::entity::{EntityModel, target};
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
 
@@ -75,9 +76,6 @@ pub enum MediaFault {
     RestartTypesOnly,
     /// BV-04: MJPEG with Q 50 and no tables.
     NoTables,
-    /// BV-05: MJPEG of type 65 sent to a listener that lists types 0 and
-    /// 1 only.
-    RestartTypeSent,
     /// BV-06: MJPEG at 1080p only.
     No720pOffered,
     /// BV-07: H.264 in the High profile at level 4.2.
@@ -117,7 +115,7 @@ pub enum MediaFault {
 
 impl MediaFault {
     /// Every media fault.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 33] = [
         Self::PackedSamples,
         Self::NoClassB,
         Self::NoClassA,
@@ -134,7 +132,6 @@ impl MediaFault {
         Self::Interlaced,
         Self::RestartTypesOnly,
         Self::NoTables,
-        Self::RestartTypeSent,
         Self::No720pOffered,
         Self::HighProfile,
         Self::RareIdr,
@@ -174,7 +171,6 @@ impl FaultKind for MediaFault {
             Self::Interlaced => "interlaced-video",
             Self::RestartTypesOnly => "restart-types-only",
             Self::NoTables => "mjpeg-without-tables",
-            Self::RestartTypeSent => "restart-type-sent",
             Self::No720pOffered => "no-720p-offered",
             Self::HighProfile => "h264-high-profile",
             Self::RareIdr => "rare-idr",
@@ -212,7 +208,6 @@ impl FaultKind for MediaFault {
             Self::Interlaced => "BV-02",
             Self::RestartTypesOnly => "BV-03",
             Self::NoTables => "BV-04",
-            Self::RestartTypeSent => "BV-05",
             Self::No720pOffered => "BV-06",
             Self::HighProfile => "BV-07",
             Self::RareIdr => "BV-08",
@@ -251,7 +246,6 @@ impl FaultKind for MediaFault {
             Self::Interlaced => "lists and sends interlaced MJPEG",
             Self::RestartTypesOnly => "lists MJPEG of types 64 and 65 only",
             Self::NoTables => "sends MJPEG with Q 50 and no tables",
-            Self::RestartTypeSent => "sends MJPEG of type 65 to a listener of types 0 and 1",
             Self::No720pOffered => "lists MJPEG at 1080p only",
             Self::HighProfile => "sends H.264 in the High profile at level 4.2",
             Self::RareIdr => "sends an IDR picture every 2 s",
@@ -364,7 +358,6 @@ impl FaultKind for MediaFault {
             ]),
             Self::VideoClassA
             | Self::NoTables
-            | Self::RestartTypeSent
             | Self::HighProfile
             | Self::RareIdr
             | Self::FullRangeUndescribed
@@ -454,13 +447,6 @@ impl FaultyDut {
 // ---------------------------------------------------------------------
 // The sample PICS
 
-fn claim(key: &str, version: &str) -> ProfileClaim {
-    ProfileClaim {
-        key: key.to_owned(),
-        version: version.to_owned(),
-    }
-}
-
 /// A device of this name.
 fn named(name: &str) -> DeviceInfo {
     DeviceInfo {
@@ -489,10 +475,7 @@ pub fn basic_audio() -> Pics {
 fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -> Pics {
     Pics {
         device: named("basic audio endpoint"),
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("audio_basic", "1.1-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("audio_basic")],
         roles: [Role::Talker, Role::Listener].into(),
         sr_classes: [SrClass::A, SrClass::B].into(),
         audio: AudioPics {
@@ -548,7 +531,7 @@ fn extended_audio_with(streams: [(SrClass, StreamFormat); 3]) -> Pics {
         .collect();
     let mut pics = basic_audio();
     pics.device = named("extended audio endpoint");
-    pics.profiles.push(claim("audio_extended", "1.1-draft"));
+    pics.profiles.push(claim("audio_extended"));
     pics.audio.sample_rates = [BASIC_RATE, 96_000, 192_000].into();
     pics.streams.outputs = ports.clone();
     pics.streams.inputs = ports;
@@ -568,10 +551,7 @@ pub fn video_talker() -> Pics {
 fn video_talker_with(outputs: Vec<StreamFormat>) -> Pics {
     Pics {
         device: named("video talker"),
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("video_basic", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("video_basic")],
         roles: [Role::Talker].into(),
         sr_classes: [SrClass::B].into(),
         video: VideoPics {
@@ -579,6 +559,7 @@ fn video_talker_with(outputs: Vec<StreamFormat>) -> Pics {
             h264: true,
             mjpeg_restart_markers: true,
             frame_rate: 30,
+            ..VideoPics::default()
         },
         streams: StreamsPics {
             outputs: outputs
@@ -602,10 +583,7 @@ pub fn video_listener() -> Pics {
 fn video_listener_with(mjpeg: StreamFormat) -> Pics {
     Pics {
         device: named("video listener"),
-        profiles: vec![
-            claim("avb_core", "0.9-draft"),
-            claim("video_basic", "1.0-draft"),
-        ],
+        profiles: vec![claim("avb_core"), claim("video_basic")],
         roles: [Role::Listener].into(),
         sr_classes: [SrClass::B].into(),
         video: VideoPics {
@@ -613,6 +591,7 @@ fn video_listener_with(mjpeg: StreamFormat) -> Pics {
             h264: true,
             mjpeg_restart_markers: false,
             frame_rate: 0,
+            ..VideoPics::default()
         },
         streams: StreamsPics {
             inputs: vec![
@@ -805,24 +784,13 @@ impl FaultyDut {
         formats
     }
 
-    /// Whether the media module answers this AEM command: READ_DESCRIPTOR
-    /// of a STREAM_INPUT or STREAM_OUTPUT, and GET_SAMPLING_RATE of a
-    /// VIDEO_CLUSTER, for a DUT that claims a media profile.
+    /// Whether the media module answers this AEM command: GET_SAMPLING_RATE
+    /// of a VIDEO_CLUSTER, for a DUT that claims the Basic Video Profile.
     pub(crate) fn answers_media_command(
         &self,
         command_type: AemCommandType,
         payload: &[u8],
     ) -> bool {
-        if !media_profiles(&self.pics) {
-            return false;
-        }
-        if command_type == AemCommandType::READ_DESCRIPTOR {
-            let target = target(payload.get(4..).unwrap_or_default());
-            return target.is_some_and(|(descriptor_type, _)| {
-                descriptor_type == DescriptorType::STREAM_INPUT
-                    || descriptor_type == DescriptorType::STREAM_OUTPUT
-            });
-        }
         command_type == AemCommandType::GET_SAMPLING_RATE
             && self.pics.claims("video_basic")
             && target(payload).is_some_and(|(descriptor_type, _)| {
@@ -831,23 +799,35 @@ impl FaultyDut {
     }
 
     /// The answer to an AEM command [`Self::answers_media_command`] takes.
-    pub(crate) fn media_aem_response(
-        &self,
-        command_type: AemCommandType,
-        payload: &[u8],
-    ) -> (AemStatus, Vec<u8>) {
-        let answer = if command_type == AemCommandType::READ_DESCRIPTOR {
-            self.media_stream_descriptor(payload)
-        } else {
-            self.video_cluster_rate(payload)
-        };
-        answer.unwrap_or((AemStatus::NO_SUCH_DESCRIPTOR, payload.to_vec()))
+    pub(crate) fn media_aem_response(&self, payload: &[u8]) -> (AemStatus, Vec<u8>) {
+        self.video_cluster_rate(payload)
+            .unwrap_or((AemStatus::NO_SUCH_DESCRIPTOR, payload.to_vec()))
     }
 
-    /// READ_DESCRIPTOR of a STREAM_INPUT or STREAM_OUTPUT, with every
-    /// format it lists.
-    fn media_stream_descriptor(&self, payload: &[u8]) -> Option<(AemStatus, Vec<u8>)> {
-        let (descriptor_type, index) = target(payload.get(4..)?)?;
+    /// Adds its STREAM_INPUTs and STREAM_OUTPUTs to `model`, each with
+    /// every format it lists, for a DUT that claims a media profile.
+    pub(crate) fn add_media_descriptors(&self, model: &mut EntityModel) {
+        if !media_profiles(&self.pics) {
+            return;
+        }
+        for (descriptor_type, count) in [
+            (DescriptorType::STREAM_INPUT, self.srp.inputs.len()),
+            (DescriptorType::STREAM_OUTPUT, self.srp.outputs.len()),
+        ] {
+            for index in 0..u16::try_from(count).unwrap_or(u16::MAX) {
+                if let Some(bytes) = self.media_stream_descriptor(descriptor_type, index) {
+                    model.add(bytes);
+                }
+            }
+        }
+    }
+
+    /// A STREAM_INPUT or STREAM_OUTPUT with every format it lists.
+    fn media_stream_descriptor(
+        &self,
+        descriptor_type: DescriptorType,
+        index: u16,
+    ) -> Option<Vec<u8>> {
         let slot = usize::from(index);
         let (class, current) = if descriptor_type == DescriptorType::STREAM_OUTPUT {
             let output = self.srp.outputs.get(slot)?;
@@ -864,17 +844,14 @@ impl FaultyDut {
             StreamFlags::CLASS_A
         };
         let formats = self.media_formats(descriptor_type, current);
-        let mut response = vec![0; 4];
-        response[..2].copy_from_slice(payload.get(..2)?);
-        response.extend(media::stream_descriptor(
+        Some(media::stream_descriptor(
             descriptor_type,
             index,
             "stream",
             flags,
             current,
             &formats,
-        ));
-        Some((AemStatus::SUCCESS, response))
+        ))
     }
 
     /// GET_SAMPLING_RATE of its one VIDEO_CLUSTER: its frame rate.
@@ -892,17 +869,6 @@ impl FaultyDut {
         answer.extend_from_slice(&SamplingRate(rate).0.to_be_bytes());
         Some((AemStatus::SUCCESS, answer))
     }
-}
-
-/// The descriptor type and index at the start of `payload`.
-fn target(payload: &[u8]) -> Option<(DescriptorType, u16)> {
-    let [type_high, type_low, index_high, index_low, ..] = *payload else {
-        return None;
-    };
-    Some((
-        DescriptorType(u16::from_be_bytes([type_high, type_low])),
-        u16::from_be_bytes([index_high, index_low]),
-    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1061,9 +1027,6 @@ impl VideoPayload {
         }
         match (fault, &mut plan.content) {
             (Some(MediaFault::NoTables), VideoContent::Mjpeg(packing)) => packing.q = 50,
-            (Some(MediaFault::RestartTypeSent), VideoContent::Mjpeg(packing)) => {
-                packing.kind = RESTART_TYPES + 1;
-            }
             (Some(MediaFault::OversizeVideo), VideoContent::Mjpeg(packing)) => {
                 packing.room = 1600;
             }

@@ -11,7 +11,7 @@ use avb_mrp::msrp::{self, TalkerDeclaration};
 use tslan_cert_engine::pics::{Advertise, SrClass};
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::srp::class_intervals;
-use tslan_cert_engine::{MILLISECOND, Nanos, SECOND};
+use tslan_cert_engine::{Nanos, SECOND};
 
 use crate::FaultyDut;
 use crate::srp::{SrpFault, VLAN_ETHERTYPE, tagged_avtp};
@@ -153,10 +153,12 @@ impl FaultyDut {
         let bursts = self.srp_fault() == Some(SrpFault::BurstyTalker);
         let uncertain = false;
         let uncertain = uncertain || self.timing_uncertain(now);
-        let presentation = u64::try_from(self.local(now) + 2 * MILLISECOND).unwrap_or(0);
+        let local = self.local(now);
         for index in 0..self.srp.outputs.len() {
             let unique = u16::try_from(index).unwrap_or(u16::MAX);
             let stream_id = self.stream_id(unique);
+            let transit = Nanos::from(self.entity.transit_time(unique));
+            let presentation = u64::try_from(local + transit).unwrap_or(0);
             let mut frames = Vec::new();
             let output = &mut self.srp.outputs[index];
             let mut late = 0;

@@ -546,10 +546,6 @@ pub struct LiteEndpoint {
     /// The latest beacon answered: its sequenceId, the first responder's
     /// clock, and whether another answered it too.
     beacon_answer: Option<(u16, ClockIdentity, bool)>,
-    /// The controllers registered for unsolicited notifications, and
-    /// their addresses.
-    registered: Vec<(::atdecc::EntityId, MacAddress)>,
-    unsolicited_sequence: u16,
     /// The status it last reported, its offset left out, and whether the
     /// offset was beyond the alarm threshold.
     reported: Option<[u8; 30]>,
@@ -654,8 +650,6 @@ impl LiteEndpoint {
             beacon_next: 0,
             beacons_sent: 0,
             beacon_answer: None,
-            registered: Vec::new(),
-            unsolicited_sequence: 0,
             reported: None,
             alarmed: false,
             offset: 0,
@@ -965,9 +959,6 @@ impl FaultyDut {
         let Some(inner) = untag(frame) else {
             return;
         };
-        if inner.tag.is_none() && inner.ethertype == AVTP_ETHERTYPE {
-            self.note_lite_registration(frame);
-        }
         self.take_lite_frame(now, frame, &inner, out);
         self.report_lite_status(out, None);
     }
@@ -1312,6 +1303,7 @@ impl FaultyDut {
             .get(..2)
             .map(|octets| u16::from_be_bytes([octets[0], octets[1]]));
         let command_type = message.command_type;
+        let controller = pdu.header.controller_entity_id;
         let mut data = message.data.to_vec();
         let status = if !self.lite.capable {
             AemStatus::NOT_IMPLEMENTED
@@ -1321,8 +1313,12 @@ impl FaultyDut {
             data = self.lite_status().to_bytes().to_vec();
             AemStatus::SUCCESS
         } else if command_type == LiteCommandType::SET_LITE_CONFIG {
-            let status = self.configure_lite(now, &data, out);
-            if status == AemStatus::SUCCESS {
+            let status = if self.entity.locked_against(now, controller) {
+                AemStatus::ENTITY_LOCKED
+            } else {
+                self.configure_lite(now, &data, out)
+            };
+            if status == AemStatus::SUCCESS || status == AemStatus::ENTITY_LOCKED {
                 let flags = if self.lite.escalation {
                     LiteConfigFlags::ESCALATION_ALLOWED.0
                 } else {
@@ -1358,7 +1354,7 @@ impl FaultyDut {
             );
         }
         // The controller that changed it has its answer, not a notice.
-        self.report_lite_status(out, Some(pdu.header.controller_entity_id));
+        self.report_lite_status(out, Some(controller));
     }
 
     /// The grandmaster's time when its own clock reads `local`: the
@@ -1556,43 +1552,9 @@ impl FaultyDut {
         true
     }
 
-    /// Takes REGISTER_UNSOLICITED_NOTIFICATION and its DEREGISTER, which
-    /// its unsolicited GET_LITE_STATUS goes by.
-    fn note_lite_registration(&mut self, frame: &Frame) {
-        let Ok(pdu) = ::atdecc::AemPdu::decode(&frame.payload) else {
-            return;
-        };
-        if pdu.header.message_type != AecpMessageType::AEM_COMMAND
-            || pdu.header.target_entity_id != self.entity_id()
-        {
-            return;
-        }
-        let controller = pdu.header.controller_entity_id;
-        match pdu.command_type {
-            ::atdecc::AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
-                self.lite
-                    .registered
-                    .retain(|(known, _)| *known != controller);
-                self.lite.registered.push((controller, frame.source));
-            }
-            ::atdecc::AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                self.lite
-                    .registered
-                    .retain(|(known, _)| *known != controller);
-            }
-            _ => {}
-        }
-    }
-
-    /// Whether it answers an AEM command for AVB Lite: the registration
-    /// for unsolicited notifications.
-    pub(crate) fn answers_lite_aem(&self, command_type: ::atdecc::AemCommandType) -> bool {
+    /// Whether it answers GET_LITE_STATUS.
+    pub(crate) fn answers_lite_status(&self) -> bool {
         self.lite.capable
-            && matches!(
-                command_type,
-                ::atdecc::AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION
-                    | ::atdecc::AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION
-            )
     }
 
     /// Sends GET_LITE_STATUS unsolicited to each registered controller but
@@ -1621,19 +1583,10 @@ impl FaultyDut {
             .to_be_bytes()
             .to_vec();
         payload.extend_from_slice(&status.to_bytes());
-        for (controller, mac) in self.lite.registered.clone() {
-            if Some(controller) == except {
-                continue;
-            }
-            self.lite.unsolicited_sequence = self.lite.unsolicited_sequence.wrapping_add(1);
+        let message_type = AecpMessageType::VENDOR_UNIQUE_RESPONSE;
+        for (mac, header) in self.notification_headers(message_type, except) {
             let response = VendorUniquePdu {
-                header: AecpHeader {
-                    message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
-                    status: AemStatus::SUCCESS.0,
-                    target_entity_id: self.entity_id(),
-                    controller_entity_id: controller,
-                    sequence_id: self.lite.unsolicited_sequence,
-                },
+                header,
                 protocol_id: STATUS_PROTOCOL_ID,
                 payload: &payload,
             };

@@ -14,7 +14,7 @@ use gptp::message::Body;
 use tslan_cert_engine::domain1::{TimeEvent, TimePeer};
 use tslan_cert_engine::gptp_grandmaster::{Domain0Grandmaster, is_domain0_time};
 use tslan_cert_engine::peer::Control;
-use tslan_cert_engine::voice::{Controller, Event, VoiceCommand, event_type, unsolicited_voice};
+use tslan_cert_engine::voice::{Event, VoiceCommand, event_type, unsolicited_voice};
 use tslan_cert_engine::voice_endpoint::{CommandKind, EndpointPeer};
 use tslan_cert_engine::{
     Harness, HarnessError, MILLISECOND, Nanos, OperatorTask, Outcome, SECOND, Verdict, milliseconds,
@@ -394,7 +394,7 @@ impl VoiceUnit {
 fn observe_events(harness: &mut dyn Harness, pics: &Pics) -> Result<(VoiceUnit, EventRun), Stop> {
     let mut unit = VoiceUnit::find(harness, pics)?;
     let mut timescale = Timescale::learn(harness, &mut unit)?;
-    let mut observer = Controller::new(OBSERVER, 0x7d00);
+    let mut observer = unit.observer(harness);
     unit.register(harness, &mut observer)?;
     let before = unit.status(harness)?.last_event_sequence;
     unit.evidence.push(note(
@@ -572,7 +572,7 @@ pub fn repeated_event(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome
             first.time,
             format!("first contact: {}", first.describe()),
         )];
-        if !endpoint.registered.contains(&controller) {
+        if !endpoint.responder.is_registered(controller) {
             endpoint.run_until(harness, first.time + REGISTER_WAIT, &mut |command| {
                 if command.kind == registration && command.controller() == controller {
                     Control::Stop
@@ -581,7 +581,7 @@ pub fn repeated_event(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome
                 }
             })?;
         }
-        if !endpoint.registered.contains(&controller) {
+        if !endpoint.responder.is_registered(controller) {
             endpoint.send_events_to(controller, first.source);
             evidence.push(note(
                 harness.now(),

@@ -1,22 +1,17 @@
 //! What the media tests read of the DUT through its ATDECC entity: its
-//! stream inputs and outputs with the formats each supports, their state
-//! and counters, a stream output's max transit time, and the sampling rate
-//! of an AUDIO_UNIT or VIDEO_CLUSTER, which for video is its frame rate.
+//! stream inputs and outputs with the formats each supports, and the frame
+//! rate of each VIDEO_CLUSTER.
 //!
-//! Every reader goes through [`Atdecc::command`], so it works the same on
-//! a network port and in the simulation. The checks on what is read are in
+//! The commands are [`Atdecc`]'s, and the units, clusters and maps are in
+//! [`media_model`](crate::media_model). The checks on what is read are in
 //! [`media_audio`](crate::media_audio) and
 //! [`media_video`](crate::media_video).
 
-use atdecc::AemCommandType;
-use atdecc::aem::{self, Counters, MaxTransitTime, SetSamplingRate, StreamInfo};
-use atdecc::descriptor::{
-    ConfigurationDescriptor, DescriptorType, EntityDescriptor, SamplingRate, StreamDescriptor,
-    StreamFlags,
-};
+use atdecc::descriptor::{DescriptorType, SamplingRate, StreamDescriptor, StreamFlags};
 use atdecc::stream_format::StreamFormat;
 
 use crate::atdecc::{Atdecc, AtdeccError};
+use crate::entity_model::read_summary;
 use crate::{Harness, PortIndex};
 
 /// The most stream inputs or outputs of one kind the tester reads.
@@ -110,33 +105,6 @@ impl MediaModel {
     }
 }
 
-/// Reads a descriptor of the DUT's entity on `port`, and gives back its
-/// octets from its descriptor_type field on.
-pub fn read_descriptor(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    configuration: u16,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<Vec<u8>, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "READ_DESCRIPTOR",
-        AemCommandType::READ_DESCRIPTOR,
-        &|addressing, out| {
-            aem::encode_read_descriptor(addressing, configuration, descriptor_type, index, out)
-        },
-    )?;
-    let response = aem::ReadDescriptorResponse::decode(&payload)
-        .map_err(|_| AtdeccError::Malformed("READ_DESCRIPTOR"))?;
-    if response.descriptor_type != descriptor_type || response.index != index {
-        return Err(AtdeccError::Malformed("READ_DESCRIPTOR"));
-    }
-    Ok(response.descriptor.to_vec())
-}
-
 /// Reads the DUT's streams: its ENTITY descriptor for the current
 /// configuration, that CONFIGURATION for its descriptor counts, then each
 /// STREAM_INPUT and STREAM_OUTPUT.
@@ -145,25 +113,11 @@ pub fn read_model(
     harness: &mut dyn Harness,
     port: PortIndex,
 ) -> Result<MediaModel, AtdeccError> {
-    let entity = read_descriptor(atdecc, harness, port, 0, DescriptorType::ENTITY, 0)?;
-    let configuration = EntityDescriptor::decode(&entity)
-        .map_err(|_| AtdeccError::Malformed("READ_DESCRIPTOR"))?
-        .current_configuration;
-    let bytes = read_descriptor(
-        atdecc,
-        harness,
-        port,
-        configuration,
-        DescriptorType::CONFIGURATION,
-        configuration,
-    )?;
-    let counts: Vec<(DescriptorType, u16)> = ConfigurationDescriptor::decode(&bytes)
-        .map_err(|_| AtdeccError::Malformed("READ_DESCRIPTOR"))?
-        .descriptor_counts()
-        .collect();
+    let summary = read_summary(atdecc, harness, port)?;
+    let configuration = summary.configuration;
     let mut model = MediaModel {
         configuration,
-        counts,
+        counts: summary.counts,
         ..MediaModel::default()
     };
     for (descriptor_type, input) in [
@@ -173,7 +127,7 @@ pub fn read_model(
         let count = model.count(descriptor_type).min(MOST_STREAMS);
         for index in 0..count {
             let bytes =
-                read_descriptor(atdecc, harness, port, configuration, descriptor_type, index)?;
+                atdecc.read_descriptor(harness, port, configuration, descriptor_type, index)?;
             let stream = MediaStream::from_descriptor(&bytes)
                 .ok_or(AtdeccError::Malformed("READ_DESCRIPTOR"))?;
             if input {
@@ -186,122 +140,6 @@ pub fn read_model(
     Ok(model)
 }
 
-/// GET_STREAM_INFO of a stream input or output.
-pub fn stream_info(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<StreamInfo, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_STREAM_INFO",
-        AemCommandType::GET_STREAM_INFO,
-        &|addressing, out| aem::encode_get_stream_info(addressing, descriptor_type, index, out),
-    )?;
-    StreamInfo::decode(&payload).map_err(|_| AtdeccError::Malformed("GET_STREAM_INFO"))
-}
-
-/// GET_COUNTERS of a descriptor, such as a STREAM_INPUT.
-pub fn counters(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<Counters, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_COUNTERS",
-        AemCommandType::GET_COUNTERS,
-        &|addressing, out| aem::encode_get_counters(addressing, descriptor_type, index, out),
-    )?;
-    Counters::decode(&payload).map_err(|_| AtdeccError::Malformed("GET_COUNTERS"))
-}
-
-/// GET_STREAM_FORMAT of a stream input or output: its current format.
-pub fn stream_format(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<StreamFormat, AtdeccError> {
-    let mut command = [0; 4];
-    command[0..2].copy_from_slice(&descriptor_type.0.to_be_bytes());
-    command[2..4].copy_from_slice(&index.to_be_bytes());
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_STREAM_FORMAT",
-        AemCommandType::GET_STREAM_FORMAT,
-        &|addressing, out| {
-            encode_plain(addressing, AemCommandType::GET_STREAM_FORMAT, &command, out)
-        },
-    )?;
-    let octets: [u8; 8] = payload
-        .get(4..12)
-        .and_then(|octets| octets.try_into().ok())
-        .ok_or(AtdeccError::Malformed("GET_STREAM_FORMAT"))?;
-    Ok(StreamFormat(u64::from_be_bytes(octets)))
-}
-
-/// SET_STREAM_FORMAT of a stream input or output, giving back the format
-/// it has after.
-pub fn set_stream_format(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    descriptor_type: DescriptorType,
-    index: u16,
-    format: StreamFormat,
-) -> Result<StreamFormat, AtdeccError> {
-    let set = aem::SetStreamFormat {
-        descriptor_type,
-        index,
-        format,
-    };
-    let payload = atdecc.command(
-        harness,
-        port,
-        "SET_STREAM_FORMAT",
-        AemCommandType::SET_STREAM_FORMAT,
-        &|addressing, out| set.encode(addressing, out),
-    )?;
-    aem::SetStreamFormat::decode(&payload)
-        .map(|answer| answer.format)
-        .map_err(|_| AtdeccError::Malformed("SET_STREAM_FORMAT"))
-}
-
-/// GET_SAMPLING_RATE of an AUDIO_UNIT, VIDEO_CLUSTER or SENSOR_CLUSTER:
-/// for a VIDEO_CLUSTER, its frame rate.
-pub fn sampling_rate(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<SamplingRate, AtdeccError> {
-    let mut command = [0; 8];
-    command[0..2].copy_from_slice(&descriptor_type.0.to_be_bytes());
-    command[2..4].copy_from_slice(&index.to_be_bytes());
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_SAMPLING_RATE",
-        AemCommandType::GET_SAMPLING_RATE,
-        &|addressing, out| {
-            encode_plain(addressing, AemCommandType::GET_SAMPLING_RATE, &command, out)
-        },
-    )?;
-    SetSamplingRate::decode(&payload)
-        .map(|answer| answer.rate)
-        .map_err(|_| AtdeccError::Malformed("GET_SAMPLING_RATE"))
-}
-
 /// The frame rate of each VIDEO_CLUSTER the DUT has, in order of index:
 /// GET_SAMPLING_RATE of cluster 0, 1 and on, until the DUT answers that
 /// there is no such descriptor.
@@ -312,7 +150,7 @@ pub fn video_cluster_rates(
 ) -> Result<Vec<(u16, SamplingRate)>, AtdeccError> {
     let mut rates = Vec::new();
     for index in 0..MOST_VIDEO_CLUSTERS {
-        match sampling_rate(atdecc, harness, port, DescriptorType::VIDEO_CLUSTER, index) {
+        match atdecc.sampling_rate(harness, port, DescriptorType::VIDEO_CLUSTER, index) {
             Ok(rate) => rates.push((index, rate)),
             Err(AtdeccError::Refused { status, .. })
                 if status == atdecc::AemStatus::NO_SUCH_DESCRIPTOR.0 =>
@@ -323,49 +161,6 @@ pub fn video_cluster_rates(
         }
     }
     Ok(rates)
-}
-
-/// GET_MAX_TRANSIT_TIME of a stream output, in nanoseconds.
-pub fn max_transit_time(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    output: u16,
-) -> Result<u64, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "GET_MAX_TRANSIT_TIME",
-        AemCommandType::GET_MAX_TRANSIT_TIME,
-        &|addressing, out| aem::encode_get_max_transit_time(addressing, output, out),
-    )?;
-    MaxTransitTime::decode(&payload)
-        .map(|answer| answer.nanoseconds)
-        .map_err(|_| AtdeccError::Malformed("GET_MAX_TRANSIT_TIME"))
-}
-
-/// Encodes an AEM command whose command specific data is `payload` as it
-/// is.
-fn encode_plain(
-    addressing: aem::Addressing,
-    command_type: AemCommandType,
-    payload: &[u8],
-    out: &mut [u8],
-) -> Result<usize, atdecc::EncodeError> {
-    atdecc::AemPdu {
-        header: atdecc::AecpHeader {
-            message_type: atdecc::AecpMessageType::AEM_COMMAND,
-            status: atdecc::AemStatus::SUCCESS.0,
-            target_entity_id: addressing.target,
-            controller_entity_id: addressing.controller,
-            sequence_id: addressing.sequence_id,
-        },
-        unsolicited: false,
-        controller_request: false,
-        command_type,
-        payload,
-    }
-    .encode(out)
 }
 
 /// A sampling rate in hertz, its pull applied (IEEE 1722.1-2021, 7.3.1):
@@ -418,7 +213,7 @@ pub fn stream_descriptor(
 
 #[cfg(test)]
 mod tests {
-    use atdecc::{AecpHeader, AecpMessageType, AemPdu, AemStatus};
+    use atdecc::{AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus};
 
     use super::*;
     use crate::sim::{Emission, SimConfig, SimDevice, SimHarness};
@@ -576,13 +371,7 @@ mod tests {
         assert_eq!(output.formats.len(), 2);
         assert!(output.is_video() && !output.is_audio());
         assert_eq!(
-            stream_format(
-                &mut atdecc,
-                &mut harness,
-                0,
-                DescriptorType::STREAM_OUTPUT,
-                0
-            ),
+            atdecc.stream_format(&mut harness, 0, DescriptorType::STREAM_OUTPUT, 0),
             Ok(StreamFormat(0x0302_0100_0000_0000))
         );
     }
@@ -616,14 +405,7 @@ mod tests {
         let rates = video_cluster_rates(&mut atdecc, &mut harness, 0).expect("the rates");
         assert_eq!(rates, vec![(0, SamplingRate(30))]);
         assert_eq!(
-            read_descriptor(
-                &mut atdecc,
-                &mut harness,
-                0,
-                0,
-                DescriptorType::VIDEO_UNIT,
-                0
-            ),
+            atdecc.read_descriptor(&mut harness, 0, 0, DescriptorType::VIDEO_UNIT, 0),
             Err(AtdeccError::Refused {
                 command: "READ_DESCRIPTOR",
                 status: AemStatus::NO_SUCH_DESCRIPTOR.0

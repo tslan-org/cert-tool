@@ -22,7 +22,7 @@
 
 use atdecc::{AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, EntityId};
 
-use crate::atdecc::{ETHERTYPE, Entity};
+use crate::atdecc::{ETHERTYPE, Entity, status_name};
 use crate::{Frame, Harness, HarnessError, MILLISECOND, Nanos, PortIndex, Received};
 
 /// The voice protocol's ID: the MA-S `8C-1F-64-36-C` and sub-protocol
@@ -579,16 +579,8 @@ impl Answer {
 
     /// The status's name, as IEEE 1722.1-2021 Table 7-141 gives it.
     pub fn status_name(&self) -> String {
-        status_name(self.header.status)
+        status_name(AemStatus(self.header.status))
     }
-}
-
-/// A status's name, as IEEE 1722.1-2021 Table 7-141 gives it, or its
-/// number.
-pub fn status_name(status: u8) -> String {
-    AemStatus(status)
-        .name()
-        .map_or_else(|| format!("status {status}"), str::to_owned)
 }
 
 /// A command and its answers: IN_PROGRESS ones, then the last.
@@ -870,22 +862,6 @@ pub fn unsolicited_voice(received: &Received) -> Option<(EntityId, VoiceCommand,
             pdu.header.controller_entity_id,
             message.command,
             message.data.to_vec(),
-        )
-    })
-}
-
-/// The command type, controller and payload of an unsolicited AEM
-/// response, if the frame is one.
-pub fn unsolicited_aem(received: &Received) -> Option<(EntityId, AemCommandType, Vec<u8>)> {
-    if received.frame.ethertype != ETHERTYPE {
-        return None;
-    }
-    let pdu = AemPdu::decode(&received.frame.payload).ok()?;
-    (pdu.header.message_type == AecpMessageType::AEM_RESPONSE && pdu.unsolicited).then(|| {
-        (
-            pdu.header.controller_entity_id,
-            pdu.command_type,
-            pdu.payload.to_vec(),
         )
     })
 }

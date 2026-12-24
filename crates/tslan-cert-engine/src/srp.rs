@@ -1161,6 +1161,69 @@ impl SrpPeer {
         self.mvrp.leave_all_at(clock);
     }
 
+    /// Sends a LeaveAll of `application` now, whether or not the peer has
+    /// a LeaveAll timer, and declares again within JoinTime what it still
+    /// declares, once the peer runs on. What the DUT declares stays
+    /// registered here.
+    pub fn send_leave_all(
+        &mut self,
+        harness: &mut dyn Harness,
+        application: Application,
+    ) -> Result<Nanos, HarnessError> {
+        let pdu = leave_all_pdu(application);
+        let time = self.send_raw(harness, application, pdu.clone())?;
+        self.sent.push(Mrpdu::read(time, application, &pdu));
+        let clock = self.clock(time);
+        self.participant_mut(application)
+            .handle_host_pdu(clock, &pdu);
+        Ok(time)
+    }
+
+    /// Stops declaring an attribute and sends no Leave for it, so that the
+    /// DUT learns of it only from the next LeaveAll.
+    fn drop_quietly(
+        &mut self,
+        now: Nanos,
+        application: Application,
+        attribute_type: u8,
+        key: Vec<u8>,
+    ) {
+        let clock = self.clock(now);
+        let Some((value, four_packed)) =
+            self.declared
+                .remove(&(application, attribute_type, key.clone()))
+        else {
+            return;
+        };
+        // A participant withdraws with no Leave what its host declares too.
+        let hosted = |event| {
+            mrpdu_of(
+                application,
+                attribute_type,
+                vec![(value.clone(), event, four_packed)],
+            )
+        };
+        let participant = self.participant_mut(application);
+        participant.handle_host_pdu(clock, &hosted(Event::JoinIn));
+        participant.withdraw(clock, attribute_type, &key);
+        participant.handle_host_pdu(clock, &hosted(Event::Lv));
+    }
+
+    /// Stops declaring the Talker attribute of `stream_id`, with no Leave.
+    pub fn drop_talker(&mut self, now: Nanos, stream_id: u64) {
+        for attribute_type in [attribute::TALKER_ADVERTISE, attribute::TALKER_FAILED] {
+            let key = stream_id.to_be_bytes().to_vec();
+            self.drop_quietly(now, Application::Msrp, attribute_type, key);
+        }
+    }
+
+    /// Stops declaring the Listener attribute of `stream_id`, with no
+    /// Leave.
+    pub fn drop_listener(&mut self, now: Nanos, stream_id: u64) {
+        let key = stream_id.to_be_bytes().to_vec();
+        self.drop_quietly(now, Application::Msrp, attribute::LISTENER, key);
+    }
+
     /// Sends an MRPDU payload of `application` as it is, such as a
     /// malformed one.
     pub fn send_raw(
@@ -1854,6 +1917,7 @@ pub fn class_interval(class: SrClass) -> Nanos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::{Emission, SimConfig, SimDevice, SimHarness};
 
     #[test]
     fn a_tag_reads_back() {
@@ -1905,5 +1969,83 @@ mod tests {
         assert_eq!(header.timestamp, Some(1234));
         assert!(header.matches(&layout));
         assert_eq!(avtp_stream_id(&pdu), Some(0x0200_5e10_0001_0000));
+    }
+
+    /// A device that registers nothing and says nothing.
+    struct Quiet;
+
+    impl SimDevice for Quiet {
+        fn mac(&self, _port: PortIndex) -> MacAddress {
+            MacAddress([0x02, 0, 0, 0, 0, 0x99])
+        }
+
+        fn poll_timeout(&self) -> Option<Nanos> {
+            None
+        }
+
+        fn handle_timeout(&mut self, _now: Nanos, _out: &mut Vec<Emission>) {}
+
+        fn handle_frame(
+            &mut self,
+            _now: Nanos,
+            _port: PortIndex,
+            _frame: &Frame,
+            _out: &mut Vec<Emission>,
+        ) {
+        }
+
+        fn handle_transmitted(&mut self, _now: Nanos, _token: u64, _out: &mut Vec<Emission>) {}
+
+        fn set_link(&mut self, _now: Nanos, _port: PortIndex, _up: bool) {}
+    }
+
+    #[test]
+    fn a_dropped_declaration_goes_with_the_next_leave_all_and_no_leave() {
+        const KEPT: u64 = 1;
+        const DROPPED: u64 = 2;
+        let mut harness = SimHarness::new(Box::new(Quiet), SimConfig::default());
+        let mut peer = SrpPeer::new(&harness, 0).without_gptp().without_leave_all();
+        for stream_id in [KEPT, DROPPED] {
+            peer.declare_listener(harness.now(), stream_id, ListenerState::Ready);
+        }
+        peer.run_for(&mut harness, 2 * SECOND).expect("harness");
+        let declares = |mrpdu: &Mrpdu, stream_id: u64| {
+            mrpdu.declares(attribute::LISTENER, &stream_id.to_be_bytes())
+        };
+        assert!(peer.sent.iter().any(|mrpdu| declares(mrpdu, DROPPED)));
+
+        let dropped = harness.now();
+        peer.drop_listener(dropped, DROPPED);
+        peer.run_for(&mut harness, 2 * SECOND).expect("harness");
+        let asked = peer
+            .send_leave_all(&mut harness, Application::Msrp)
+            .expect("harness");
+        peer.run_for(&mut harness, 2 * SECOND).expect("harness");
+        let after: Vec<&Mrpdu> = peer
+            .sent
+            .iter()
+            .filter(|mrpdu| mrpdu.time > dropped)
+            .collect();
+        assert_eq!(after.iter().filter(|mrpdu| mrpdu.leave_all()).count(), 1);
+        assert!(!after.iter().any(|mrpdu| {
+            declares(mrpdu, DROPPED) || mrpdu.leaves(attribute::LISTENER, &DROPPED.to_be_bytes())
+        }));
+        assert!(after.iter().any(|mrpdu| {
+            mrpdu.time > asked && mrpdu.time < asked + SECOND && declares(mrpdu, KEPT)
+        }));
+
+        // Declared once more, it goes out as any other does.
+        let again = harness.now();
+        peer.declare_listener(again, DROPPED, ListenerState::Ready);
+        peer.run_for(&mut harness, 2 * SECOND).expect("harness");
+        let declared = |mrpdu: &&Mrpdu| mrpdu.time > again && declares(mrpdu, DROPPED);
+        assert!(peer.sent.iter().any(|mrpdu| declared(&mrpdu)));
+        peer.withdraw_listener(harness.now(), DROPPED);
+        peer.run_for(&mut harness, 2 * SECOND).expect("harness");
+        assert!(
+            peer.sent
+                .iter()
+                .any(|mrpdu| mrpdu.leaves(attribute::LISTENER, &DROPPED.to_be_bytes()))
+        );
     }
 }

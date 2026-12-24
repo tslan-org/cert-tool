@@ -105,6 +105,12 @@ struct Port {
     link_up: bool,
 }
 
+/// The link rate in Mb/s in a port's `speed` file, which has -1 while the
+/// rate is unknown.
+fn parse_speed(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|rate| *rate > 0)
+}
+
 /// The tester's ports, as a [`Harness`].
 pub struct PortHarness {
     ports: Vec<Port>,
@@ -673,6 +679,16 @@ impl Harness for PortHarness {
         matches!(self.timing, Timing::Hardware { .. })
     }
 
+    /// A port with no hardware clock, such as a veth, reports a rate that
+    /// is not a cable's, so it gives none.
+    fn link_rate_mbps(&self, port: PortIndex) -> Option<u32> {
+        if !self.precise_time_stamps() {
+            return None;
+        }
+        let name = &self.ports.get(port)?.name;
+        parse_speed(&std::fs::read_to_string(format!("/sys/class/net/{name}/speed")).ok()?)
+    }
+
     fn ask_operator(&mut self, task: OperatorTask) -> bool {
         self.operator
             .as_mut()
@@ -786,6 +802,14 @@ impl Drop for PortHarness {
 mod tests {
     use super::*;
     use crate::SECOND;
+
+    #[test]
+    fn reads_a_link_rate_the_port_knows() {
+        assert_eq!(parse_speed("2500\n"), Some(2500));
+        assert_eq!(parse_speed("-1\n"), None);
+        assert_eq!(parse_speed("0\n"), None);
+        assert_eq!(parse_speed(""), None);
+    }
 
     fn bytes(ethertype: u16, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e];

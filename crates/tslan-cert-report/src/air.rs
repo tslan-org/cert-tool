@@ -83,7 +83,7 @@ pub fn results(
             let mut result = TestResult::new(
                 check.id,
                 check.requirement,
-                requirement.map_or("", |requirement| requirement.text.as_str()),
+                &requirement.map_or_else(String::new, |requirement| requirement.described()),
                 requirement.map_or("", |requirement| requirement.reference.as_str()),
                 check.title,
                 started,

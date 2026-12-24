@@ -9,6 +9,7 @@ pub use tslan_cert_engine::pics::{Pics, Restart, Role, SrClass};
 use tslan_cert_engine::{Evidence, Harness, HarnessError, Nanos, Outcome, Verdict};
 
 pub mod avb_core;
+pub mod controller_available;
 pub mod gptp_working_clock;
 pub mod lite;
 pub mod robotics;
@@ -158,7 +159,8 @@ pub struct TestRun {
 /// Runs one test. A test the PICS rules out is NOT APPLICABLE, and one
 /// that needs more ports than the tester has is inconclusive. A harness
 /// error ends it as inconclusive, with the reason: the tester failed, not
-/// the DUT.
+/// the DUT. A CONTROLLER_AVAILABLE the DUT asks of the tester's controllers
+/// is answered and noted in the evidence, and the test does not see it.
 pub fn run(case: &TestCase, harness: &mut dyn Harness, pics: &Pics) -> TestRun {
     let started = harness.now();
     if let Some(reason) = (case.applies)(pics) {
@@ -180,7 +182,8 @@ pub fn run(case: &TestCase, harness: &mut dyn Harness, pics: &Pics) -> TestRun {
             ),
         };
     }
-    let outcome = (case.run)(harness, pics).unwrap_or_else(|error| {
+    let mut harness = controller_available::AnsweringHarness::new(harness);
+    let mut outcome = (case.run)(&mut harness, pics).unwrap_or_else(|error| {
         Outcome::inconclusive(
             format!("the run stopped: {error}"),
             vec![Evidence {
@@ -189,6 +192,7 @@ pub fn run(case: &TestCase, harness: &mut dyn Harness, pics: &Pics) -> TestRun {
             }],
         )
     });
+    outcome.evidence.extend(harness.evidence());
     TestRun { started, outcome }
 }
 

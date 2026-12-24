@@ -19,7 +19,6 @@ use tslan_cert_engine::srp::{
     StreamFrame, TalkerDeclaration, TesterStream, aaf_builder, aaf_format, attribute,
     avtp_stream_id, class_domain, class_interval, class_intervals, leave_all_pdu, mrpdu_of, mvrp,
 };
-use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::voice;
 use tslan_cert_engine::{
     Evidence, Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, Verdict, milliseconds,
@@ -618,7 +617,8 @@ pub(crate) fn tester_stream(
     let class = port.sr_class();
     // The format the input is set to now, as GET_STREAM_FORMAT gives it,
     // else the PICS's.
-    let format = srp_atdecc::stream_format(atdecc, harness, 0, DescriptorType::STREAM_INPUT, input)
+    let format = atdecc
+        .stream_format(harness, 0, DescriptorType::STREAM_INPUT, input)
         .ok()
         .or_else(|| port.stream_format(&pics.audio))
         .unwrap_or_else(|| aaf_format(48_000, 2, class_intervals(class)));
@@ -2416,8 +2416,9 @@ fn late_advertise(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Har
 /// The DUT's STREAM_INPUT 0 counters: frames received and frames of an
 /// unsupported format, when it reports both.
 fn input_counters(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Option<(u32, u32)> {
-    let counters =
-        srp_atdecc::counters(atdecc, harness, 0, DescriptorType::STREAM_INPUT, 0).ok()?;
+    let counters = atdecc
+        .counters(harness, 0, DescriptorType::STREAM_INPUT, 0)
+        .ok()?;
     let input = counters.stream_input()?;
     Some((input.frames_rx?, input.unsupported_format?))
 }

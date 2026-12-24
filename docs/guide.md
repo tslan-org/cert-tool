@@ -375,7 +375,7 @@ entity_id = "00005efffe005301"
 
 [[profiles]]
 key = "avb_core"
-version = "0.9-draft"
+version = "1.0-draft"
 
 [audio]
 sample_rates = [48000, 96000]
@@ -436,6 +436,7 @@ mjpeg_sizes = ["720p", "1080p"]   # the picture sizes it sends or takes MJPEG in
 h264 = true                       # it offers or accepts H.264
 mjpeg_restart_markers = false     # it offers or accepts MJPEG with restart markers
 frame_rate = 30                   # the frames per second its talker sends
+link_rate_mbps = 0                # the rate of the link to the device in Mb/s; 0 reads it from the tester's port
 ```
 
 #### Voice (Voice Assistant)
@@ -650,8 +651,8 @@ A test that needs more ports than the run has ends INCONCLUSIVE and names them. 
 | Verdict | Meaning | What to do |
 |---|---|---|
 | PASS | Seen, and met | Nothing |
-| FAIL | Seen, and not met: a "shall" or "must" | Fix the device; the evidence shows the frames and times |
-| WARN | Seen, and not met: a "should" or a recommendation | Consider fixing it; it does not block certification |
+| FAIL | Seen, and not met: a mandatory requirement, or an option the PICS claims | Fix the device; the evidence shows the frames and times |
+| WARN | Seen, and not met: a recommended requirement | Consider fixing it; it does not block certification |
 | INCONCLUSIVE | Could not be seen with what this run has | Read the summary: it says what was missing, such as a state the device does not report |
 | NOT APPLICABLE | The PICS rules the test out | Check that the PICS is right |
 | DECLARED | Taken from the PICS, because only the vendor can say | Make sure the statement is true |
@@ -758,7 +759,7 @@ The tool can make a certification run and check its bundle today. The certificat
 
    It needs a port with hardware time stamps, and a PICS that claims at least one profile, at the version this tool carries (`tslan-cert coverage` lists them). It runs every test that applies, so it takes no test names, `--quick`, `--sim`, `--fault` or `--avb-lite` (say AVB Lite in the PICS). It reads the device's entity ID, name and firmware version over ATDECC for the manifest, and warns when the firmware differs from the PICS. Without `--certify`, a run is a trial: its bundle is the same, but `verify` does not pass it.
 
-   The run passes when no test ends FAIL, and no test of a "shall" requirement ends INCONCLUSIVE. WARN does not block certification.
+   The run passes when no test ends FAIL, and no test ends INCONCLUSIVE except of a recommended requirement. WARN does not block certification.
 3. **Check the bundle.** The run writes a bundle, a folder in `tslan-cert-results/bundle`: the report, `results.json`, the PICS, the captures, and `manifest.json` with the tool's version, the firmware version read from the device and a hash of each file. For AVB Wireless, first add the capture checks to it with `tslan-cert analyze-wireless --bundle` (see [AVB Wireless, from a capture](#what-the-tests-do-profile-by-profile)). Check it the way the certifications repository will:
 
    ```sh
@@ -771,7 +772,7 @@ The tool can make a certification run and check its bundle today. The certificat
    - `hashes`: every file the manifest lists matches its hash, and no other file is there.
    - `release`: the tool was a release, and the run was a `--certify` run on hardware time stamps.
    - `coverage`: every test and capture check that applies to the PICS has a result, and every requirement of each claimed profile has a test, a capture check or a stated reason why not.
-   - `verdicts`: no FAIL, and no INCONCLUSIVE for a "shall" requirement.
+   - `verdicts`: no FAIL, and no INCONCLUSIVE except for a recommended requirement.
    - `evidence`: each test's capture is there and fits the test's time, and where tslan-cert knows how, the values a result rests on (intervals, turnaround times) come out the same when computed again from the capture. The AVB Wireless capture checks are computed again from the capture of the air, and must come out the same.
    - `size`: the bundle is under 50 MB.
 
@@ -783,7 +784,7 @@ The tool can make a certification run and check its bundle today. The certificat
    device = "Studio Mic"
    firmware = "2.4.1"
    contact = "certification@example.com"
-   profiles = [ { key = "avb_core", version = "0.9-draft" } ]
+   profiles = [ { key = "avb_core", version = "1.0-draft" } ]
    roles = ["talker"]
    lab = ""   # the lab that ran the tests, if one did
    ```

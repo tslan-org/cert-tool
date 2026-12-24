@@ -240,7 +240,7 @@ fn coverage(only: Option<&str>) -> Result<ExitCode, String> {
                 "  {:<8} {:<12} {}",
                 requirement.id,
                 status,
-                requirement.text
+                requirement.described()
             );
         }
         say!("  {}\n", coverage.summary());

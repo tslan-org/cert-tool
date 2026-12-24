@@ -1,6 +1,10 @@
-//! The tester's ATDECC controller: it finds the DUT's entity and reads the
-//! DUT's state with GET_AVB_INFO, on a network port or in
-//! [`sim`](crate::sim) alike.
+//! The tester's ATDECC controller: it finds the DUT's entity, sends it AEM
+//! commands and reads its descriptors, on a network port or in
+//! [`sim`](crate::sim) alike. The commands with a name of their own, such
+//! as GET_STREAM_INFO, are in [`atdecc_commands`](crate::atdecc_commands).
+//!
+//! [`Controllers`] is several controllers at once, and
+//! [`collect_unsolicited`] gathers the notifications each is sent.
 //!
 //! While it waits for an answer, every other frame it receives is given
 //! back to the harness, so a test's emulated neighbors still see them, a
@@ -9,9 +13,10 @@
 use core::fmt;
 
 use atdecc::aem::{self, Addressing};
+use atdecc::descriptor::{DescriptorType, EntityDescriptor};
 use atdecc::{
-    AdpMessageType, Adpdu, AecpMessageType, AemCommandType, AemPdu, AemStatus, EntityCapabilities,
-    EntityId, MacAddress as AtdeccMac,
+    AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
+    EncodeError, EntityCapabilities, EntityId, MacAddress as AtdeccMac,
 };
 
 use crate::{Frame, Harness, HarnessError, MILLISECOND, MacAddress, Nanos, PortIndex, Received};
@@ -34,6 +39,27 @@ const GATHER_WAIT: Nanos = 200 * MILLISECOND;
 /// sent (IEEE 1722.1-2021, 9.2.1.2.5).
 const COMMAND_WAIT: Nanos = 250 * MILLISECOND;
 const COMMAND_TRIES: u32 = 2;
+
+/// The entity IDs of [`Controllers`]: this one and those after it.
+const CONTROLLER_IDS: EntityId = EntityId(0x0274_736c_c700_0001);
+
+/// The entity IDs of the controllers that leave CONTROLLER_AVAILABLE
+/// unanswered: this one and those after it.
+const SILENT_CONTROLLER_IDS: EntityId = EntityId(0x0274_736c_c7ff_0001);
+
+/// Whether `controller` is one of [`Controllers::silent`], which leave
+/// CONTROLLER_AVAILABLE unanswered.
+pub fn is_silent(controller: EntityId) -> bool {
+    controller.0 >> 16 == SILENT_CONTROLLER_IDS.0 >> 16
+}
+
+/// An AEM status's name, as IEEE 1722.1-2021 Table 7-141 gives it, or its
+/// number.
+pub fn status_name(status: AemStatus) -> String {
+    status
+        .name()
+        .map_or_else(|| format!("status {}", status.0), str::to_owned)
+}
 
 /// A DUT's entity, as it advertised itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +142,60 @@ impl From<HarnessError> for AtdeccError {
     }
 }
 
-/// Encodes a command, given its addressing, into a buffer.
 /// Writes an AEM command's PDU, for the addressing given, into the buffer
 /// and gives back its length, as `atdecc::aem`'s `encode_*` functions do.
 pub type Encode<'a> = dyn Fn(Addressing, &mut [u8]) -> Result<usize, atdecc::EncodeError> + 'a;
+
+/// Writes an AEM command whose command specific data is `payload` as it is.
+pub(crate) fn encode_command(
+    addressing: Addressing,
+    command_type: AemCommandType,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    AemPdu {
+        header: AecpHeader {
+            message_type: AecpMessageType::AEM_COMMAND,
+            status: AemStatus::SUCCESS.0,
+            target_entity_id: addressing.target,
+            controller_entity_id: addressing.controller,
+            sequence_id: addressing.sequence_id,
+        },
+        unsolicited: false,
+        controller_request: false,
+        command_type,
+        payload,
+    }
+    .encode(out)
+}
+
+/// The DUT's answer to an AEM command, whatever its status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AemAnswer {
+    /// When it came.
+    pub time: Nanos,
+    pub status: AemStatus,
+    /// Its command specific data.
+    pub payload: Vec<u8>,
+}
+
+impl AemAnswer {
+    pub fn succeeded(&self) -> bool {
+        self.status == AemStatus::SUCCESS
+    }
+
+    /// Its payload if it is SUCCESS, or else the refusal of `command`.
+    pub fn success(self, command: &'static str) -> Result<Vec<u8>, AtdeccError> {
+        if self.succeeded() {
+            Ok(self.payload)
+        } else {
+            Err(AtdeccError::Refused {
+                command,
+                status: self.status.0,
+            })
+        }
+    }
+}
 
 /// The tester's ATDECC controller, for one test or one run.
 pub struct Atdecc {
@@ -131,7 +207,7 @@ pub struct Atdecc {
 
 /// Receives until `deadline`, until `matches` takes a frame from `port`,
 /// giving every other frame back to the harness when done.
-fn receive_matching<T>(
+pub(crate) fn receive_matching<T>(
     harness: &mut dyn Harness,
     port: PortIndex,
     deadline: Nanos,
@@ -157,7 +233,7 @@ fn receive_matching<T>(
 }
 
 /// The entity a frame advertises, if it is an ENTITY_AVAILABLE.
-fn advertised(received: &Received) -> Option<Entity> {
+pub(crate) fn advertised(received: &Received) -> Option<Entity> {
     if received.frame.ethertype != ETHERTYPE {
         return None;
     }
@@ -247,19 +323,19 @@ impl Atdecc {
     }
 
     /// Sends an AEM command to the DUT's entity on `port` and gives back
-    /// the payload of its SUCCESS response. `name` is the command's name
-    /// for messages, such as "GET_AVB_INFO"; `encode` writes the PDU, as
+    /// its answer, whatever the status. `name` is the command's name for
+    /// messages, such as "GET_AVB_INFO"; `encode` writes the PDU, as
     /// `atdecc::aem`'s `encode_*` functions do. It waits 250 ms for the
     /// answer, sends the command twice at most, and waits longer when the
     /// entity answers IN_PROGRESS.
-    pub fn command(
+    pub fn exchange(
         &mut self,
         harness: &mut dyn Harness,
         port: PortIndex,
         name: &'static str,
         command_type: AemCommandType,
         encode: &Encode,
-    ) -> Result<Vec<u8>, AtdeccError> {
+    ) -> Result<AemAnswer, AtdeccError> {
         let entity = self.entity(harness, port)?;
         let controller = self.controller;
         let source = harness.mac(port);
@@ -295,27 +371,130 @@ impl Atdecc {
                         && pdu.header.controller_entity_id == controller
                         && pdu.header.sequence_id == addressing.sequence_id
                         && pdu.command_type == command_type;
-                    ours.then(|| (pdu.header.status, pdu.payload.to_vec()))
+                    ours.then(|| AemAnswer {
+                        time: received.time,
+                        status: pdu.status(),
+                        payload: pdu.payload.to_vec(),
+                    })
                 })?;
                 match answer {
                     None => break,
                     // The entity needs longer, and says so (9.2.1.2.5).
-                    Some((status, _)) if status == AemStatus::IN_PROGRESS.0 => {
+                    Some(answer) if answer.status == AemStatus::IN_PROGRESS => {
                         deadline = harness.now() + COMMAND_WAIT;
                     }
-                    Some((status, payload)) if status == AemStatus::SUCCESS.0 => {
-                        return Ok(payload);
-                    }
-                    Some((status, _)) => {
-                        return Err(AtdeccError::Refused {
-                            command: name,
-                            status,
-                        });
-                    }
+                    Some(answer) => return Ok(answer),
                 }
             }
         }
         Err(AtdeccError::NoResponse(name))
+    }
+
+    /// [`exchange`](Self::exchange) of a command whose command specific
+    /// data is `payload` as it is.
+    pub fn exchange_payload(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        command_type: AemCommandType,
+        payload: &[u8],
+    ) -> Result<AemAnswer, AtdeccError> {
+        self.exchange(
+            harness,
+            port,
+            command_type.name().unwrap_or("an unknown command"),
+            command_type,
+            &|addressing, out| encode_command(addressing, command_type, payload, out),
+        )
+    }
+
+    /// Sends an AEM command as [`exchange`](Self::exchange) does, and gives
+    /// back the payload of its SUCCESS response. Any other status is
+    /// [`AtdeccError::Refused`].
+    pub fn command(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        name: &'static str,
+        command_type: AemCommandType,
+        encode: &Encode,
+    ) -> Result<Vec<u8>, AtdeccError> {
+        self.exchange(harness, port, name, command_type, encode)?
+            .success(name)
+    }
+
+    /// READ_DESCRIPTOR of a descriptor of the DUT's `configuration`, which
+    /// an ENTITY or CONFIGURATION ignores: its octets from descriptor_type
+    /// on. An answer with another descriptor is malformed.
+    pub fn read_descriptor(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        configuration: u16,
+        descriptor_type: DescriptorType,
+        index: u16,
+    ) -> Result<Vec<u8>, AtdeccError> {
+        const NAME: &str = "READ_DESCRIPTOR";
+        let payload = self.command(
+            harness,
+            port,
+            NAME,
+            AemCommandType::READ_DESCRIPTOR,
+            &|addressing, out| {
+                aem::encode_read_descriptor(addressing, configuration, descriptor_type, index, out)
+            },
+        )?;
+        let response = aem::ReadDescriptorResponse::decode(&payload)
+            .map_err(|_| AtdeccError::Malformed(NAME))?;
+        if response.descriptor_type != descriptor_type || response.index != index {
+            return Err(AtdeccError::Malformed(NAME));
+        }
+        Ok(response.descriptor.to_vec())
+    }
+
+    /// The DUT's current configuration, from its ENTITY descriptor.
+    pub fn current_configuration(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+    ) -> Result<u16, AtdeccError> {
+        let octets = self.read_descriptor(harness, port, 0, DescriptorType::ENTITY, 0)?;
+        EntityDescriptor::decode(&octets)
+            .map(|entity| entity.current_configuration)
+            .map_err(|_| AtdeccError::Malformed("READ_DESCRIPTOR"))
+    }
+
+    /// Registers this controller for the DUT's unsolicited notifications.
+    pub fn register_unsolicited(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+    ) -> Result<(), AtdeccError> {
+        self.command(
+            harness,
+            port,
+            "REGISTER_UNSOLICITED_NOTIFICATION",
+            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION,
+            &aem::encode_register_unsolicited,
+        )
+        .map(|_| ())
+    }
+
+    /// Takes this controller off the DUT's list for unsolicited
+    /// notifications.
+    pub fn deregister_unsolicited(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+    ) -> Result<(), AtdeccError> {
+        self.exchange_payload(
+            harness,
+            port,
+            AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION,
+            &[],
+        )?
+        .success("DEREGISTER_UNSOLICITED_NOTIFICATION")
+        .map(|_| ())
     }
 
     /// GET_AVB_INFO of the DUT's AVB_INTERFACE on the tester's cable at
@@ -326,6 +505,16 @@ impl Atdecc {
         port: PortIndex,
     ) -> Result<AvbInfo, AtdeccError> {
         let interface = self.entity(harness, port)?.interface;
+        self.avb_info_of(harness, port, interface)
+    }
+
+    /// GET_AVB_INFO of any AVB_INTERFACE of the DUT's entity on `port`.
+    pub fn avb_info_of(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        interface: u16,
+    ) -> Result<AvbInfo, AtdeccError> {
         let payload = self.command(
             harness,
             port,
@@ -361,6 +550,153 @@ impl Atdecc {
         if let Some(slot) = self.entities.get_mut(port) {
             *slot = Some(entity);
         }
+    }
+}
+
+/// An unsolicited AEM response, as an entity sends a registered controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsolicited {
+    /// When it came.
+    pub time: Nanos,
+    /// The entity that sent it.
+    pub entity: EntityId,
+    /// The controller it was sent to.
+    pub controller: EntityId,
+    pub sequence_id: u16,
+    pub status: AemStatus,
+    pub command_type: AemCommandType,
+    /// Its command specific data.
+    pub payload: Vec<u8>,
+}
+
+/// The unsolicited AEM response a frame carries, if it is one.
+pub fn unsolicited(received: &Received) -> Option<Unsolicited> {
+    if received.frame.ethertype != ETHERTYPE {
+        return None;
+    }
+    let pdu = AemPdu::decode(&received.frame.payload).ok()?;
+    (pdu.header.message_type == AecpMessageType::AEM_RESPONSE && pdu.unsolicited).then(|| {
+        Unsolicited {
+            time: received.time,
+            entity: pdu.header.target_entity_id,
+            controller: pdu.header.controller_entity_id,
+            sequence_id: pdu.header.sequence_id,
+            status: pdu.status(),
+            command_type: pdu.command_type,
+            payload: pdu.payload.to_vec(),
+        }
+    })
+}
+
+/// Gathers until `until` the unsolicited AEM responses `entity` sends on
+/// `port` to each of `controllers`: one list for each controller, in
+/// their order. Every other frame is given back to the harness.
+pub fn collect_unsolicited(
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    until: Nanos,
+    entity: EntityId,
+    controllers: &[EntityId],
+) -> Result<Vec<Vec<Unsolicited>>, HarnessError> {
+    let mut collected = vec![Vec::new(); controllers.len()];
+    let mut others = Vec::new();
+    let ended = loop {
+        match harness.receive(until) {
+            Ok(Some((from, received))) => {
+                let notification = unsolicited(&received)
+                    .filter(|notification| from == port && notification.entity == entity);
+                let slot = notification.as_ref().and_then(|notification| {
+                    controllers
+                        .iter()
+                        .position(|controller| *controller == notification.controller)
+                });
+                match (slot, notification) {
+                    (Some(slot), Some(notification)) => collected[slot].push(notification),
+                    _ => others.push((from, received)),
+                }
+            }
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
+    harness.give_back(others);
+    ended?;
+    Ok(collected)
+}
+
+/// Several controllers of the tester, each with an entity ID and a
+/// sequence of its own.
+pub struct Controllers {
+    controllers: Vec<Atdecc>,
+}
+
+impl Controllers {
+    fn numbered(harness: &dyn Harness, first: EntityId, count: u16) -> Self {
+        Self {
+            controllers: (0..count)
+                .map(|number| {
+                    Atdecc::new(harness).with_controller(EntityId(first.0 + u64::from(number)))
+                })
+                .collect(),
+        }
+    }
+
+    /// `count` controllers that answer CONTROLLER_AVAILABLE, as the tests'
+    /// harness does for them.
+    pub fn new(harness: &dyn Harness, count: u16) -> Self {
+        Self::numbered(harness, CONTROLLER_IDS, count)
+    }
+
+    /// `count` controllers that leave CONTROLLER_AVAILABLE unanswered, and
+    /// whose tests see it.
+    pub fn silent(harness: &dyn Harness, count: u16) -> Self {
+        Self::numbered(harness, SILENT_CONTROLLER_IDS, count)
+    }
+
+    /// The DUT's entity on `port`, which the first controller finds and
+    /// the others take from it.
+    pub fn entity(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+    ) -> Result<Entity, AtdeccError> {
+        let entity = self
+            .controllers
+            .first_mut()
+            .ok_or(AtdeccError::NoEntity)?
+            .entity(harness, port)?;
+        self.assume_entity(port, entity);
+        Ok(entity)
+    }
+
+    /// Has every controller take `entity` as the DUT's on `port`.
+    pub fn assume_entity(&mut self, port: PortIndex, entity: Entity) {
+        for controller in &mut self.controllers {
+            controller.assume_entity(port, entity);
+        }
+    }
+
+    /// The controllers' entity IDs, in order.
+    pub fn ids(&self) -> Vec<EntityId> {
+        self.controllers.iter().map(Atdecc::controller_id).collect()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Atdecc> {
+        self.controllers.iter_mut()
+    }
+}
+
+impl core::ops::Index<usize> for Controllers {
+    type Output = Atdecc;
+
+    fn index(&self, number: usize) -> &Atdecc {
+        &self.controllers[number]
+    }
+}
+
+impl core::ops::IndexMut<usize> for Controllers {
+    fn index_mut(&mut self, number: usize) -> &mut Atdecc {
+        &mut self.controllers[number]
     }
 }
 

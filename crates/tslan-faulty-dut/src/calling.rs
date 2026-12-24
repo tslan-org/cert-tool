@@ -941,19 +941,18 @@ fn read_common(payload: &[u8]) -> Option<(CallMessageType, u16, u64, &[u8])> {
 }
 
 impl FaultyDut {
-    /// The entity capabilities its vendor unique protocols add to ADP: a
-    /// call entity sets VENDOR_UNIQUE_SUPPORTED (§4.7), and so does a
-    /// voice endpoint, whose protocol is vendor unique too.
-    pub(crate) fn vendor_unique_capabilities(&self) -> EntityCapabilities {
-        let calls = match &self.calling {
-            Some(side) => side.fault != Some(CallFault::NoVendorUniqueCapability),
-            None => false,
-        };
-        let voice = self.voice.is_some() && self.calling.is_none();
-        if calls || voice {
-            EntityCapabilities::VENDOR_UNIQUE_SUPPORTED
+    /// The entity capabilities its ADP gives: its ENTITY's, but without
+    /// VENDOR_UNIQUE_SUPPORTED with the no-vendor-unique-capability fault.
+    pub(crate) fn advertised_capabilities(&self) -> EntityCapabilities {
+        let capabilities = self.entity_capabilities();
+        let left_out = self
+            .calling
+            .as_ref()
+            .is_some_and(|side| side.fault == Some(CallFault::NoVendorUniqueCapability));
+        if left_out {
+            EntityCapabilities(capabilities.0 & !EntityCapabilities::VENDOR_UNIQUE_SUPPORTED.0)
         } else {
-            EntityCapabilities::empty()
+            capabilities
         }
     }
 
@@ -2002,6 +2001,7 @@ impl FaultyDut {
                 input.destination = None;
                 input.vlan = None;
                 input.locked = false;
+                input.stopped = false;
                 input.next_probe = None;
             }
         }
@@ -2017,6 +2017,7 @@ impl FaultyDut {
                 input.destination = None;
                 input.vlan = None;
                 input.locked = false;
+                input.stopped = false;
                 input.probes = 0;
                 input.next_probe = Some(now);
             }

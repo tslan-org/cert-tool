@@ -4,7 +4,7 @@
 # virtual link:
 #
 #   DUT=sim PICS=scripts/pics/stream-endpoint.toml scripts/try-on-veth.sh -- CORE-07.1
-profiles = [{ key = "avb_core", version = "0.9-draft" }]
+profiles = [{ key = "avb_core", version = "1.0-draft" }]
 roles = ["talker", "listener"]
 sr_classes = ["a", "b"]
 restart = "atdecc-reboot"

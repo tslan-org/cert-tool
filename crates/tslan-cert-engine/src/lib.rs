@@ -13,8 +13,13 @@
 //! - `audio_input`: the tester's audio input, recorded with `arecord`, Linux only.
 //! - [`peer`]: emulated neighbors built on the protocol crates, that
 //!   behave as the standards say or misbehave on request.
-//! - [`atdecc`]: the tester's ATDECC controller, which reads the DUT's
-//!   state, such as asCapable, with GET_AVB_INFO.
+//! - [`atdecc`] and [`atdecc_commands`]: the tester's ATDECC controller,
+//!   which reads the DUT's state and sends it AEM commands.
+//! - [`entity_model`] and [`media_model`]: the DUT's whole entity model,
+//!   and the units, stream ports, clusters and maps in it.
+//! - [`model_responder`]: the tester as an entity a controller reads.
+//! - [`link_rate`]: the rate of the link to the DUT, from the PICS or the
+//!   tester's port.
 //! - [`pics`]: what the DUT is and does, which decides the tests that
 //!   apply.
 //! - [`verdict`]: what a test concludes, and the evidence for it.
@@ -22,12 +27,13 @@
 //!   Robotics TSCF Streams Profile's formats, as pure functions.
 //! - [`robotics_peer`]: the tester as a robot's controller and safety
 //!   supervisor, for testing an actuator.
-//! - [`robotics_atdecc`]: the robotics tests' reads of the DUT's entity
-//!   model, sensor model included.
+//! - [`robotics_atdecc`]: the robotics tests' reads of the DUT's sensor
+//!   model.
 //! - [`restart`]: restarting the DUT as its PICS says, with REBOOT or by
 //!   the operator.
 
 pub mod atdecc;
+pub mod atdecc_commands;
 #[cfg(target_os = "linux")]
 pub mod audio_input;
 pub mod bridge_peer;
@@ -35,15 +41,19 @@ pub mod calling;
 pub mod calling_streams;
 pub mod domain1;
 pub mod domain1_status;
+pub mod entity_model;
 pub mod frame;
 pub mod gptp_grandmaster;
 pub mod gptp_pics;
 pub mod harness;
+pub mod link_rate;
 pub mod lite;
 pub mod lite_ptp;
 pub mod media;
 pub mod media_audio;
+pub mod media_model;
 pub mod media_video;
+pub mod model_responder;
 pub mod peer;
 pub mod pics;
 pub mod playback;
@@ -56,7 +66,6 @@ pub mod robotics_atdecc;
 pub mod robotics_peer;
 pub mod sim;
 pub mod srp;
-pub mod srp_atdecc;
 pub mod tscf;
 pub mod verdict;
 pub mod voice;

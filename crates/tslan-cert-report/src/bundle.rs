@@ -342,7 +342,7 @@ mod tests {
         assert!(json["dut"]["firmware"].is_null());
         assert_eq!(json["dut"]["description"], "the DUT cabled to enp5s0");
         assert_eq!(json["profiles"][0]["key"], "avb_core");
-        assert_eq!(json["profiles"][0]["version"], "0.9-draft");
+        assert_eq!(json["profiles"][0]["version"], "1.0-draft");
         assert_eq!(
             json["files"]["results.json"],
             "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"

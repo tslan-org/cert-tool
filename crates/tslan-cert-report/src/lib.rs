@@ -16,6 +16,7 @@
 //! reads the same whatever clock the tester ran on.
 
 use serde::{Deserialize, Serialize};
+use tslan_cert_catalog::Status;
 use tslan_cert_engine::record::{Capture, RecordingHarness, cut_stream_payloads, write_pcapng};
 use tslan_cert_engine::{Harness, Nanos, Outcome, Pics, SECOND, Verdict, plural};
 use tslan_cert_suites::TestCase;
@@ -299,12 +300,10 @@ impl RunReport {
             match result.verdict() {
                 Some(Verdict::Fail) => blocking.push(format!("{} is FAIL", result.test)),
                 Some(Verdict::Inconclusive) => {
-                    let text = knowledge
+                    let recommended = knowledge
                         .requirement(&result.requirement)
-                        .map_or(result.requirement_text.as_str(), |(_, requirement)| {
-                            requirement.text.as_str()
-                        });
-                    if !is_recommendation(text) {
+                        .is_some_and(|(_, requirement)| requirement.status == Status::Recommended);
+                    if !recommended {
                         blocking.push(format!(
                             "{} is INCONCLUSIVE, and {} is not a recommendation",
                             result.test, result.requirement
@@ -340,7 +339,7 @@ impl RunReport {
                 };
                 self.untested.push(UntestedResult {
                     requirement: requirement.id.clone(),
-                    requirement_text: requirement.text.clone(),
+                    requirement_text: requirement.described(),
                     reference: requirement.reference.clone(),
                     verdict: verdict.to_owned(),
                     reason: reason.to_owned(),
@@ -357,16 +356,6 @@ impl RunReport {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
     }
-}
-
-/// Whether a requirement is a recommendation, a "should", whose test may
-/// end INCONCLUSIVE without blocking certification: the profiles mark
-/// one by ending it with "(recommended)". Anything else is a "shall".
-pub fn is_recommendation(text: &str) -> bool {
-    text.trim()
-        .trim_end_matches('.')
-        .trim_end()
-        .ends_with("(recommended)")
 }
 
 /// A time in UTC, to the second, as `2026-12-09T10:00:00Z`.
@@ -451,7 +440,7 @@ pub fn run_recorded(
     let mut result = TestResult::new(
         case.id,
         case.requirement,
-        requirement.map_or("", |requirement| requirement.text.as_str()),
+        &requirement.map_or_else(String::new, |requirement| requirement.described()),
         requirement.map_or("", |requirement| requirement.reference.as_str()),
         case.title,
         test_run.started,
@@ -492,15 +481,18 @@ mod tests {
     }
 
     #[test]
-    fn tells_a_recommendation() {
-        assert!(is_recommendation(
-            "Probes a talker whose stream it does not see advertised (recommended)"
-        ));
-        assert!(is_recommendation("Transmits at UP 5 (recommended)."));
-        assert!(!is_recommendation(
-            "Uses a LeaveTime of 5 s (recommended), or the LeaveTime of IEEE 802.1Q"
-        ));
-        assert!(!is_recommendation("Sends `Pdelay_Resp` within 15 ms"));
+    fn an_inconclusive_recommendation_does_not_block() {
+        let knowledge = Knowledge::builtin().unwrap();
+        let mut report = RunReport::new("DUT", TimeStamps::Hardware, true);
+        for (test, requirement) in [("CORE-33.1", "CORE-33"), ("CORE-04.1", "CORE-04")] {
+            let outcome = Outcome::inconclusive("no answer", Vec::new());
+            report
+                .results
+                .push(TestResult::new(test, requirement, "", "", "", 0, &outcome));
+        }
+        let blocking = report.blocking(&knowledge);
+        assert_eq!(blocking.len(), 1, "{blocking:?}");
+        assert!(blocking[0].starts_with("CORE-04.1"), "{blocking:?}");
     }
 
     #[test]

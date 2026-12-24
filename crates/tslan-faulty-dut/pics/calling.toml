@@ -15,7 +15,7 @@ name = "simulated call endpoint"
 
 [[profiles]]
 key = "avb_core"
-version = "0.9-draft"
+version = "1.0-draft"
 
 [[profiles]]
 key = "av_calling"

@@ -1,167 +1,13 @@
-//! The tester's ATDECC reads for the robotics tests: the descriptors of
-//! the DUT's entity model, its sensor model (streams, SENSOR_CLUSTERs and
-//! SENSOR_MAPs), registration for unsolicited notifications, and REBOOT.
+//! The DUT's sensor model, as the robotics tests read it over ATDECC:
+//! its streams, SENSOR_CLUSTERs and SENSOR_MAPs.
 
-use atdecc::aem::{self, Addressing, ReadDescriptorResponse};
-use atdecc::descriptor::{
-    ConfigurationDescriptor, EntityDescriptor, StreamDescriptor, StreamPortDescriptor,
-};
-use atdecc::{AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus};
+use atdecc::DescriptorType;
+use atdecc::descriptor::{StreamDescriptor, StreamPortDescriptor};
 
-use crate::atdecc::{Atdecc, AtdeccError, ETHERTYPE};
-
+use crate::atdecc::{Atdecc, AtdeccError};
+use crate::entity_model::read_summary;
 use crate::tscf::{SensorCluster, SensorMapping, decode_sensor_map};
-use crate::{Harness, PortIndex, Received};
-pub use atdecc::{DescriptorType, EntityId};
-
-/// READ_DESCRIPTOR of one descriptor of the current configuration: its
-/// octets from `descriptor_type` on.
-pub fn read_descriptor(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-    configuration: u16,
-    descriptor_type: DescriptorType,
-    index: u16,
-) -> Result<Vec<u8>, AtdeccError> {
-    let payload = atdecc.command(
-        harness,
-        port,
-        "READ_DESCRIPTOR",
-        AemCommandType::READ_DESCRIPTOR,
-        &|addressing, out| {
-            aem::encode_read_descriptor(addressing, configuration, descriptor_type, index, out)
-        },
-    )?;
-    let response = ReadDescriptorResponse::decode(&payload)
-        .map_err(|_| AtdeccError::Malformed("READ_DESCRIPTOR"))?;
-    if response.descriptor_type != descriptor_type || response.index != index {
-        return Err(AtdeccError::Malformed("READ_DESCRIPTOR"));
-    }
-    Ok(response.descriptor.to_vec())
-}
-
-/// What the DUT's ENTITY and current CONFIGURATION descriptors say.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelSummary {
-    pub entity_name: String,
-    pub configuration: u16,
-    /// How many descriptors of each type the configuration has.
-    pub counts: Vec<(DescriptorType, u16)>,
-}
-
-impl ModelSummary {
-    /// How many descriptors of `descriptor_type` the configuration has.
-    pub fn count(&self, descriptor_type: DescriptorType) -> u16 {
-        self.counts
-            .iter()
-            .filter(|(kind, _)| *kind == descriptor_type)
-            .map(|(_, count)| *count)
-            .sum()
-    }
-}
-
-/// Reads the DUT's ENTITY descriptor and its current CONFIGURATION.
-pub fn read_model(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<ModelSummary, AtdeccError> {
-    let entity = read_descriptor(atdecc, harness, port, 0, DescriptorType::ENTITY, 0)?;
-    let entity = EntityDescriptor::decode(&entity).map_err(|_| AtdeccError::Malformed("ENTITY"))?;
-    let entity_name = entity.entity_name.to_owned();
-    let configuration = entity.current_configuration;
-    let octets = read_descriptor(
-        atdecc,
-        harness,
-        port,
-        configuration,
-        DescriptorType::CONFIGURATION,
-        configuration,
-    )?;
-    let descriptor = ConfigurationDescriptor::decode(&octets)
-        .map_err(|_| AtdeccError::Malformed("CONFIGURATION"))?;
-    Ok(ModelSummary {
-        entity_name,
-        configuration,
-        counts: descriptor.descriptor_counts().collect(),
-    })
-}
-
-/// Registers the tester's controller for the DUT's unsolicited
-/// notifications.
-pub fn register_unsolicited(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<(), AtdeccError> {
-    atdecc
-        .command(
-            harness,
-            port,
-            "REGISTER_UNSOLICITED_NOTIFICATION",
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION,
-            &aem::encode_register_unsolicited,
-        )
-        .map(|_| ())
-}
-
-/// Writes REBOOT of the ENTITY.
-fn encode_reboot(addressing: Addressing, out: &mut [u8]) -> Result<usize, atdecc::EncodeError> {
-    let payload = [0u8; 4];
-    AemPdu {
-        header: AecpHeader {
-            message_type: AecpMessageType::AEM_COMMAND,
-            status: AemStatus::SUCCESS.0,
-            target_entity_id: addressing.target,
-            controller_entity_id: addressing.controller,
-            sequence_id: addressing.sequence_id,
-        },
-        unsolicited: false,
-        controller_request: false,
-        command_type: AemCommandType::REBOOT,
-        payload: &payload,
-    }
-    .encode(out)
-}
-
-/// Sends REBOOT to the DUT's entity. `true` if it answered SUCCESS,
-/// `false` if it gave no answer, as an entity may that reboots at once.
-pub fn reboot(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<bool, AtdeccError> {
-    match atdecc.command(
-        harness,
-        port,
-        "REBOOT",
-        AemCommandType::REBOOT,
-        &encode_reboot,
-    ) {
-        Ok(_) => Ok(true),
-        Err(AtdeccError::NoResponse(_)) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// The command type of an unsolicited AEM response from `entity` to
-/// `controller`, if the frame is one.
-pub fn unsolicited(
-    received: &Received,
-    entity: EntityId,
-    controller: EntityId,
-) -> Option<AemCommandType> {
-    if received.frame.ethertype != ETHERTYPE {
-        return None;
-    }
-    let pdu = AemPdu::decode(&received.frame.payload).ok()?;
-    let ours = pdu.header.message_type == AecpMessageType::AEM_RESPONSE
-        && pdu.unsolicited
-        && pdu.header.target_entity_id == entity
-        && pdu.header.controller_entity_id == controller;
-    ours.then_some(pdu.command_type)
-}
+use crate::{Harness, PortIndex};
 
 /// Which side of the DUT's entity model a sensor model describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,18 +108,12 @@ pub fn read_sensor_model(
     port: PortIndex,
     side: Side,
 ) -> Result<SensorModel, AtdeccError> {
-    let summary = read_model(atdecc, harness, port)?;
+    let summary = read_summary(atdecc, harness, port)?;
     let configuration = summary.configuration;
     let mut model = SensorModel::default();
     for index in 0..summary.count(side.stream_type()) {
-        let octets = read_descriptor(
-            atdecc,
-            harness,
-            port,
-            configuration,
-            side.stream_type(),
-            index,
-        )?;
+        let octets =
+            atdecc.read_descriptor(harness, port, configuration, side.stream_type(), index)?;
         let stream = StreamDescriptor::decode(&octets)
             .map_err(|_| AtdeccError::Malformed(side.names().0))?;
         model.streams.push(SensorStream {
@@ -283,14 +123,8 @@ pub fn read_sensor_model(
         });
     }
     for index in 0..summary.count(side.port_type()) {
-        let octets = read_descriptor(
-            atdecc,
-            harness,
-            port,
-            configuration,
-            side.port_type(),
-            index,
-        )?;
+        let octets =
+            atdecc.read_descriptor(harness, port, configuration, side.port_type(), index)?;
         let stream_port = StreamPortDescriptor::decode(&octets)
             .map_err(|_| AtdeccError::Malformed(side.names().1))?;
         let clusters = stream_port.base_cluster
@@ -298,8 +132,7 @@ pub fn read_sensor_model(
                 .base_cluster
                 .saturating_add(stream_port.number_of_clusters);
         for cluster_index in clusters.clone() {
-            let octets = read_descriptor(
-                atdecc,
+            let octets = atdecc.read_descriptor(
                 harness,
                 port,
                 configuration,
@@ -315,8 +148,7 @@ pub fn read_sensor_model(
                 .base_map
                 .saturating_add(stream_port.number_of_maps);
         for map_index in maps {
-            let octets = read_descriptor(
-                atdecc,
+            let octets = atdecc.read_descriptor(
                 harness,
                 port,
                 configuration,

@@ -92,6 +92,8 @@ pub struct SimConfig {
     /// The time the simulation starts at. gPTP timestamps cannot be
     /// negative, so it starts well after zero.
     pub start: Nanos,
+    /// The rate of every port's link in Mb/s, if the tester knows it.
+    pub link_rate_mbps: Option<u32>,
 }
 
 impl Default for SimConfig {
@@ -100,6 +102,7 @@ impl Default for SimConfig {
             link_delay: 500,
             tester_mac: MacAddress([0x02, 0x74, 0x73, 0x6c, 0x00, 0x01]),
             start: 1_000 * SECOND,
+            link_rate_mbps: None,
         }
     }
 }
@@ -321,6 +324,12 @@ impl Harness for SimHarness {
                 }
             }
         }
+    }
+
+    fn link_rate_mbps(&self, port: PortIndex) -> Option<u32> {
+        self.link_up(port)
+            .then_some(self.config.link_rate_mbps)
+            .flatten()
     }
 
     fn set_link(&mut self, port: PortIndex, up: bool) -> Result<(), HarnessError> {

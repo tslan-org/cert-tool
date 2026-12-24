@@ -343,7 +343,7 @@ fn coverage(page: &mut String, report: &RunReport, pics: &Pics, knowledge: &Know
                 "<tr><td class=\"id\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
                 escape(&requirement.id),
                 verdict_badge(&verdict),
-                prose(&requirement.text),
+                prose(&requirement.described()),
                 by
             ));
         }

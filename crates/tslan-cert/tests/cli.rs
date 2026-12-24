@@ -330,7 +330,7 @@ fn analyze_wireless_reads_a_capture_and_runs_every_check() {
     let pics = directory.join("pics.toml");
     std::fs::write(
         &pics,
-        "profiles = [{ key = \"avb_wireless\", version = \"1.1-draft\" }]\n\
+        "profiles = [{ key = \"avb_wireless\", version = \"1.0-draft\" }]\n\
          roles = [\"access-point\"]\n\n[wireless]\nmode = \"mode-b\"\n",
     )
     .unwrap();
@@ -384,7 +384,7 @@ fn analyze_wireless_adds_its_checks_to_a_bundle_that_verify_recomputes() {
     let pics = directory.join("pics.toml");
     std::fs::write(
         &pics,
-        "profiles = [{ key = \"avb_wireless\", version = \"1.1-draft\" }]\n\
+        "profiles = [{ key = \"avb_wireless\", version = \"1.0-draft\" }]\n\
          roles = [\"access-point\"]\n\n[wireless]\nmode = \"mode-b\"\n",
     )
     .unwrap();

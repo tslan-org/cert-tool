@@ -2,8 +2,8 @@
 //! simulated DUT: its talker streams to the tester, its listener takes
 //! the tester's stream, and an output started without MSRP streams.
 
-use atdecc::DescriptorType;
 use atdecc::acmp::AcmpStatus;
+use atdecc::{DescriptorType, StreamFormat};
 use tslan_cert_engine::atdecc::Atdecc;
 use tslan_cert_engine::pics::SrClass;
 use tslan_cert_engine::sim::{Emission, SimConfig, SimDevice, SimHarness};
@@ -11,7 +11,6 @@ use tslan_cert_engine::srp::{
     AafHeader, AafLayout, FrameContext, ListenerState, SrpPeer, TesterStream, aaf_builder,
     class_domain,
 };
-use tslan_cert_engine::srp_atdecc;
 use tslan_cert_engine::{Frame, Harness, MILLISECOND, MacAddress, Nanos, PortIndex, SECOND};
 use tslan_faulty_dut::{FaultyDut, stream_endpoint};
 
@@ -78,8 +77,9 @@ fn a_dut_talker_streams_to_the_tester() {
 }
 
 /// The format of the DUT's stream output 0, read over AEM.
-fn answer_format(atdecc: &mut Atdecc, harness: &mut SimHarness) -> srp_atdecc::StreamFormat {
-    srp_atdecc::stream_format(atdecc, harness, 0, DescriptorType::STREAM_OUTPUT, 0)
+fn answer_format(atdecc: &mut Atdecc, harness: &mut SimHarness) -> StreamFormat {
+    atdecc
+        .stream_format(harness, 0, DescriptorType::STREAM_OUTPUT, 0)
         .expect("GET_STREAM_FORMAT")
 }
 
@@ -88,14 +88,9 @@ fn a_dut_listener_takes_the_tester_stream() {
     let mut harness = harness();
     let mut atdecc = Atdecc::new(&harness);
     let dut = atdecc.entity(&mut harness, 0).expect("the DUT's entity").id;
-    let format = srp_atdecc::stream_format(
-        &mut atdecc,
-        &mut harness,
-        0,
-        DescriptorType::STREAM_INPUT,
-        0,
-    )
-    .expect("GET_STREAM_FORMAT");
+    let format = atdecc
+        .stream_format(&mut harness, 0, DescriptorType::STREAM_INPUT, 0)
+        .expect("GET_STREAM_FORMAT");
     let mut peer = SrpPeer::new(&harness, 0);
     peer.declare_domain(harness.now(), class_domain(SrClass::A));
     let stream = TesterStream::aaf(peer.mac(), 0, class_domain(SrClass::A), format);
@@ -118,14 +113,9 @@ fn a_dut_listener_takes_the_tester_stream() {
         .expect("harness");
     peer.set_sending(harness.now(), stream_id, false);
     let sent = peer.stream_mut(stream_id).map_or(0, |stream| stream.sent);
-    let counters = srp_atdecc::counters(
-        &mut atdecc,
-        &mut harness,
-        0,
-        DescriptorType::STREAM_INPUT,
-        0,
-    )
-    .expect("GET_COUNTERS");
+    let counters = atdecc
+        .counters(&mut harness, 0, DescriptorType::STREAM_INPUT, 0)
+        .expect("GET_COUNTERS");
     let input = counters.stream_input().expect("STREAM_INPUT counters");
     assert_eq!(input.frames_rx.map(u64::from), Some(sent));
     assert_eq!(input.unsupported_format, Some(0));

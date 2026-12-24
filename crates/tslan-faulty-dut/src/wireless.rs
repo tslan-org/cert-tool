@@ -35,6 +35,7 @@ use tslan_cert_engine::pics::{
 use tslan_cert_engine::sim::{Emission, SimDevice};
 use tslan_cert_engine::{Frame, MICROSECOND, MacAddress, Nanos, OperatorTask, PortIndex, SECOND};
 
+use crate::entity::{EntityModel, interface_descriptor};
 use crate::{AVTP_ETHERTYPE, Fault, FaultKind, FaultyDut, subtype};
 
 /// The AVB_INTERFACE of the wired port, cabled to the tester.
@@ -68,8 +69,6 @@ const READY_STATIONS: u32 = 2;
 const RATE_FOR_CLASS_A: u32 = 13_000;
 const RATE_WITHOUT_CLASS_A: u32 = 8_000;
 
-/// How long a lock by LOCK_ENTITY holds (IEEE 1722.1-2021, 7.4.2.1).
-const LOCK_TIME: Nanos = 60 * SECOND;
 /// The flags bit GET_WIRELESS_STATUS leaves unassigned that the
 /// undefined-status-flag fault sets.
 const UNASSIGNED_FLAG: u8 = 0x40;
@@ -262,16 +261,7 @@ pub(crate) fn fault(fault: Option<Fault>) -> Option<WirelessFault> {
 
 /// The profiles an AVB Wireless device claims.
 fn profiles() -> Vec<ProfileClaim> {
-    vec![
-        ProfileClaim {
-            key: "avb_core".to_owned(),
-            version: "0.9-draft".to_owned(),
-        },
-        ProfileClaim {
-            key: "avb_wireless".to_owned(),
-            version: "1.1-draft".to_owned(),
-        },
-    ]
+    vec![crate::claim("avb_core"), crate::claim("avb_wireless")]
 }
 
 /// An access point with an ATDECC entity, serving Mode B where it can
@@ -344,6 +334,25 @@ pub(crate) fn sample_pics() -> Vec<Pics> {
     ]
 }
 
+/// Adds the wireless port's AVB_INTERFACE to the entity model of an access
+/// point or a station.
+pub(crate) fn add_descriptors(pics: &Pics, own: &::gptp::PortIdentity, model: &mut EntityModel) {
+    let (mac, clock) = if pics.has_role(Role::AccessPoint) {
+        (BSSID, AP_CLOCK)
+    } else if pics.has_role(Role::Station) {
+        (STATIONS[0], own.clock.0)
+    } else {
+        return;
+    };
+    model.add(interface_descriptor(
+        WIRELESS_INTERFACE,
+        "wireless port",
+        mac,
+        clock,
+        AP_PORT,
+    ));
+}
+
 /// The simulated DUT for a PICS whose roles are an access point's or a
 /// station's, or `None` for any other.
 pub(crate) fn device(
@@ -371,14 +380,8 @@ pub struct WirelessDut {
     mode: WirelessMode,
     fault: Option<WirelessFault>,
     class_a_allowed: bool,
-    /// Controllers registered for unsolicited notifications, and their
-    /// MAC addresses.
-    registered: Vec<(EntityId, MacAddress)>,
-    unsolicited_sequence: u16,
     /// When the device started, or restarted, for its association age.
     started: Option<Nanos>,
-    /// The controller that locked the entity, and until when.
-    locked_by: Option<(EntityId, Nanos)>,
     /// The endpoint's restarts it has followed.
     seen_restarts: u16,
     /// For each stream input bound to a talker, whether the talker's
@@ -395,10 +398,7 @@ impl WirelessDut {
             mode: pics.wireless.mode,
             fault: fault_here,
             class_a_allowed: fault_here == Some(WirelessFault::ClassAAllowedByDefault),
-            registered: Vec::new(),
-            unsolicited_sequence: 0,
             started: None,
-            locked_by: None,
             seen_restarts: 0,
             reserved_class_b: BTreeMap::new(),
         }
@@ -406,7 +406,7 @@ impl WirelessDut {
 
     /// Drops what does not survive a restart, once the endpoint has
     /// restarted: CLASS_A_ALLOWED, but with the class-a-allowed-persists
-    /// fault, registrations, a lock and bindings; its BSS starts again.
+    /// fault, and bindings; its BSS starts again.
     fn follow_restart(&mut self, now: Nanos) {
         let restarts = self.inner.srp.restarts;
         if restarts == self.seen_restarts {
@@ -416,16 +416,8 @@ impl WirelessDut {
         if self.fault != Some(WirelessFault::ClassAAllowedPersists) {
             self.class_a_allowed = self.fault == Some(WirelessFault::ClassAAllowedByDefault);
         }
-        self.registered.clear();
-        self.locked_by = None;
         self.reserved_class_b.clear();
         self.started = Some(now);
-    }
-
-    /// Whether a controller other than `controller` holds a lock at `now`.
-    fn locked_against(&self, controller: EntityId, now: Nanos) -> bool {
-        self.locked_by
-            .is_some_and(|(holder, until)| holder != controller && until > now)
     }
 
     /// The individually addressed frames a second it delivers.
@@ -616,22 +608,16 @@ impl WirelessDut {
             .emit(destination, AVTP_ETHERTYPE, payload, delay, None, out);
     }
 
-    /// Sends the status unsolicited to each registered controller.
-    fn notify(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+    /// Sends the status unsolicited to each registered controller but
+    /// `except`, the one that made the change.
+    fn notify(&mut self, now: Nanos, except: Option<EntityId>, out: &mut Vec<Emission>) {
         if self.fault == Some(WirelessFault::NoUnsolicitedStatus) {
             return;
         }
         let data = self.status_data(now);
         let word = 0x8000 | WirelessCommandType::GET_WIRELESS_STATUS.0;
-        for (controller, mac) in self.registered.clone() {
-            self.unsolicited_sequence = self.unsolicited_sequence.wrapping_add(1);
-            let header = AecpHeader {
-                message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
-                status: AemStatus::SUCCESS.0,
-                target_entity_id: self.inner.entity_id(),
-                controller_entity_id: controller,
-                sequence_id: self.unsolicited_sequence,
-            };
+        let message_type = AecpMessageType::VENDOR_UNIQUE_RESPONSE;
+        for (mac, header) in self.inner.notification_headers(message_type, except) {
             if let Some(bytes) = wireless_pdu(header, AemStatus::SUCCESS, word, &data) {
                 self.emit_atdecc(mac, bytes, 2 * TURNAROUND, out);
             }
@@ -665,7 +651,7 @@ impl WirelessDut {
             self.emit_atdecc(frame.source, bytes, TURNAROUND, out);
         }
         if changed {
-            self.notify(now, out);
+            self.notify(now, Some(command.header.controller_entity_id), out);
         }
     }
 
@@ -708,7 +694,7 @@ impl WirelessDut {
                 (AemStatus::SUCCESS, self.status_data(now), false)
             }
             WirelessCommandType::SET_WIRELESS_CONFIG
-                if self.locked_against(controller, now)
+                if self.inner.entity.locked_against(now, controller)
                     && self.fault != Some(WirelessFault::SetConfigIgnoresLock) =>
             {
                 let mut answer = data.get(..2).map_or_else(|| vec![0, 0], <[u8]>::to_vec);
@@ -749,41 +735,13 @@ impl WirelessDut {
         }
     }
 
-    /// LOCK_ENTITY from `controller` at `now`: its status, and the
-    /// response's payload, which names the controller holding the lock.
-    fn lock_entity(
-        &mut self,
-        now: Nanos,
-        controller: EntityId,
-        payload: &[u8],
-    ) -> (AemStatus, Vec<u8>) {
-        let unlock = payload.get(3).is_some_and(|flags| flags & 1 != 0);
-        let mut answer = payload.to_vec();
-        answer.resize(16, 0);
-        if self.locked_against(controller, now) {
-            let holder = self.locked_by.map_or(0, |(holder, _)| holder.0);
-            answer[4..12].copy_from_slice(&holder.to_be_bytes());
-            return (AemStatus::ENTITY_LOCKED, answer);
-        }
-        if unlock {
-            self.locked_by = None;
-            answer[4..12].fill(0);
-        } else {
-            self.locked_by = Some((controller, now + LOCK_TIME));
-            answer[4..12].copy_from_slice(&controller.0.to_be_bytes());
-        }
-        (AemStatus::SUCCESS, answer)
-    }
-
-    /// Answers the AEM commands the wireless port adds: GET_AVB_INFO of
-    /// the wireless interface and of one it does not have, registering
-    /// for unsolicited notifications, and LOCK_ENTITY. Gives back `false`
-    /// for any other, which the endpoint answers.
-    fn handle_aem_command(&mut self, now: Nanos, frame: &Frame, out: &mut Vec<Emission>) -> bool {
+    /// Answers GET_AVB_INFO of the wireless interface and of one it does not
+    /// have. Gives back `false` for any other command, which the endpoint
+    /// answers.
+    fn handle_aem_command(&self, frame: &Frame, out: &mut Vec<Emission>) -> bool {
         let Ok(command) = AemPdu::decode(&frame.payload) else {
             return false;
         };
-        let controller = command.header.controller_entity_id;
         let (status, payload) = match command.command_type {
             AemCommandType::GET_AVB_INFO => {
                 let index = command
@@ -796,17 +754,6 @@ impl WirelessDut {
                     Some(_) => (AemStatus::NO_SUCH_DESCRIPTOR, command.payload.to_vec()),
                 }
             }
-            AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
-                if !self.registered.iter().any(|(id, _)| *id == controller) {
-                    self.registered.push((controller, frame.source));
-                }
-                (AemStatus::SUCCESS, command.payload.to_vec())
-            }
-            AemCommandType::DEREGISTER_UNSOLICITED_NOTIFICATION => {
-                self.registered.retain(|(id, _)| *id != controller);
-                (AemStatus::SUCCESS, command.payload.to_vec())
-            }
-            AemCommandType::LOCK_ENTITY => self.lock_entity(now, controller, command.payload),
             _ => return false,
         };
         let response = AemPdu {
@@ -837,6 +784,7 @@ impl WirelessDut {
         if header.target_entity_id != self.inner.entity_id() {
             return false;
         }
+        self.inner.entity.hear(now, header.controller_entity_id);
         match header.message_type {
             AecpMessageType::VENDOR_UNIQUE_COMMAND => {
                 let Ok(command) = VendorUniquePdu::decode(&frame.payload) else {
@@ -848,7 +796,7 @@ impl WirelessDut {
                 self.handle_wireless_command(now, frame, &command, out);
                 true
             }
-            AecpMessageType::AEM_COMMAND => self.handle_aem_command(now, frame, out),
+            AecpMessageType::AEM_COMMAND => self.handle_aem_command(frame, out),
             _ => false,
         }
     }

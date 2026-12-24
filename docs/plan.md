@@ -252,8 +252,8 @@ time, so a passive failure has the same evidence as an active one.
 
 Each requirement in the profiles' conformance lists has a short,
 stable ID, written beside it, for example `CORE-04` for "Sends
-`Pdelay_Resp` within 15 ms" (prefixes CORE, LITE, WL, VA, CALL, ROBO,
-TSCF). `scripts/check_requirement_ids.py` in the profiles repository
+`Pdelay_Resp` within 15 ms" (prefixes CORE, BA, EA, BV, EV, LITE, WL,
+VA, CALL, ROBO, TSCF). `scripts/check_requirement_ids.py` in the profiles repository
 fails when a requirement has no ID or an ID is reused, and an ID is
 never given to another requirement once published. The tester's catalog maps each
 ID, for each profile version, to:
@@ -297,10 +297,18 @@ includes it.
 | NOT APPLICABLE | The PICS rules it out |
 | DECLARED | Taken from the PICS |
 
+The profiles give each requirement a status, and the catalog reads it:
+
+- M, mandatory: a miss is a FAIL. Where the text names a condition, such
+  as "If it offers H.264", the PICS decides whether it holds.
+- R, recommended: a miss is a WARN.
+- O, optional: tested only when the PICS claims the option, and then a
+  miss is a FAIL.
+
 A test passes only when its pass conditions have been seen and none of
 its fail conditions has; anything else is a FAIL or, where the tester
 could not see enough, INCONCLUSIVE. A certification run passes with no
-FAIL and no INCONCLUSIVE in a "shall" requirement.
+FAIL, and no INCONCLUSIVE except in a recommended requirement.
 
 Each FAIL shows the requirement's text and section, the evidence (the
 frames, with times, and their place in the capture), and, where one is
@@ -345,22 +353,20 @@ captures checkable, and certification rests on that.
 
 | Profile | Roles | Tester | What is tested | What is hard |
 |---|---|---|---|---|
-| AVB Core 0.9 | talker, listener, bridge | 1 port for an endpoint, 3 for a bridge | Pdelay, Announce and Sync intervals and receipt timeouts; `asCapable` after 2 to 5 exchanges; `Pdelay_Resp` within 15 ms; link delay of −80 to 0 ns tolerated; several responders; `tu` on a grandmaster change; MRP timers, EndMark, MRPDUs split, malformed MRPDUs; Domain declarations for each class and adopting the neighbor's; MVRP before the stream; TSpec and shaping; the stream ID and the bindings across a restart; starting on Listener Ready with no ACMP; answering CONNECT_TX; Listener Ready from the advertisement alone; discarding other formats; the Working Clock: fast start, fixed port roles, Sync at −7 and −6, plausibility, holdover and loss, domain 1 undisturbed by domain 0 | Restarts need a remote restart or an operator. A bridge's 50 ms grandmaster change needs two emulated grandmasters on two ports. Shaping is measured from hardware receive stamps |
+| AVB Core 1.0 | talker, listener, bridge | 1 port for an endpoint, 3 for a bridge | Pdelay, Announce and Sync intervals and receipt timeouts; `asCapable` after 2 to 5 exchanges; `Pdelay_Resp` within 15 ms; link delay of −80 to 0 ns tolerated; several responders; `tu` on a grandmaster change; MRP timers, EndMark, MRPDUs split, malformed MRPDUs; Domain declarations for each class and adopting the neighbor's; MVRP before the stream; TSpec and shaping; the stream ID and the bindings across a restart; starting on Listener Ready with no ACMP; answering CONNECT_TX; Listener Ready from the advertisement alone; discarding other formats; the Working Clock: fast start, fixed port roles, Sync at −7 and −6, plausibility, holdover and loss, domain 1 undisturbed by domain 0 | Restarts need a remote restart or an operator. A bridge's 50 ms grandmaster change needs two emulated grandmasters on two ports. Shaping is measured from hardware receive stamps |
 | AVB Lite 1.0 | endpoint | 1 port, with the tester acting as a non-AVB switch; a real unmanaged switch optional | the fallback conditions, and no promotion back; the beacon; GET_LITE_STATUS and SET_LITE_CONFIG; the PTP profile, the Grandmaster Link TLV and the link-speed correction; CVU SRP messages, timing, admission and refusal; VLAN and priority marks; pacing; EEE and PAUSE off | Presentation-time accuracy needs the media probe or the DUT's counters |
-| AVB Wireless 1.1 | AP, station | an AX210, as station to test an AP, as AP to test a station | Mode A and Mode B time; individually addressed Announce and Signaling; unicast translation; the BSSID carrier; ACMP copies; admission by frame budget; Class A only when allowed; UP and PCP; GET_WIRELESS_STATUS | FTM support varies by chip and firmware; airtime and regulatory domain vary by bench |
-| Basic Audio 1.1, Extended Audio 1.1 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest; no Class B stream at Class A's rate | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
-| Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit, and a smaller one at 720p; pacing across the frame period; the presentation-time rule; formats in the descriptors; the frame rate in VIDEO_CLUSTER; H.264 offered beside MJPEG, with square pixels | Whether a listener shows the picture: its counters, or the operator |
+| AVB Wireless 1.0 | AP, station | an AX210, as station to test an AP, as AP to test a station | Mode A and Mode B time; individually addressed Announce and Signaling; unicast translation; the BSSID carrier; ACMP copies; admission by frame budget; Class A only when allowed; UP and PCP; GET_WIRELESS_STATUS | FTM support varies by chip and firmware; airtime and regulatory domain vary by bench |
+| Basic Audio 1.0, Extended Audio 1.0 | talker, listener | 1 port | AAF, 24 bits in 32, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest; no Class B stream at Class A's rate | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
+| Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit, and a smaller one at 720p; pacing across the frame period; formats in the descriptors; the frame rate in VIDEO_CLUSTER; H.264 offered beside MJPEG, with square pixels | Whether a listener shows the picture: its counters, or the operator |
 | Voice Assistant 1.0 | voice endpoint, assistant | 1 port | the voice unit; capture channel kinds; the protocol's commands within 240 ms and its status codes; unsolicited responses and events; gates that keep bindings and close within 5 ms; CONTROL descriptors, named, and settings kept across a restart; the voice activity byte's placement, its bits, and zero in silence; reserved fields; the state SET_VOICE_STATE returns; events numbered and stamped on PTP time, within 10 ms; an assistant dropping a repeated event; with the operator, the endpoint's own sound ducked and stopped, and its indicator | Whether voice activity is detected correctly needs speech at the microphone: the probe or a speaker, later |
-| AV Calling 0.1 | call endpoint, call entity | 1 port | the whole call protocol, with the tester as the other side: probing, ringing, retries, timers, ring limits, no sound or pictures before an answer, unbinding at the end, formats and classes; VENDOR_UNIQUE_SUPPORTED | "Starts the call application" needs it closed, an operator step |
+| AV Calling 1.0 | call endpoint, call entity | 1 port | the whole call protocol, with the tester as the other side: probing, ringing, retries, timers, ring limits, no sound or pictures before an answer, unbinding at the end, formats and classes; VENDOR_UNIQUE_SUPPORTED | "Starts the call application" needs it closed, an operator step |
 | Robotics 1.0 | bridge, controller, safety supervisor, actuator | 1 to 3 ports; Tier 2 needs TAS and preemption | Domain 1 relay and endpoint rules; PCP and queue mapping; CBS idle slopes and the 75% budget; PSFP policing; CRC-32C, epochs and counters; the safety state machine, driven by faults and read from `JointStateArray`; heartbeat rate and contents; the ATDECC entity | Actuators are tested with their motors disconnected or in a fixture; the tester never sends torque to a moving robot |
 | Robotics TSCF 1.0 | sensor talker, motion controller, actuator listener, bridge, ATDECC controller | 1 to 3 ports | `ACF_SENSOR` and `ACF_GPC` formats; timestamps; Class C use and the fallback to A; adopting the Class C Domain; packing; SENSOR_CLUSTER descriptors; a bridge's Class C support, priority regeneration and 75% limit | "Applies values at their presentation time" needs feedback from the actuator |
 
-The conformance tables of AVB Core, AVB Wireless, Voice Assistant, AV
-Calling, Robotics and Robotics TSCF have 150 rows; AVB Lite has eight
-numbered requirements that hold about 25 checks between them; and the
-tables of Basic Audio, Extended Audio and Basic Video have 38 (7, 4 and
-27). Extended Video has no table yet. That should come to 200 to 250
-tests.
+The conformance tables have 384 rows: AVB Core 54, Basic Audio 19,
+Extended Audio 4, Basic Video 65, Extended Video 22, AVB Lite 18, AVB
+Wireless 56, Voice Assistant 26, AV Calling 57, Robotics 28 and Robotics
+TSCF 35. `tslan-cert coverage` shows which have a test.
 
 ## Testing the tester
 
@@ -549,6 +555,8 @@ Taken 2026-12-10:
 - A fault that leaves out what a requirement only recommends makes its
   tests WARN, and the fault matrix expects that WARN, so a
   recommendation with no "shall" beside it can still have a fault.
+  A fault that breaks a requirement and also leaves out a recommendation
+  names both, and the recommendation's tests WARN.
 - Tests may ask the operator to place, end or decline a call, restart
   the DUT, set its AVB Lite media VLAN, re-associate its Wi-Fi station,
   cause a voice event, make it play a sound of its own, or say what it
