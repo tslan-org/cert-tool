@@ -1574,6 +1574,13 @@ impl FaultyDut {
         command_type == AemCommandType::REBOOT && self.robotics.has_role()
     }
 
+    /// Whether its robotics roles are restarting, and it is silent.
+    pub(crate) fn robotics_restarting(&self, now: Nanos) -> bool {
+        self.robotics
+            .rebooting_until
+            .is_some_and(|until| now < until)
+    }
+
     /// Restarts its robotics roles, which come back a moment after `now`.
     pub(crate) fn restart_robotics(&mut self, now: Nanos) {
         self.robotics.rebooting_until = Some(now + REBOOT_TIME);

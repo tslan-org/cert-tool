@@ -17,9 +17,6 @@ use crate::{Harness, PortIndex};
 /// The most stream inputs or outputs of one kind the tester reads.
 const MOST_STREAMS: u16 = 64;
 
-/// The most VIDEO_CLUSTER descriptors the tester asks the frame rate of.
-const MOST_VIDEO_CLUSTERS: u16 = 16;
-
 /// A stream input or output, as its descriptor describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaStream {
@@ -138,29 +135,6 @@ pub fn read_model(
         }
     }
     Ok(model)
-}
-
-/// The frame rate of each VIDEO_CLUSTER the DUT has, in order of index:
-/// GET_SAMPLING_RATE of cluster 0, 1 and on, until the DUT answers that
-/// there is no such descriptor.
-pub fn video_cluster_rates(
-    atdecc: &mut Atdecc,
-    harness: &mut dyn Harness,
-    port: PortIndex,
-) -> Result<Vec<(u16, SamplingRate)>, AtdeccError> {
-    let mut rates = Vec::new();
-    for index in 0..MOST_VIDEO_CLUSTERS {
-        match atdecc.sampling_rate(harness, port, DescriptorType::VIDEO_CLUSTER, index) {
-            Ok(rate) => rates.push((index, rate)),
-            Err(AtdeccError::Refused { status, .. })
-                if status == atdecc::AemStatus::NO_SUCH_DESCRIPTOR.0 =>
-            {
-                break;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(rates)
 }
 
 /// A sampling rate in hertz, its pull applied (IEEE 1722.1-2021, 7.3.1):
@@ -396,21 +370,6 @@ mod tests {
         assert_eq!(stream.flags, StreamFlags::CLASS_B);
         assert_eq!(stream.current_format, formats[1]);
         assert_eq!(stream.formats, formats);
-    }
-
-    #[test]
-    fn reads_the_frame_rate_of_each_video_cluster() {
-        let mut harness = SimHarness::new(Box::new(Camera), SimConfig::default());
-        let mut atdecc = Atdecc::new(&harness);
-        let rates = video_cluster_rates(&mut atdecc, &mut harness, 0).expect("the rates");
-        assert_eq!(rates, vec![(0, SamplingRate(30))]);
-        assert_eq!(
-            atdecc.read_descriptor(&mut harness, 0, 0, DescriptorType::VIDEO_UNIT, 0),
-            Err(AtdeccError::Refused {
-                command: "READ_DESCRIPTOR",
-                status: AemStatus::NO_SUCH_DESCRIPTOR.0
-            })
-        );
     }
 
     #[test]

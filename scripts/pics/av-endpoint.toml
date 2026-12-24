@@ -1,0 +1,110 @@
+# A camera with a microphone and a display with a speaker in one device,
+# which claims Basic Video and Basic Audio, Class A and Class B: the
+# simulated DUT's audio and video sample, for trying the tests of a
+# device's audio beside its video on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/av-endpoint.toml scripts/try-on-veth.sh -- BV-62.1 BV-66.1
+#
+# Each way, its first stream is AAF (0x020502180080c000: 48 kHz, 2
+# channels, Class B), its second MJPEG at 720p, of type 1 out
+# (0x030200800001a05a) and type 0 in, its third H.264
+# (0x0302010000000000), and its fourth raw 240p at 30 frames a second
+# (0x07081315014000f0), in Class A out. The AAF stream accompanies every
+# video stream. Its fifth output is MJPEG at 1080p.
+profiles = [
+    { key = "avb_core", version = "1.0-draft" },
+    { key = "audio_basic", version = "1.0-draft" },
+    { key = "video_basic", version = "1.0-draft" },
+]
+roles = ["talker", "listener"]
+sr_classes = ["a", "b"]
+restart = "atdecc-reboot"
+
+[device]
+name = "audio and video endpoint"
+
+[audio]
+sample_rates = [48000]
+channel_counts = [2, 8, 16, 32]
+talker_channels = 1
+listener_channels = 2
+
+[video]
+mjpeg_sizes = ["240p", "720p", "1080p"]
+raw_sizes = ["240p", "720p"]
+h264_sizes = ["720p", "1080p"]
+h264 = true
+mjpeg_restart_markers = false
+frame_rate = 30
+link_rate_mbps = 1000
+
+[[video.paired_audio]]
+direction = "input"
+video_stream = 1
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "input"
+video_stream = 2
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "input"
+video_stream = 3
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "output"
+video_stream = 1
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "output"
+video_stream = 2
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "output"
+video_stream = 3
+audio_streams = [0]
+
+[[video.paired_audio]]
+direction = "output"
+video_stream = 4
+audio_streams = [0]
+
+[[streams.outputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001a05a"
+
+[[streams.outputs]]
+class = "b"
+format = "0x0302010000000000"
+
+[[streams.outputs]]
+class = "a"
+format = "0x07081315014000f0"
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001f087"
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x030200800000a05a"
+
+[[streams.inputs]]
+class = "b"
+format = "0x0302010000000000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x07081315014000f0"

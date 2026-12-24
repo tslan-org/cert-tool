@@ -10,12 +10,14 @@ use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, AcmpStatus, Acmpdu};
 use ::atdecc::{EntityId, MacAddress as AtdeccMac, StreamId};
 use avb_mrp::msrp::ListenerState;
 use avb_stream::aaf;
+use tslan_cert_engine::media_raw::RawFormat;
 use tslan_cert_engine::sim::Emission;
 use tslan_cert_engine::srp::{AafHeader, AafLayout, avtp_stream_id};
 use tslan_cert_engine::{Frame, MacAddress, Nanos, SECOND};
 
 use crate::FaultyDut;
 use crate::media::KEEP_PLAYED;
+use crate::media_raw::{VideoFault, takes_video};
 use crate::srp::SrpFault;
 use crate::streams::Binding;
 
@@ -162,6 +164,7 @@ impl FaultyDut {
     /// Talker Failed is.
     pub(crate) fn update_listeners(&mut self, now: Nanos) {
         let impatient = self.srp_fault() == Some(SrpFault::ListenerWaitsForController);
+        let narrow = self.video_fault() == Some(VideoFault::RefusesWideReservation);
         let mut wanted = BTreeMap::new();
         for index in 0..self.srp.inputs.len() {
             let input = &self.srp.inputs[index];
@@ -174,7 +177,9 @@ impl FaultyDut {
             let Some(talker) = self.srp.talkers.get(&binding.stream_id).copied() else {
                 continue;
             };
-            let state = if talker.failure.is_some() {
+            let compressed = input.format.is_video() && RawFormat::of(input.format).is_none();
+            let wide = compressed && talker.max_interval_frames > 1;
+            let state = if talker.failure.is_some() || (wide && narrow) {
                 ListenerState::AskingFailed
             } else {
                 ListenerState::Ready
@@ -278,6 +283,7 @@ impl FaultyDut {
             return;
         }
         let accepts_any = self.srp_fault() == Some(SrpFault::AcceptsAnyFormat);
+        let stops = self.video_fault() == Some(VideoFault::StopsAfterUnlisted);
         let plays_audio = self.pics.audio.listener_channels > 0;
         for input in &mut self.srp.inputs {
             if input
@@ -292,11 +298,12 @@ impl FaultyDut {
                 Some(layout) => {
                     AafHeader::decode(&frame.payload).is_some_and(|header| header.matches(&layout))
                 }
-                None => frame.payload.first() == Some(&((input.format.0 >> 56) as u8)),
+                None => takes_video(input.format, &frame.payload),
             };
             if !matches && !accepts_any {
                 input.counters.unsupported_format =
                     input.counters.unsupported_format.wrapping_add(1);
+                input.stopped = stops && input.format.is_video();
                 continue;
             }
             if !input.locked {

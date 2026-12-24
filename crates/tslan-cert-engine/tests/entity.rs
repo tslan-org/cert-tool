@@ -5,17 +5,17 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use atdecc::aem::encode_response;
+use atdecc::aem::{AudioMapping, DynamicQuery, MappingChange, encode_response};
 use atdecc::descriptor::{SamplingRate, aem_string};
 use atdecc::{
     AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
-    DescriptorType, EntityId, StreamFormat,
+    ClockIdentity, DescriptorType, EntityId, StreamFormat,
 };
 use tslan_cert_engine::atdecc::{
     ADP_DESTINATION, Atdecc, AtdeccError, Controllers, ETHERTYPE, Entity, collect_unsolicited,
     is_silent,
 };
-use tslan_cert_engine::atdecc_commands::{LOCK_UNLOCK, owner};
+use tslan_cert_engine::atdecc_commands::{ACQUIRE_RELEASE, Availability, LOCK_UNLOCK, owner};
 use tslan_cert_engine::entity_model::{DescriptorKey, EntityModel, read_model, read_summary};
 use tslan_cert_engine::link_rate::{LinkRateError, link_rate_mbps};
 use tslan_cert_engine::media_model::{
@@ -645,6 +645,135 @@ fn sends_the_commands_the_standard_describes() {
 }
 
 #[test]
+fn sends_the_audio_commands_the_standard_describes() {
+    let mut device = Device::new(camera());
+    let port = (DescriptorType::STREAM_PORT_INPUT, 2);
+    let start = |(descriptor_type, index): (DescriptorType, u16)| {
+        [descriptor_type.0.to_be_bytes(), index.to_be_bytes()].concat()
+    };
+    let words = |fields: &[u16]| -> Vec<u8> {
+        fields
+            .iter()
+            .flat_map(|field| field.to_be_bytes())
+            .collect()
+    };
+    let audio_map = |map: u16, mappings: &[u16]| {
+        let count = mappings.len() as u16 / 4;
+        let mut payload = start(port);
+        payload.extend(words(&[map, 2, count, 0]));
+        payload.extend(words(mappings));
+        payload
+    };
+    let unit = (DescriptorType::AUDIO_UNIT, 1);
+    let rate = [start(unit), 96_000_u32.to_be_bytes().to_vec()].concat();
+    let output = (DescriptorType::STREAM_OUTPUT, 0);
+    let format = [start(output), AAF_STEREO.to_be_bytes().to_vec()].concat();
+    let mapping = AudioMapping {
+        stream_index: 3,
+        stream_channel: 1,
+        cluster_offset: 4,
+        cluster_channel: 0,
+    };
+    let change = [start(port), words(&[1, 0, 3, 1, 4, 0])].concat();
+    device.script = [
+        (
+            AemCommandType::GET_AUDIO_MAP,
+            AemStatus::SUCCESS,
+            audio_map(0, &[3, 1, 4, 0]),
+        ),
+        (
+            AemCommandType::GET_AUDIO_MAP,
+            AemStatus::SUCCESS,
+            audio_map(1, &[]),
+        ),
+        (
+            AemCommandType::REMOVE_AUDIO_MAPPINGS,
+            AemStatus::SUCCESS,
+            change.clone(),
+        ),
+        (
+            AemCommandType::ADD_AUDIO_MAPPINGS,
+            AemStatus::BAD_ARGUMENTS,
+            change.clone(),
+        ),
+        (
+            AemCommandType::SET_SAMPLING_RATE,
+            AemStatus::SUCCESS,
+            rate.clone(),
+        ),
+        (
+            AemCommandType::SET_STREAM_FORMAT,
+            AemStatus::SUCCESS,
+            format.clone(),
+        ),
+        (
+            AemCommandType::SET_STREAM_FORMAT,
+            AemStatus::STREAM_IS_RUNNING,
+            format.clone(),
+        ),
+    ]
+    .into();
+    let asked = device.asked.clone();
+    let mut harness = device.harness();
+    let harness = &mut harness;
+    let mut atdecc = Atdecc::new(harness);
+
+    assert_eq!(
+        atdecc.audio_maps(harness, 0, port.0, port.1),
+        Ok(vec![vec![mapping], Vec::new()])
+    );
+    let removed = atdecc
+        .change_audio_mappings(
+            harness,
+            0,
+            MappingChange::Remove,
+            port.0,
+            port.1,
+            &[mapping],
+        )
+        .expect("an answer");
+    assert!(removed.succeeded());
+    let refused = atdecc
+        .change_audio_mappings(harness, 0, MappingChange::Add, port.0, port.1, &[mapping])
+        .expect("an answer");
+    assert_eq!(refused.status, AemStatus::BAD_ARGUMENTS);
+    assert!(
+        atdecc
+            .set_sampling_rate(harness, 0, unit.0, unit.1, SamplingRate(96_000))
+            .is_ok_and(|answer| answer.succeeded())
+    );
+    let wanted = StreamFormat(AAF_STEREO);
+    assert_eq!(
+        atdecc.set_stream_format(harness, 0, output.0, output.1, wanted),
+        Ok(wanted)
+    );
+    assert_eq!(
+        atdecc.set_stream_format(harness, 0, output.0, output.1, wanted),
+        Err(AtdeccError::Refused {
+            command: "SET_STREAM_FORMAT",
+            status: AemStatus::STREAM_IS_RUNNING.0,
+        })
+    );
+
+    let asked = asked.borrow();
+    assert_eq!(asked[0], [start(port), vec![0; 4]].concat());
+    assert_eq!(asked[1], [start(port), vec![0, 1, 0, 0]].concat());
+    assert_eq!(asked[2], change);
+    assert_eq!(asked[3], change);
+    assert_eq!(asked[4], rate);
+    assert_eq!(asked[5], format);
+}
+
+#[test]
+fn reads_what_the_entity_advertises_now() {
+    let mut harness = Device::new(camera()).harness();
+    let mut atdecc = Atdecc::new(&harness);
+    let advertised = atdecc.advertisement(&mut harness, 0).expect("an answer");
+    assert_eq!(advertised.entity_id, ENTITY);
+    assert_eq!(advertised.association_id, 0);
+}
+
+#[test]
 fn sorts_the_notifications_by_controller_and_gives_the_rest_back() {
     let device = Device::new(camera());
     let responder = device.responder.clone();
@@ -866,4 +995,167 @@ fn a_second_controller_shares_the_entity_it_is_given() {
         },
     );
     assert!(second.register_unsolicited(&mut harness, 0).is_ok());
+}
+
+#[test]
+fn sends_the_commands_that_change_an_entity() {
+    let mut device = Device::new(camera());
+    let holder = EntityId(0x0274_736c_c700_0002);
+    let of = |descriptor_type: DescriptorType, index: u16, rest: &[u8]| {
+        [
+            &descriptor_type.0.to_be_bytes()[..],
+            &index.to_be_bytes(),
+            rest,
+        ]
+        .concat()
+    };
+    let domain = of(DescriptorType::CLOCK_DOMAIN, 0, &[0, 3, 0, 0]);
+    let output = of(DescriptorType::STREAM_OUTPUT, 1, &[]);
+    let transit = [&output[..], &2_000_000_u64.to_be_bytes()].concat();
+    let clock = 0x0200_00ff_fe00_0001_u64;
+    let success = |command, payload: Vec<u8>| (command, AemStatus::SUCCESS, payload);
+    device.script = [
+        (
+            AemCommandType::ACQUIRE_ENTITY,
+            AemStatus::ENTITY_ACQUIRED,
+            [&[0; 4][..], &holder.to_bytes(), &[0; 4]].concat(),
+        ),
+        success(AemCommandType::GET_CONFIGURATION, vec![0, 0, 0, 2]),
+        (
+            AemCommandType::SET_CONFIGURATION,
+            AemStatus::STREAM_IS_RUNNING,
+            vec![0, 0, 0, 2],
+        ),
+        success(AemCommandType::GET_CLOCK_SOURCE, domain.clone()),
+        success(AemCommandType::SET_CLOCK_SOURCE, domain.clone()),
+        success(AemCommandType::START_STREAMING, output.clone()),
+        success(AemCommandType::STOP_STREAMING, output.clone()),
+        success(AemCommandType::GET_MAX_TRANSIT_TIME, transit.clone()),
+        success(AemCommandType::SET_MAX_TRANSIT_TIME, transit.clone()),
+        success(
+            AemCommandType::GET_AS_PATH,
+            [&[0, 0, 0, 1][..], &clock.to_be_bytes()].concat(),
+        ),
+    ]
+    .into();
+    let asked = device.asked.clone();
+    let mut harness = device.harness();
+    let harness = &mut harness;
+    let mut atdecc = Atdecc::new(harness);
+
+    let acquired = atdecc
+        .acquire_entity(harness, 0, DescriptorType::ENTITY, 0, ACQUIRE_RELEASE)
+        .expect("an answer");
+    assert_eq!(acquired.status, AemStatus::ENTITY_ACQUIRED);
+    assert_eq!(owner(&acquired.payload), Some(holder));
+    assert_eq!(atdecc.configuration(harness, 0), Ok(2));
+    let refused = atdecc.set_configuration(harness, 0, 2).expect("an answer");
+    assert_eq!(refused.status, AemStatus::STREAM_IS_RUNNING);
+    assert_eq!(atdecc.clock_source(harness, 0, 0), Ok(3));
+    assert!(
+        atdecc
+            .set_clock_source(harness, 0, 0, 3)
+            .is_ok_and(|answer| answer.succeeded())
+    );
+    for start in [true, false] {
+        let answer = atdecc.set_streaming(harness, 0, DescriptorType::STREAM_OUTPUT, 1, start);
+        assert!(answer.is_ok_and(|answer| answer.succeeded()));
+    }
+    assert_eq!(atdecc.max_transit_time(harness, 0, 1), Ok(2_000_000));
+    assert!(
+        atdecc
+            .set_max_transit_time(harness, 0, 1, 2_000_000)
+            .is_ok_and(|answer| answer.succeeded())
+    );
+    assert_eq!(
+        atdecc.as_path(harness, 0, 0),
+        Ok(vec![ClockIdentity(clock)])
+    );
+
+    let asked = asked.borrow();
+    assert_eq!(asked[0][..4], ACQUIRE_RELEASE.to_be_bytes());
+    assert_eq!(asked[0][4..], [0; 12]);
+    assert_eq!(asked[1], []);
+    assert_eq!(asked[2], [0, 0, 0, 2]);
+    assert_eq!(asked[3], domain[..4]);
+    assert_eq!(asked[4], domain);
+    assert_eq!(asked[5], output);
+    assert_eq!(asked[6], output);
+    assert_eq!(asked[7], output);
+    assert_eq!(asked[8], transit);
+    assert_eq!(asked[9][..2], [0, 0]);
+}
+
+#[test]
+fn a_registration_ends_and_availability_reads_back() {
+    let device = Device::new(camera());
+    let responder = device.responder.clone();
+    let mut harness = device.harness();
+    let mut atdecc = Atdecc::new(&harness);
+    assert_eq!(atdecc.register_unsolicited(&mut harness, 0), Ok(()));
+    assert!(responder.borrow().is_registered(atdecc.controller_id()));
+    assert_eq!(atdecc.deregister_unsolicited(&mut harness, 0), Ok(()));
+    assert!(!responder.borrow().is_registered(atdecc.controller_id()));
+
+    let held = Availability {
+        flags: Availability::ENTITY_LOCKED,
+        acquired_by: EntityId(0),
+        locked_by: EntityId(7),
+    };
+    assert_eq!(Availability::decode(&held.encode()), Some(held));
+    assert_eq!(Availability::decode(&[]), None);
+}
+
+#[test]
+fn reads_each_answer_of_get_dynamic_info() {
+    let mut device = Device::new(camera());
+    // Each a length, the status in the high bits of an octet, the command
+    // and its data.
+    let answer = |status: AemStatus, command: AemCommandType, data: &[u8]| {
+        let [high, low] = command.0.to_be_bytes();
+        [
+            &[0, data.len() as u8, 0, 0, status.0 << 3, 0, high, low],
+            data,
+        ]
+        .concat()
+    };
+    let domain = [0, 0x24, 0, 0, 0, 3, 0, 0];
+    let answers = [
+        answer(
+            AemStatus::SUCCESS,
+            AemCommandType::GET_CLOCK_SOURCE,
+            &domain,
+        ),
+        answer(
+            AemStatus::NO_SUCH_DESCRIPTOR,
+            AemCommandType::GET_STREAM_FORMAT,
+            &[0; 4],
+        ),
+    ]
+    .concat();
+    device.script = [(
+        AemCommandType::GET_DYNAMIC_INFO,
+        AemStatus::SUCCESS,
+        answers,
+    )]
+    .into();
+    let asked = device.asked.clone();
+    let mut harness = device.harness();
+    let mut atdecc = Atdecc::new(&harness);
+    let queries = [
+        DynamicQuery::ClockSource { domain: 0 },
+        DynamicQuery::StreamFormat {
+            descriptor_type: DescriptorType::STREAM_INPUT,
+            index: 9,
+        },
+    ];
+    let read = atdecc.dynamic_info(&mut harness, 0, 0, &queries);
+    let read = read.expect("the answers");
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read[0].command_type, AemCommandType::GET_CLOCK_SOURCE);
+    assert_eq!(read[0].status, AemStatus::SUCCESS);
+    assert_eq!(read[0].data, domain);
+    assert_eq!(read[1].command_type, AemCommandType::GET_STREAM_FORMAT);
+    assert_eq!(read[1].status, AemStatus::NO_SUCH_DESCRIPTOR);
+    assert!(!asked.borrow()[0].is_empty());
 }

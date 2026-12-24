@@ -21,6 +21,7 @@ use tslan_cert_engine::srp::{
 };
 use tslan_cert_engine::{Frame, MILLISECOND, MacAddress, Nanos, SECOND};
 
+use crate::core_faults::{self, CoreFault};
 use crate::streams::{self, PayloadBuilder, StreamInput, StreamOutput};
 use crate::{Fault, FaultKind, FaultyDut};
 
@@ -221,6 +222,13 @@ impl FaultKind for SrpFault {
             _ => stream_endpoint(),
         }
     }
+
+    fn also_misses(&self) -> &'static [&'static str] {
+        match self {
+            Self::LongLeaveTime => &["CORE-44"],
+            _ => &[],
+        }
+    }
 }
 
 /// The stream reservation fault among the DUT's, if it has one.
@@ -285,6 +293,10 @@ pub(crate) const PAYLOADS: &[PayloadBuilder] = &[];
 /// Listener attributes (AVB Core, §3.1).
 const MSRP_LEAVE_TIME: Duration = Duration::from_secs(5);
 
+/// The LeaveTime of IEEE 802.1Q-2022 Table 10-7, which the
+/// ieee-leave-time fault keeps.
+const IEEE_LEAVE_TIME: Duration = Duration::from_millis(800);
+
 /// How long the DUT is silent while it restarts.
 pub(crate) const RESTART_TIME: Nanos = 3 * SECOND;
 
@@ -335,12 +347,16 @@ fn nanos(duration: Duration) -> Nanos {
 }
 
 /// A new pair of participants, as at start-up or when the link comes up.
-fn participants(fault: Option<SrpFault>, seed: u64) -> (Participant, Participant) {
+fn participants(fault: Option<Fault>, seed: u64) -> (Participant, Participant) {
+    let leave_time = match core_faults::fault(fault) {
+        Some(CoreFault::IeeeLeaveTime) => IEEE_LEAVE_TIME,
+        _ => MSRP_LEAVE_TIME,
+    };
     let mut msrp = Participant::new(msrp::FORMAT, Duration::ZERO, seed)
         .with_twins(msrp::twin)
-        .with_leave_time(MSRP_LEAVE_TIME);
+        .with_leave_time(leave_time);
     let mut mvrp = Participant::new(mvrp::FORMAT, Duration::ZERO, seed ^ 0x5a5a);
-    if fault == Some(SrpFault::SlowPeriodic) {
+    if self::fault(fault) == Some(SrpFault::SlowPeriodic) {
         msrp = msrp.with_periodic_time(Duration::from_secs(2));
         mvrp = mvrp.with_periodic_time(Duration::from_secs(2));
     }
@@ -349,7 +365,7 @@ fn participants(fault: Option<SrpFault>, seed: u64) -> (Participant, Participant
 
 impl SrpState {
     pub(crate) fn new(pics: &Pics, fault: Option<Fault>) -> Self {
-        let (msrp, mvrp) = participants(self::fault(fault), 0x7e57);
+        let (msrp, mvrp) = participants(fault, 0x7e57);
         Self {
             msrp,
             mvrp,
@@ -399,7 +415,7 @@ impl FaultyDut {
     /// registered or declared, and its own declarations sent anew.
     fn restart_mrp(&mut self, now: Nanos) {
         let seed = 0x7e57 + u64::from(self.srp.restarts);
-        let (msrp, mvrp) = participants(self.srp_fault(), seed);
+        let (msrp, mvrp) = participants(self.fault, seed);
         self.srp.msrp = msrp;
         self.srp.mvrp = mvrp;
         self.srp.start = now;
@@ -652,7 +668,8 @@ impl FaultyDut {
     /// a withdrawn Domain only when its LeaveTime runs out.
     fn note_msrp(&mut self, decoded: &mrpdu::Decoded) {
         let fault = self.srp_fault();
-        let immediate = fault != Some(SrpFault::LongLeaveTime);
+        let immediate = fault != Some(SrpFault::LongLeaveTime)
+            && core_faults::fault(self.fault) != Some(CoreFault::IeeeLeaveTime);
         let immediate_domain = fault == Some(SrpFault::ImmediateDomainLeave);
         for value in &decoded.values {
             if value.event.declares() {
@@ -932,6 +949,7 @@ impl FaultyDut {
     /// its stream IDs.
     fn finish_restart(&mut self, now: Nanos) {
         self.srp.restarting_until = None;
+        self.restore_media_model(now);
         if self.srp_fault() == Some(SrpFault::ForgetsBindings) {
             for input in &mut self.srp.inputs {
                 input.binding = None;

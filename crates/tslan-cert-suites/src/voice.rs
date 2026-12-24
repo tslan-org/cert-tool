@@ -10,6 +10,7 @@ use atdecc::control::{ControlDescriptor, ControlType, Number, Scalar, UnitCode, 
 use atdecc::stream_format::FormatKind;
 use atdecc::{AemCommandType, AemStatus, DescriptorType, EntityId, StreamFormat};
 use tslan_cert_engine::atdecc::{Atdecc, AtdeccError, Entity, status_name, unsolicited};
+use tslan_cert_engine::media_audio;
 use tslan_cert_engine::peer::Control;
 use tslan_cert_engine::playback::{SILENCE, level};
 use tslan_cert_engine::restart::{self, RestartError, restartable};
@@ -70,8 +71,9 @@ pub static TESTS: [TestCase; 22] = [
         title: "Voice unit streams exist",
         purpose: "Reads GET_VOICE_CAPABILITIES for the voice unit's playback STREAM_INPUT, reads \
             the capture STREAM_OUTPUT's and the playback STREAM_INPUT's descriptors, and checks \
-            that both exist and offer AAF at 48 kHz in 2 or 8 channels. The Basic Audio \
-            Profile's own tests check the rest of that profile.",
+            that both exist and offer AAF at 48 kHz in 2 or 8 channels, the capture's in 24-bit \
+            and in 32-bit samples. The Basic Audio Profile's own tests check the rest of that \
+            profile.",
         observes: Observes::WireAndManagement,
         duration_seconds: 1,
         applies: voice_endpoints,
@@ -1602,6 +1604,10 @@ fn voice_unit_streams(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
                 )));
             }
         }
+        let depths = media_audio::bit_depth_problems(&streams[0].1, media_audio::BASIC_RATE);
+        if let Some(problem) = depths.first() {
+            return Err(unit.fail(format!("the DUT's capture STREAM_OUTPUT {problem}")));
+        }
         Ok(Outcome::pass(
             format!(
                 "capture STREAM_OUTPUT {capture} and playback STREAM_INPUT {playback} exist and \
@@ -1787,40 +1793,6 @@ fn gates(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError
             unit.evidence,
         ))
     })())
-}
-
-/// Why a capture output's formats break §2.2, if they do: an endpoint
-/// that sets AUX offers, for every 24-bit AAF format in 32-bit integers
-/// at 48 kHz, the same size and class with a `bit_depth` of 32.
-pub fn aux_format_problem(formats: &[StreamFormat]) -> Option<String> {
-    let aaf_48k = |format: &StreamFormat| match format.kind() {
-        FormatKind::Aaf(aaf)
-            if aaf.sample_format == INT_32BIT && format.sample_rate() == Some(48_000) =>
-        {
-            Some(aaf)
-        }
-        _ => None,
-    };
-    let offered: Vec<_> = formats.iter().filter_map(aaf_48k).collect();
-    if offered.is_empty() {
-        return Some("offers no AAF format in 32-bit integers at 48 kHz".to_owned());
-    }
-    offered
-        .iter()
-        .filter(|aaf| aaf.bit_depth == 24)
-        .find(|narrow| {
-            !offered.iter().any(|wide| {
-                wide.bit_depth == 32
-                    && wide.channels == narrow.channels
-                    && wide.samples_per_frame == narrow.samples_per_frame
-            })
-        })
-        .map(|narrow| {
-            format!(
-                "offers {} channels at {} samples per frame with a bit_depth of 24 but not of 32",
-                narrow.channels, narrow.samples_per_frame
-            )
-        })
 }
 
 /// The first sample in `samples`, interleaved over `channels`, whose low
@@ -2990,25 +2962,6 @@ mod tests {
         assert_eq!(delay_change(&[(0, 5, 6), (10, 5, 6)]), None);
         assert!(delay_change(&[(0, 5, 6), (10, 5, 6), (20, 5, 7)]).is_some());
         assert_eq!(delay_change(&[]), None);
-    }
-
-    fn aaf(channels: u64, bit_depth: u64, samples_per_frame: u64) -> StreamFormat {
-        StreamFormat(
-            0x0205_0200_0000_0000 | bit_depth << 32 | channels << 22 | samples_per_frame << 12,
-        )
-    }
-
-    #[test]
-    fn aux_needs_32_bit_formats_beside_24_bit_ones() {
-        let both = [
-            aaf(2, 24, 12),
-            aaf(2, 32, 12),
-            aaf(8, 24, 12),
-            aaf(8, 32, 12),
-        ];
-        assert_eq!(aux_format_problem(&both), None);
-        assert!(aux_format_problem(&both[..3]).is_some());
-        assert!(aux_format_problem(&[]).is_some());
     }
 
     #[test]

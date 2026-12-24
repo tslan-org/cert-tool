@@ -19,9 +19,7 @@ use tslan_cert_engine::wireless::{
     unbind_listener, wait_unsolicited,
 };
 use tslan_cert_engine::wireless_air::AIR_CHECKS;
-use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, Nanos, Outcome, SECOND, Verdict, milliseconds,
-};
+use tslan_cert_engine::{Evidence, Harness, HarnessError, Nanos, Outcome, SECOND, milliseconds};
 
 use ::atdecc::DescriptorType;
 use ::atdecc::acmp::AcmpFlags;
@@ -1179,10 +1177,7 @@ fn class_a_answers(
             return end_on(error, evidence.clone(), fail, "SET_WIRELESS_CONFIG").map(Err);
         }
     };
-    if matches!(
-        reply.status,
-        AemStatus::ENTITY_ACQUIRED | AemStatus::ENTITY_LOCKED
-    ) {
+    if held(reply.status, located.status.access_point()) {
         return Ok(Err(Outcome::inconclusive(
             format!(
                 "another controller holds the entity ({})",
@@ -1301,6 +1296,12 @@ fn lock(
     }
 }
 
+/// Whether a status says that another controller holds the entity: only
+/// an access point's can be acquired (AVB Core Profile §5.2).
+fn held(status: AemStatus, access_point: bool) -> bool {
+    status == AemStatus::ENTITY_LOCKED || (access_point && status == AemStatus::ENTITY_ACQUIRED)
+}
+
 /// The lock part of WL-53.1: the problems, or a note when the entity
 /// takes no lock.
 fn lock_answers(
@@ -1354,10 +1355,7 @@ fn lock_answers(
             status_name(reply.status)
         ),
     ));
-    if matches!(
-        reply.status,
-        AemStatus::ENTITY_LOCKED | AemStatus::ENTITY_ACQUIRED
-    ) {
+    if reply.status == AemStatus::ENTITY_LOCKED {
         return Ok(Ok(Vec::new()));
     }
     Ok(Ok(vec![format!(
@@ -1537,10 +1535,7 @@ fn set_config_implemented(harness: &mut dyn Harness, pics: &Pics) -> Result<Outc
         harness.now(),
         format!("SET_WIRELESS_CONFIG changing nothing: {name}"),
     ));
-    if matches!(
-        reply.status,
-        AemStatus::ENTITY_ACQUIRED | AemStatus::ENTITY_LOCKED
-    ) {
+    if held(reply.status, pics.has_role(Role::AccessPoint)) {
         return Ok(Outcome::inconclusive(
             format!("another controller holds the entity ({name})"),
             evidence,
@@ -1914,17 +1909,11 @@ fn ftm_grant_agrees(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, H
             ),
             evidence,
         )),
-        _ if status.as_capable_reason != AsCapableReason::BURST_FRAMES => Ok(Outcome::new(
-            Verdict::Warn,
-            format!(
-                "interim bursts of {frames} frames with asCapable FALSE, but as_capable_reason {}, not 1 (burst frames)",
-                status.as_capable_reason.0
-            ),
-            evidence,
-        )),
         _ => Ok(Outcome::pass(
             format!(
-                "interim bursts of {frames} frames reported, with asCapable FALSE for that reason"
+                "interim bursts of {frames} frames reported, with asCapable FALSE and \
+                 as_capable_reason {}",
+                status.as_capable_reason.0
             ),
             evidence,
         )),
@@ -2116,5 +2105,12 @@ mod tests {
         pics.restart = Restart::Operator;
         assert!(needs_operator("WL-54.1", &pics));
         assert!(!needs_operator("WL-53.1", &pics));
+    }
+
+    #[test]
+    fn only_an_access_point_is_held_by_acquisition() {
+        assert!(held(AemStatus::ENTITY_ACQUIRED, true));
+        assert!(!held(AemStatus::ENTITY_ACQUIRED, false));
+        assert!(held(AemStatus::ENTITY_LOCKED, true) && held(AemStatus::ENTITY_LOCKED, false));
     }
 }

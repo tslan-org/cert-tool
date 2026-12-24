@@ -33,6 +33,7 @@ use tslan_cert_engine::{
     Received, SECOND, Verdict,
 };
 
+use crate::entity_model::deregister;
 use crate::{Observes, Pics, TestCase, Untested, UntestedRequirement};
 
 /// The Robotics requirements of every device and of the controller,
@@ -1849,6 +1850,22 @@ fn state_problem(frame: &RoboticsFrame) -> Option<String> {
 
 fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     let mut atdecc = Atdecc::new(harness);
+    let mut is_registered = false;
+    let outcome = entity_and_notifications(&mut atdecc, harness, pics, &mut is_registered);
+    if is_registered {
+        deregister(&mut atdecc, harness)?;
+    }
+    outcome
+}
+
+/// ROBO-18.1 with the controller `atdecc`; `is_registered` says whether the
+/// DUT has registered it.
+fn entity_and_notifications(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    pics: &Pics,
+    is_registered: &mut bool,
+) -> Result<Outcome, HarnessError> {
     let entity = match atdecc.entity(harness, 0) {
         Ok(entity) => entity,
         Err(error) => {
@@ -1859,7 +1876,7 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
         }
     };
     let mut evidence = vec![note(harness.now(), entity.to_string())];
-    let model = match read_summary(&mut atdecc, harness, 0) {
+    let model = match read_summary(atdecc, harness, 0) {
         Ok(model) => model,
         Err(error) => {
             return Ok(Outcome::fail(
@@ -1887,7 +1904,7 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
             ));
         }
     }
-    let inputs = match robotics_atdecc::read_sensor_model(&mut atdecc, harness, 0, Side::Input) {
+    let inputs = match robotics_atdecc::read_sensor_model(atdecc, harness, 0, Side::Input) {
         Ok(inputs) => inputs,
         Err(error) => {
             return Ok(Outcome::fail(
@@ -1916,7 +1933,8 @@ fn atdecc_entity(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harn
             evidence,
         ));
     }
-    let notified = match state_change_notified(harness, pics, &atdecc, entity.id)? {
+    *is_registered = true;
+    let notified = match state_change_notified(harness, pics, atdecc, entity.id)? {
         Ok(notified) => notified,
         Err(outcome) => return Ok(outcome),
     };

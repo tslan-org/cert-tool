@@ -83,7 +83,7 @@ fn check_fault(fault: Fault) {
             continue;
         }
         let (verdict, summary) = verdict(case, &pics, Some(fault));
-        if case.requirement == fault.requirement() {
+        if case.requirement == fault.requirement() && !fault.still_passes().contains(&case.id) {
             assert_eq!(
                 verdict,
                 fault.verdict(),
@@ -95,6 +95,8 @@ fn check_fault(fault: Fault) {
         } else {
             let expected = if fault.also_misses().contains(&case.requirement) {
                 Verdict::Warn
+            } else if verdict == Verdict::NotApplicable {
+                self::verdict(case, &pics, None).0
             } else {
                 Verdict::Pass
             };

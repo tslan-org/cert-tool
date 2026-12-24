@@ -40,9 +40,9 @@ fn to_caller(ring: &CallFrame, message: CallMessageType) -> Command {
 
 /// The tester's side of a caller test: its call entity on port 0, which
 /// the DUT calls.
-struct Callee {
-    peer: CallPeer,
-    evidence: Vec<Evidence>,
+pub(super) struct Callee {
+    pub(super) peer: CallPeer,
+    pub(super) evidence: Vec<Evidence>,
 }
 
 impl Callee {
@@ -272,8 +272,17 @@ impl Callee {
         ring: &CallFrame,
         format: StreamFormat,
     ) -> Result<(), Stop> {
-        let command =
-            to_caller(ring, CallMessageType::ACCEPT).with_data(self.stated(format).encode());
+        self.accept_with(harness, ring, &self.stated(format))
+    }
+
+    /// Answers the call with CALL_ACCEPT stating `streams`.
+    fn accept_with(
+        &mut self,
+        harness: &mut dyn Harness,
+        ring: &CallFrame,
+        streams: &SideStreams,
+    ) -> Result<(), Stop> {
+        let command = to_caller(ring, CallMessageType::ACCEPT).with_data(streams.encode());
         let response = self.request(harness, ring, &command)?;
         if response.status() != CallStatus::SUCCESS.0 {
             return Err(self.inconclusive(format!(
@@ -870,6 +879,34 @@ pub(super) fn previewed_caller_keeps_formats(
             "kept its sound output's format and class when the previewed call was answered, and \
              bound its input to the callee's stream",
         )
+    })())
+}
+
+pub(super) fn caller_reads_latency(
+    harness: &mut dyn Harness,
+    pics: &Pics,
+) -> Result<Outcome, HarnessError> {
+    finish((|| {
+        let mut callee = Callee::find(harness)?;
+        let pictures = pics.calling.pictures;
+        let described =
+            stream_checks::describe_media(&mut callee.peer, harness, pics, pictures, 0x0603);
+        let ring = callee.place(harness, pictures, false)?;
+        callee.ringing(harness, &ring)?;
+        let streams = SideStreams {
+            accept_flags: Some(0),
+            ..callee.peer.policy.streams
+        };
+        callee.accept_with(harness, &ring, &streams)?;
+        let judged = stream_checks::judge_played(&mut callee, harness, &described)?;
+        callee.end(harness, &ring, CallMessageType::HANG_UP)?;
+        if let Some(side) = callee.peer.streams.as_mut() {
+            side.peer.finish(harness)?;
+        }
+        match judged.map_err(|reason| callee.inconclusive(reason))? {
+            (true, summary) => callee.pass(summary),
+            (false, problem) => Err(callee.fail(problem)),
+        }
     })())
 }
 

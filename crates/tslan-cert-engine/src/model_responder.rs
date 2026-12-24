@@ -8,7 +8,8 @@
 
 use atdecc::aem::NAME_LENGTH;
 use atdecc::{
-    AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, DescriptorType, EntityId,
+    AdpMessageType, Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus,
+    DescriptorType, EntityId,
 };
 
 use crate::atdecc::ETHERTYPE;
@@ -108,6 +109,23 @@ impl ModelResponder {
             status,
         });
         (status, answer)
+    }
+
+    /// Its ENTITY_AVAILABLE, with what its ENTITY descriptor says of it;
+    /// `None` for an entity with no model.
+    pub fn advertisement(&self, available_index: u32) -> Option<Adpdu> {
+        let entity = self.model.entity()?;
+        Some(Adpdu {
+            message_type: AdpMessageType::ENTITY_AVAILABLE,
+            valid_time: 10,
+            entity_id: self.entity,
+            entity_model_id: entity.entity_model_id,
+            entity_capabilities: entity.entity_capabilities,
+            talker_stream_sources: entity.talker_stream_sources,
+            talker_capabilities: entity.talker_capabilities,
+            available_index,
+            ..Adpdu::default()
+        })
     }
 
     /// GET_NAME's status and response data (7.4.18).

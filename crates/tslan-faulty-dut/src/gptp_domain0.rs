@@ -186,6 +186,19 @@ fn encode(message: &Message) -> Option<Vec<u8>> {
 }
 
 impl FaultyDut {
+    /// The domain 0 time at `now`: its grandmaster's while it follows one,
+    /// else its own clock's.
+    pub(crate) fn domain0_time(&self, now: Nanos) -> Nanos {
+        let local = self.local(now);
+        match self.domain0.sample {
+            Some((arrival, time)) if !self.domain0.leading => {
+                let elapsed = (local - arrival) as f64 * self.domain0.rate.unwrap_or(1.0);
+                time + elapsed as Nanos
+            }
+            _ => local,
+        }
+    }
+
     fn own_rank(&self) -> Rank {
         (
             self.domain0.priority1,

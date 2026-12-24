@@ -1,27 +1,33 @@
-# A Basic Video talker at 30 frames a second: MJPEG of type 1 at 720p from
-# its first stream output, H.264 from its second, both Class B. The
-# simulated DUT's video talker sample, for trying the video tests on a
-# virtual link:
+# A Basic Video talker at 30 frames a second on a 1 Gb/s link: MJPEG of
+# type 1 at 720p from its first stream output, H.264 from its second, raw
+# 240p from its third in Class A, and MJPEG at 1080p from its fourth, the
+# rest Class B. The simulated DUT's video talker sample, for trying the
+# video tests on a virtual link:
 #
-#   DUT=sim PICS=scripts/pics/video-talker.toml scripts/try-on-veth.sh -- BV-07.1 BV-14.1
+#   DUT=sim PICS=scripts/pics/video-talker.toml scripts/try-on-veth.sh -- BV-07.1 BV-49.1
 #
 # 0x030200800001a05a is CVF MJPEG, progressive, type 1, 1280 × 720 (160
-# and 90 blocks of 8); 0x0302010000000000 is CVF H.264.
+# and 90 blocks of 8), and 0x030200800001f087 the same at 1920 × 1080;
+# 0x0302010000000000 is CVF H.264; 0x07081315014000f0 is RVF, 320 × 240 at
+# 30 frames a second in 8-bit 4:2:2 and BT.709.
 profiles = [
     { key = "avb_core", version = "1.0-draft" },
     { key = "video_basic", version = "1.0-draft" },
 ]
 roles = ["talker"]
-sr_classes = ["b"]
+sr_classes = ["a", "b"]
 
 [device]
 name = "video talker"
 
 [video]
 mjpeg_sizes = ["720p", "1080p"]
+raw_sizes = ["240p"]
+h264_sizes = ["720p", "1080p"]
 h264 = true
 mjpeg_restart_markers = true
 frame_rate = 30
+link_rate_mbps = 1000
 
 [[streams.outputs]]
 class = "b"
@@ -30,3 +36,11 @@ format = "0x030200800001a05a"
 [[streams.outputs]]
 class = "b"
 format = "0x0302010000000000"
+
+[[streams.outputs]]
+class = "a"
+format = "0x07081315014000f0"
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001f087"

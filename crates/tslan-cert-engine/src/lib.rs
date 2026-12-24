@@ -17,6 +17,10 @@
 //!   which reads the DUT's state and sends it AEM commands.
 //! - [`entity_model`] and [`media_model`]: the DUT's whole entity model,
 //!   and the units, stream ports, clusters and maps in it.
+//! - [`media_access`]: the units, clusters and mappings of the DUT read in
+//!   one go, its advertisement, and several of its streams at once.
+//! - [`media_raw`]: raw video streams, checked and made.
+//! - [`video_limits`]: Basic Video's picture sizes, rates and levels by link rate.
 //! - [`model_responder`]: the tester as an entity a controller reads.
 //! - [`link_rate`]: the rate of the link to the DUT, from the PICS or the
 //!   tester's port.
@@ -37,6 +41,7 @@ pub mod atdecc_commands;
 #[cfg(target_os = "linux")]
 pub mod audio_input;
 pub mod bridge_peer;
+pub mod call_model;
 pub mod calling;
 pub mod calling_streams;
 pub mod domain1;
@@ -50,8 +55,10 @@ pub mod link_rate;
 pub mod lite;
 pub mod lite_ptp;
 pub mod media;
+pub mod media_access;
 pub mod media_audio;
 pub mod media_model;
+pub mod media_raw;
 pub mod media_video;
 pub mod model_responder;
 pub mod peer;
@@ -59,6 +66,7 @@ pub mod pics;
 pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod port;
+pub mod profiles_query;
 pub mod record;
 pub mod restart;
 pub mod robotics;
@@ -68,6 +76,7 @@ pub mod sim;
 pub mod srp;
 pub mod tscf;
 pub mod verdict;
+pub mod video_limits;
 pub mod voice;
 pub mod voice_endpoint;
 pub mod voice_streams;

@@ -25,6 +25,8 @@ fn every_simulated_endpoint_has_a_whole_model() {
         assert!(model.failed.is_empty(), "{name}: {:?}", model.failed);
         assert!(!model.cut_short, "{name}");
         assert!(model.entity().is_some(), "{name} has no ENTITY");
+        let undecoded = model.media(0).undecoded;
+        assert!(undecoded.is_empty(), "{name}: {undecoded:?}");
         assert!(model.count(0, DescriptorType::AVB_INTERFACE) >= 1, "{name}");
         if pics.has_role(Role::Talker) {
             assert!(model.count(0, DescriptorType::STREAM_OUTPUT) >= 1, "{name}");

@@ -3,34 +3,38 @@
 //! The tests here read the DUT's stream outputs, if it is a talker, and
 //! its stream inputs, if it is a listener, through its ATDECC entity, and
 //! check the video formats they list: SR Class B in the stream flags,
-//! progressive MJPEG of type 0 or 1, 720p, the formats the PICS says the
-//! DUT offers or accepts, and, for a talker, H.264 beside MJPEG and the
-//! frame rate its VIDEO_CLUSTER reports. As in the audio tests, each check is a function
-//! over what was read.
+//! MJPEG of type 0 or 1, 720p, the formats the PICS says the DUT offers or
+//! accepts, and, for a talker, H.264 beside MJPEG. As in the audio tests,
+//! each check is a function over what was read. The tests of raw video, of
+//! the picture sizes and frame rates for each link rate, and of a
+//! listener's streams are in `video_formats`, `raw_video` and
+//! `video_listeners`.
 //!
 //! The rest take the DUT's talker's streams as their listener, through
-//! MSRP, one stream output after another, and check what comes: the scan
-//! and frame rate, the MJPEG tables and types, the H.264 profile, its
+//! MSRP, one stream output after another, and check what comes: the scan,
+//! the MJPEG tables and types, the H.264 profile, its
 //! parameter sets, IDR pictures, colour and pixel shape, the AVTPDUs'
 //! size and packets, the reservation, at 720p too, and the pacing, and
 //! that the format sent is one the output lists.
 
 use std::collections::BTreeSet;
 
-use atdecc::AemStatus;
-use atdecc::descriptor::{SamplingRate, StreamFlags};
+use atdecc::descriptor::StreamFlags;
 use atdecc::stream_format::StreamFormat;
-use tslan_cert_engine::atdecc::AtdeccError;
-use tslan_cert_engine::media::{self, MediaModel, MediaStream};
+use tslan_cert_engine::media::{MediaModel, MediaStream};
 use tslan_cert_engine::media_audio::Problem;
+use tslan_cert_engine::media_raw::{FRAME_RATES, RawFormat};
 use tslan_cert_engine::media_video::{
     self, CodecName, FASTEST_PERIOD, MOST_AVTPDU, MjpegFormat, RESTART_TYPES, SIZE_720P,
-    SIZE_1080P, VideoReport, mjpeg_format, size_name,
+    VideoReport, mjpeg_format, size_name,
 };
 use tslan_cert_engine::srp::TalkerDeclaration;
+use tslan_cert_engine::video_limits::{HIGHEST_LEVEL, LinkRow, level_name, lowest_level, pixels};
 use tslan_cert_engine::{Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECOND, Verdict};
 
 use crate::audio::{CAPTURE, Capture, Check, Finding, Side, capture_output, read_streams, sides};
+use crate::raw_video::{self, Lead, RawTaken, take_raw};
+use crate::video_model::{frames_per_second, link_row, read_video};
 use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 
 /// Requirements covered without a test, and why.
@@ -38,8 +42,9 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
         requirement: "BV-15",
         how: Untested::NotTestable(
-            "when the encoder has a complete frame is not on the wire, and the tester keeps \
-             no gPTP time with the DUT to bound it by arrival times",
+            "when a frame is captured, and how long the talker allows for encoding it, are not \
+             on the wire; BV-40.1 checks that each frame arrives by its presentation time less \
+             the max transit time",
         ),
     },
     UntestedRequirement {
@@ -57,13 +62,6 @@ pub const UNTESTED: &[UntestedRequirement] = &[
         ),
     },
     UntestedRequirement {
-        requirement: "BV-21",
-        how: Untested::Declared(
-            "decoding Constrained Baseline at both picture sizes shows only in the pictures \
-             the listener presents",
-        ),
-    },
-    UntestedRequirement {
         requirement: "BV-22",
         how: Untested::Declared(
             "only the pictures a listener presents show that it takes each H.264 packet type",
@@ -74,27 +72,55 @@ pub const UNTESTED: &[UntestedRequirement] = &[
         how: Untested::Declared("the colour a listener presents is not on the wire"),
     },
     UntestedRequirement {
-        requirement: "BV-24",
-        how: Untested::Declared(
-            "only the pictures a listener presents show that it takes any stream within the \
-             reservation",
-        ),
-    },
-    UntestedRequirement {
         requirement: "BV-25",
         how: Untested::Declared(
-            "when a listener presents a frame, and whether it drops an incomplete one, shows \
-             only on its display",
+            "when a listener presents an MJPEG or H.264 frame, and whether it drops an \
+             incomplete one, shows only on its display",
         ),
     },
     UntestedRequirement {
         requirement: "BV-26",
         how: Untested::Declared("the picture size a listener handles is not on the wire"),
     },
+    UntestedRequirement {
+        requirement: "BV-57",
+        how: Untested::Declared(
+            "where and when a listener presents raw lines or pictures, how it bridges a lost \
+             AVTPDU and whether it ignores padding show only on its display",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "BV-59",
+        how: Untested::NotTestable(
+            "a sample and a frame taken at one instant show only with an event the camera and \
+             the microphone both record, such as a flash with a click, which the tester can \
+             neither make nor see, and it keeps no gPTP time with the DUT",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "BV-64",
+        how: Untested::Declared(
+            "when a listener shows a picture and plays its sound is not on the wire; a person or \
+             a meter of light and sound sees it",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "BV-65",
+        how: Untested::Declared(
+            "tslan-cert tests no controller, and showing a pair as one source is on its screen",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "BV-67",
+        how: Untested::Declared(
+            "which point of the exposure a talker takes as the capture time is its own design, \
+             and no frame on the wire shows it",
+        ),
+    },
 ];
 
 /// The tests of the Basic Video Profile.
-pub static TESTS: [TestCase; 23] = [
+pub static TESTS: [TestCase; 20] = [
     TestCase {
         id: "BV-01.1",
         requirement: "BV-01",
@@ -108,24 +134,12 @@ pub static TESTS: [TestCase; 23] = [
         run: run_class_b_flags,
     },
     TestCase {
-        id: "BV-02.1",
-        requirement: "BV-02",
-        title: "Listed MJPEG formats are progressive",
-        purpose: "Checks that every MJPEG format the DUT's video stream outputs list has the \
-            p flag set: whole frames, not interlaced fields.",
-        observes: Observes::WireAndManagement,
-        duration_seconds: 2,
-        applies: video_talkers,
-        ports: 1,
-        run: run_progressive,
-    },
-    TestCase {
         id: "BV-02.2",
         requirement: "BV-02",
         title: "Video on the wire is progressive",
         purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
-            MSRP, takes 1 s of it, and checks that its frames are progressive, not fields, and \
-            come at most 30 a second, as each H.264 sequence parameter set says too.",
+            MSRP, takes 1 s of it, and checks that its frames are progressive, not fields, as \
+            each H.264 sequence parameter set and raw video header says too.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
@@ -172,10 +186,11 @@ pub static TESTS: [TestCase; 23] = [
     TestCase {
         id: "BV-07.1",
         requirement: "BV-07",
-        title: "H.264 Constrained Baseline up to 4.0",
+        title: "H.264 Constrained Baseline and level",
         purpose: "Joins the stream of each of the DUT's H.264 stream outputs as its listener, through \
             MSRP, takes 1 s of it, and checks that each sequence parameter set says \
-            Constrained Baseline, level 4.0 or lower, 4:2:0 in 8 bits, at 720p or 1080p.",
+            Constrained Baseline in 4:2:0 with 8 bits, at level 5.1 or lower and no higher than \
+            its picture size and frame rate need.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: h264_talkers,
@@ -252,10 +267,11 @@ pub static TESTS: [TestCase; 23] = [
     TestCase {
         id: "BV-13.1",
         requirement: "BV-13",
-        title: "Video reserves one 1500-octet AVTPDU",
+        title: "Video reservation within the limits",
         purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
-            MSRP, takes 1 s of it, and checks that its Talker Advertise reserves at most \
-            one AVTPDU of up to 1500 octets a Class B interval.",
+            MSRP, takes 1 s of it, and checks that its Talker Advertise reserves AVTPDUs of at \
+            most 1500 octets, and in a Class B interval at most 1 of them at 100 Mb/s, 4 at \
+            1 Gb/s and 8 from 2.5 Gb/s, or 1 at 720p or smaller at up to 30 frames a second.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
@@ -266,8 +282,8 @@ pub static TESTS: [TestCase; 23] = [
         id: "BV-14.1",
         requirement: "BV-14",
         title: "Video paced within its reservation",
-        purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
-            MSRP, takes 1 s of it, and checks that no 8 Class B intervals carry more \
+        purpose: "Joins the stream of each of the DUT's MJPEG and H.264 stream outputs as its \
+            listener, through MSRP, takes 1 s of it, and checks that no 8 Class B intervals carry more \
             AVTPDUs than its Talker Advertise reserves, give or take two, and that no frame \
             holds more than its reservation carries in a frame period.",
         observes: Observes::WireAndManagement,
@@ -281,8 +297,8 @@ pub static TESTS: [TestCase; 23] = [
         requirement: "BV-16",
         title: "PICS formats listed as outputs",
         purpose: "Checks that the DUT's video stream outputs list each format its PICS says it \
-            offers: MJPEG of type 0 or 1 at each picture size, H.264, and the restart types \
-            64 or 65.",
+            offers: MJPEG of type 0 or 1 at each picture size, H.264, the restart types 64 or \
+            65, and raw video at each of raw_sizes.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: video_talkers,
@@ -295,38 +311,13 @@ pub static TESTS: [TestCase; 23] = [
         title: "Video sent in a listed format",
         purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
             MSRP, takes 1 s of it, and checks that the MJPEG type and picture size it \
-            sends, or H.264, are among the formats the stream output lists.",
+            sends, or H.264, or the raw video format, are among the formats the stream output \
+            lists.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
         ports: 1,
         run: run_wire_format,
-    },
-    TestCase {
-        id: "BV-17.1",
-        requirement: "BV-17",
-        title: "VIDEO_CLUSTER reports the frame rate",
-        purpose: "Asks each VIDEO_CLUSTER for its current sampling rate with GET_SAMPLING_RATE \
-            and checks that one reports a frame rate, the one the PICS gives where it gives \
-            one. Content protection is not read.",
-        observes: Observes::WireAndManagement,
-        duration_seconds: 2,
-        applies: video_talkers,
-        ports: 1,
-        run: run_frame_rate,
-    },
-    TestCase {
-        id: "BV-17.2",
-        requirement: "BV-17",
-        title: "VIDEO_CLUSTER rate matches the stream",
-        purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
-            MSRP, takes 1 s of it, and checks that a VIDEO_CLUSTER reports the frame rate \
-            it sends, within 1 %.",
-        observes: Observes::WireAndManagement,
-        duration_seconds: 4,
-        applies: video_talkers,
-        ports: 1,
-        run: run_wire_rate,
     },
     TestCase {
         id: "BV-20.1",
@@ -345,7 +336,8 @@ pub static TESTS: [TestCase; 23] = [
         requirement: "BV-27",
         title: "Both MJPEG types at each size",
         purpose: "Checks that the DUT's video stream inputs list MJPEG of both type 0 and \
-            type 1 at each picture size they list, and each format its PICS says it accepts.",
+            type 1 at each picture size they list, and each format its PICS says it accepts, \
+            raw video at each of raw_sizes among them.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: video_listeners,
@@ -385,8 +377,8 @@ pub static TESTS: [TestCase; 23] = [
         title: "Under 1500 octets reserved at 720p",
         purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, \
             through MSRP, takes 1 s of it, and checks that a stream at 720p, by its MJPEG \
-            format or its H.264 sequence parameter set, reserves a MaxFrameSize under 1500 \
-            octets. The profile only recommends the smaller reservation, so the full 1500 \
+            headers or its H.264 sequence parameter set, reserves under 1500 octets a Class B \
+            interval. The profile only recommends the smaller reservation, so the full 1500 \
             octets gives WARN.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
@@ -434,6 +426,8 @@ pub fn describe_video(formats: &[StreamFormat]) -> String {
             )
         } else if media_video::is_h264(*format) {
             "H.264".to_owned()
+        } else if let Some(raw) = RawFormat::of(*format) {
+            raw.name()
         } else {
             continue;
         };
@@ -531,32 +525,6 @@ pub fn check_class_b_flags(model: &MediaModel, pics: &Pics) -> Finding {
     )
 }
 
-/// BV-02: every MJPEG format a talker lists is progressive.
-pub fn check_progressive(model: &MediaModel, pics: &Pics) -> Finding {
-    judge_video(
-        model,
-        pics,
-        Some(Role::Talker),
-        "every MJPEG format listed is progressive",
-        |side| {
-            let mut failures = Vec::new();
-            for stream in &side.streams {
-                for mjpeg in mjpeg_formats(&stream.formats) {
-                    if !mjpeg.progressive {
-                        failures.push(format!(
-                            "{} lists MJPEG type {} at {} as interlaced fields",
-                            stream.label(),
-                            mjpeg.kind,
-                            size_name((mjpeg.width, mjpeg.height))
-                        ));
-                    }
-                }
-            }
-            failures
-        },
-    )
-}
-
 /// BV-03: a talker lists MJPEG of type 0 or type 1.
 pub fn check_mjpeg_offered(model: &MediaModel, pics: &Pics) -> Finding {
     judge_video(
@@ -647,6 +615,19 @@ fn lacks_pics_formats(side: &Side, pics: &Pics, kinds: &[&[u8]]) -> Vec<String> 
             side.descriptor
         ));
     }
+    for size in &pics.video.raw_sizes {
+        let lists_raw = formats
+            .iter()
+            .filter_map(|format| RawFormat::of(*format))
+            .any(|raw| raw.size() == size.pixels());
+        if !lists_raw {
+            failures.push(format!(
+                "the PICS gives raw video at {}, but its {}s list none there",
+                size.name(),
+                side.descriptor
+            ));
+        }
+    }
     failures
 }
 
@@ -700,74 +681,9 @@ pub fn check_accepted_listed(model: &MediaModel, pics: &Pics) -> Finding {
     )
 }
 
-/// "30 fps" or "29.97 fps".
-fn rate_name(rate: SamplingRate) -> String {
-    let hertz = media::sampling_rate_hertz(rate);
-    if hertz.fract() == 0.0 {
-        format!("{hertz:.0} fps")
-    } else {
-        format!("{hertz:.2} fps")
-    }
-}
-
-/// BV-17: the frame rates the VIDEO_CLUSTERs report, as GET_SAMPLING_RATE
-/// answered.
-pub fn check_frame_rate(
-    rates: &Result<Vec<(u16, SamplingRate)>, AtdeccError>,
-    pics: &Pics,
-) -> Finding {
-    let rates = match rates {
-        Ok(rates) => rates,
-        Err(error @ AtdeccError::Refused { status, .. })
-            if *status == AemStatus::NOT_IMPLEMENTED.0
-                || *status == AemStatus::NO_SUCH_DESCRIPTOR.0 =>
-        {
-            return Finding::new(
-                Verdict::Fail,
-                format!("VIDEO_CLUSTER 0 reports no frame rate: {error}"),
-                Vec::new(),
-            );
-        }
-        Err(error) => {
-            return Finding::inconclusive(format!(
-                "the frame rate of the DUT's VIDEO_CLUSTERs cannot be read: {error}"
-            ));
-        }
-    };
-    let notes: Vec<String> = rates
-        .iter()
-        .map(|(index, rate)| format!("VIDEO_CLUSTER {index} reports {}", rate_name(*rate)))
-        .collect();
-    let mut failures = Vec::new();
-    if rates.is_empty() {
-        failures.push("the DUT has no VIDEO_CLUSTER that reports a frame rate".to_owned());
-    }
-    for (index, rate) in rates {
-        if rate.base_frequency() == 0 {
-            failures.push(format!("VIDEO_CLUSTER {index} reports a frame rate of 0"));
-        }
-    }
-    let wanted = pics.video.frame_rate;
-    if wanted > 0
-        && !rates.is_empty()
-        && !rates
-            .iter()
-            .any(|(_, rate)| media::sampling_rate_hertz(*rate).round() as u32 == wanted)
-    {
-        failures.push(format!(
-            "the PICS gives {wanted} fps, but no VIDEO_CLUSTER reports it"
-        ));
-    }
-    let passed = match rates.first() {
-        Some((index, rate)) => format!("VIDEO_CLUSTER {index} reports {}", rate_name(*rate)),
-        None => String::new(),
-    };
-    Finding::judged(failures, passed, notes)
-}
-
 /// The checks on a captured stream need some of it: INCONCLUSIVE where
 /// the tester received none, or none in `codec`.
-fn received(report: &VideoReport, codec: Option<CodecName>) -> Option<Finding> {
+pub(crate) fn received(report: &VideoReport, codec: Option<CodecName>) -> Option<Finding> {
     if report.units == 0 {
         return Some(Finding::inconclusive(
             "the tester received no CVF AVTPDU of the DUT's stream",
@@ -790,7 +706,7 @@ fn codec_name(codec: CodecName) -> &'static str {
 }
 
 /// What the tester received, for the evidence.
-fn received_note(report: &VideoReport) -> String {
+pub(crate) fn received_note(report: &VideoReport) -> String {
     let codecs: Vec<&str> = report
         .codecs
         .iter()
@@ -813,35 +729,20 @@ fn problem_notes(problems: &[Problem]) -> Vec<String> {
         .collect()
 }
 
-/// BV-02 on the wire: progressive frames, at most 30 a second.
+/// BV-02 on the wire: progressive frames.
 pub fn check_wire_scan(report: &VideoReport) -> Finding {
     if let Some(finding) = received(report, None) {
         return finding;
     }
-    let Some(period) = report.frame_period() else {
-        return Finding::inconclusive("the stream's frames carry no times to give its frame rate");
-    };
     let mut failures = problem_notes(&report.interlaced);
     for sps in &report.sps {
         if !sps.frame_mbs_only {
             failures.push("a sequence parameter set codes fields, not whole frames".to_owned());
         }
     }
-    // A frame period a hundredth short of 1/30 s is still 30 frames a
-    // second, as 29.97 is.
-    if period < FASTEST_PERIOD - FASTEST_PERIOD / 100 {
-        failures.push(format!(
-            "frames {:.1} ms apart, {:.1} a second",
-            tslan_cert_engine::milliseconds(period),
-            SECOND as f64 / period as f64
-        ));
-    }
     Finding::judged(
         failures,
-        format!(
-            "progressive frames {:.1} ms apart",
-            tslan_cert_engine::milliseconds(period)
-        ),
+        "the stream's frames are progressive",
         vec![received_note(report)],
     )
 }
@@ -858,9 +759,21 @@ pub fn check_tables(report: &VideoReport) -> Finding {
     )
 }
 
-/// BV-07: Constrained Baseline, level 4.0 or lower, 4:2:0 in 8 bits, at
-/// 720p or 1080p.
-pub fn check_sps(report: &VideoReport) -> Finding {
+/// The nominal frame rate of frames `period` apart, or the rate itself,
+/// rounded up, where it is near none that IEEE 1722 names.
+fn nominal_rate(period: Nanos) -> u32 {
+    let measured = SECOND as f64 / period.max(1) as f64;
+    FRAME_RATES
+        .iter()
+        .map(|(_, rate)| *rate)
+        .find(|rate| (measured - f64::from(*rate)).abs() <= f64::from(*rate) / 50.0)
+        .unwrap_or_else(|| measured.ceil() as u32)
+}
+
+/// BV-07: Constrained Baseline in 4:2:0 with 8 bits, at no higher a level
+/// than its pictures need. `cluster_rate` is the frame rate the stream's
+/// VIDEO_CLUSTER gives, which it may send fewer frames than.
+pub fn check_sps(report: &VideoReport, cluster_rate: Option<u32>) -> Finding {
     if let Some(finding) = received(report, Some(CodecName::H264)) {
         return finding;
     }
@@ -873,6 +786,7 @@ pub fn check_sps(report: &VideoReport) -> Finding {
     }
     let mut failures = Vec::new();
     let mut notes = vec![received_note(report)];
+    let rate = report.frame_period().map(nominal_rate).max(cluster_rate);
     for sps in &report.sps {
         let (width, height) = sps.size();
         notes.push(format!(
@@ -886,8 +800,21 @@ pub fn check_sps(report: &VideoReport) -> Finding {
                 sps.profile_idc, sps.constraints
             ));
         }
-        if !sps.level_at_most_4() {
-            failures.push(format!("level_idc {}, over level 4.0", sps.level_idc));
+        if sps.level_idc > HIGHEST_LEVEL {
+            failures.push(format!(
+                "level {}, over level {}",
+                level_name(sps.level_idc),
+                level_name(HIGHEST_LEVEL)
+            ));
+        } else if let Some(rate) = rate
+            && let Some(needed) = lowest_level((width, height), rate)
+            && sps.level_idc > needed
+        {
+            failures.push(format!(
+                "level {} for {width} × {height} at {rate} fps, which level {} carries",
+                level_name(sps.level_idc),
+                level_name(needed)
+            ));
         }
         if !sps.is_420_8_bit() {
             failures.push(format!(
@@ -895,14 +822,10 @@ pub fn check_sps(report: &VideoReport) -> Finding {
                 sps.chroma_format_idc, sps.bit_depth_luma, sps.bit_depth_chroma
             ));
         }
-        let size = (width as u16, height as u16);
-        if size != SIZE_720P && size != SIZE_1080P {
-            failures.push(format!("pictures of {width} × {height}, not 720p or 1080p"));
-        }
     }
     Finding::judged(
         failures,
-        "Constrained Baseline at level 4.0 or lower, 4:2:0 in 8 bits, at 720p or 1080p",
+        "Constrained Baseline in 4:2:0 with 8 bits, at no higher a level than its pictures need",
         notes,
     )
 }
@@ -1083,11 +1006,22 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// The largest a video stream may reserve (BV-13).
-    pub const LARGEST: Self = Self {
-        max_frame_size: MOST_AVTPDU,
-        max_interval_frames: 1,
-    };
+    /// The largest a compressed stream may make on a link of `row`
+    /// (BV-13).
+    pub fn largest(row: LinkRow) -> Self {
+        Self {
+            max_frame_size: MOST_AVTPDU,
+            max_interval_frames: usize::from(row.most_interval_frames()),
+        }
+    }
+
+    /// The one a Talker Advertise makes.
+    pub fn of(declaration: &TalkerDeclaration) -> Self {
+        Self {
+            max_frame_size: usize::from(declaration.max_frame_size),
+            max_interval_frames: usize::from(declaration.max_interval_frames),
+        }
+    }
 }
 
 /// BV-14: no more AVTPDUs a Class B interval than the reservation allows,
@@ -1161,38 +1095,6 @@ pub fn check_pacing(report: &VideoReport, reservation: Reservation, precise: boo
     )
 }
 
-/// How far a presentation time may stray from the rule before BV-15
-/// fails: the tester's and the DUT's gPTP clocks, and arrival times.
-pub const PRESENTATION_TOLERANCE: Nanos = 2 * MILLISECOND;
-
-/// BV-15: each frame due a frame period and the max transit time after
-/// its encoder has it. `offset` turns the tester's times into gPTP time.
-pub fn check_presentation(report: &VideoReport, transit: Nanos, offset: Nanos) -> Finding {
-    if let Some(finding) = received(report, None) {
-        return finding;
-    }
-    let Some(period) = report.frame_period() else {
-        return Finding::inconclusive("the stream's frames carry no presentation times");
-    };
-    let problems = media_video::presentation_problems(
-        &report.frames,
-        period,
-        transit,
-        PRESENTATION_TOLERANCE,
-        offset,
-    );
-    let note = format!(
-        "frame period {:.1} ms, max transit time {:.1} ms",
-        tslan_cert_engine::milliseconds(period),
-        tslan_cert_engine::milliseconds(transit)
-    );
-    Finding::judged(
-        problems.into_iter().map(|problem| problem.note).collect(),
-        "every frame is due a frame period and the max transit time after it is ready",
-        vec![received_note(report), note],
-    )
-}
-
 /// BV-16 on the wire: the stream's format is among those its
 /// STREAM_OUTPUT lists.
 pub fn check_wire_format(report: &VideoReport, listed: &[StreamFormat]) -> Finding {
@@ -1224,60 +1126,55 @@ pub fn check_wire_format(report: &VideoReport, listed: &[StreamFormat]) -> Findi
     )
 }
 
-/// BV-17 on the wire: a VIDEO_CLUSTER reports the stream's frame rate.
-pub fn check_wire_rate(report: &VideoReport, rates: &[(u16, SamplingRate)]) -> Finding {
-    if let Some(finding) = received(report, None) {
-        return finding;
-    }
-    let Some(period) = report.frame_period() else {
-        return Finding::inconclusive("the stream's frames carry no times to give its frame rate");
-    };
-    let sent = SECOND as f64 / period as f64;
-    let matches = rates.iter().any(|(_, rate)| {
-        let reported = media::sampling_rate_hertz(*rate);
-        (reported - sent).abs() <= sent / 100.0
+/// The largest picture a compressed stream carries: what its MJPEG
+/// headers or its H.264 sequence parameter sets give.
+fn picture_size(report: &VideoReport) -> Option<(u16, u16)> {
+    let in_h264 = report.sps.iter().filter_map(|sps| {
+        let (width, height) = sps.size();
+        Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
     });
-    let reported: Vec<String> = rates
+    report
+        .mjpeg_sizes
         .iter()
-        .map(|(index, rate)| format!("VIDEO_CLUSTER {index} reports {}", rate_name(*rate)))
-        .collect();
-    let failures = if matches {
-        Vec::new()
-    } else {
-        vec![format!(
-            "the stream sends {sent:.2} frames a second, which no VIDEO_CLUSTER reports"
-        )]
-    };
-    let mut notes = vec![received_note(report)];
-    notes.extend(reported);
-    Finding::judged(
-        failures,
-        format!("a VIDEO_CLUSTER reports the {sent:.2} frames a second the stream sends"),
-        notes,
-    )
+        .copied()
+        .chain(in_h264)
+        .max_by_key(|size| pixels(*size))
 }
 
-/// BV-13: a video stream reserves at most one AVTPDU of up to 1500
-/// octets a Class B interval.
-pub fn check_reservation(declaration: &TalkerDeclaration) -> Finding {
+/// BV-13: a compressed stream reserves AVTPDUs of at most 1500 octets,
+/// and no more of them a Class B interval than the profile allows on a
+/// link of `row` for its picture size and frame rate.
+pub fn check_reservation(
+    report: &VideoReport,
+    declaration: &TalkerDeclaration,
+    row: LinkRow,
+) -> Finding {
+    let picture = picture_size(report).zip(report.frame_period().map(nominal_rate));
+    let mut largest = Reservation::largest(row);
+    let mut pictures = format!("on a {} link", row.name());
+    if let Some((size, rate)) = picture {
+        largest.max_interval_frames = usize::from(row.interval_frames_for(size, rate));
+        pictures = format!("for {} at {rate} fps {pictures}", size_name(size));
+    }
+    let made = Reservation::of(declaration);
     let mut failures = Vec::new();
-    if usize::from(declaration.max_frame_size) > MOST_AVTPDU {
+    if made.max_frame_size > largest.max_frame_size {
         failures.push(format!(
             "a MaxFrameSize of {} octets, over {MOST_AVTPDU}",
-            declaration.max_frame_size
+            made.max_frame_size
         ));
     }
-    if declaration.max_interval_frames > 1 {
+    if made.max_interval_frames > largest.max_interval_frames {
         failures.push(format!(
-            "a MaxIntervalFrames of {}, over 1",
-            declaration.max_interval_frames
+            "a MaxIntervalFrames of {}, over {} {pictures}",
+            made.max_interval_frames, largest.max_interval_frames
         ));
     }
     Finding::judged(
         failures,
         format!(
-            "it reserves {} AVTPDU of up to {} octets a Class B interval",
-            declaration.max_interval_frames, declaration.max_frame_size
+            "it reserves {} AVTPDU of up to {} octets a Class B interval, of at most {} {pictures}",
+            made.max_interval_frames, made.max_frame_size, largest.max_interval_frames
         ),
         vec![format!(
             "the Talker Advertise of stream {:#018x}: MaxFrameSize {}, MaxIntervalFrames {}",
@@ -1338,26 +1235,15 @@ pub fn check_square_pixels(report: &VideoReport) -> Finding {
     )
 }
 
-/// BV-30: a stream at 720p reserves AVTPDUs under 1500 octets, WARN where
-/// it reserves the full 1500. NOT APPLICABLE to a stream at another size,
+/// BV-30: a stream at 720p reserves under 1500 octets a Class B interval,
+/// WARN where it reserves the full 1500. NOT APPLICABLE to a stream at another size,
 /// which [`combine`] passes over.
-pub fn check_720p_reservation(
-    report: &VideoReport,
-    current_format: StreamFormat,
-    declaration: &TalkerDeclaration,
-) -> Finding {
-    let size = if let Some(mjpeg) = mjpeg_format(current_format) {
-        (u32::from(mjpeg.width), u32::from(mjpeg.height))
-    } else {
-        if let Some(finding) = received(report, Some(CodecName::H264)) {
-            return finding;
-        }
-        let Some(sps) = report.sps.first() else {
-            return Finding::inconclusive(
-                "no sequence parameter set the tester could read, to give the picture size",
-            );
-        };
-        sps.size()
+pub fn check_720p_reservation(report: &VideoReport, declaration: &TalkerDeclaration) -> Finding {
+    if let Some(finding) = received(report, None) {
+        return finding;
+    }
+    let Some(size) = picture_size(report) else {
+        return Finding::inconclusive("the tester could not read the picture size");
     };
     let note = format!(
         "pictures of {} × {}; the Talker Advertise of stream {:#018x}: MaxFrameSize {}, \
@@ -1368,28 +1254,27 @@ pub fn check_720p_reservation(
         declaration.max_frame_size,
         declaration.max_interval_frames
     );
-    if size != (u32::from(SIZE_720P.0), u32::from(SIZE_720P.1)) {
+    if size != SIZE_720P {
         return Finding::new(
             Verdict::NotApplicable,
             format!("sends {} × {}, not 720p", size.0, size.1),
             vec![note],
         );
     }
-    let failures: Vec<String> = (usize::from(declaration.max_frame_size) >= MOST_AVTPDU)
+    let made = Reservation::of(declaration);
+    let reserved = made.max_frame_size * made.max_interval_frames;
+    let failures: Vec<String> = (reserved >= MOST_AVTPDU)
         .then(|| {
             format!(
-                "it reserves AVTPDUs of {} octets at 720p, not less than {MOST_AVTPDU}",
-                declaration.max_frame_size
+                "it reserves {reserved} octets a Class B interval at 720p, not less than \
+                 {MOST_AVTPDU}"
             )
         })
         .into_iter()
         .collect();
     Finding::judged(
         failures,
-        format!(
-            "it reserves AVTPDUs of {} octets at 720p",
-            declaration.max_frame_size
-        ),
+        format!("it reserves {reserved} octets a Class B interval at 720p"),
         vec![note],
     )
     .recommended()
@@ -1398,14 +1283,14 @@ pub fn check_720p_reservation(
 /// The stream outputs a wire test takes, by the codec of their current
 /// format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outputs {
+pub(crate) enum Outputs {
     Video,
     Mjpeg,
     H264,
 }
 
 impl Outputs {
-    fn takes(self, stream: &MediaStream) -> bool {
+    pub(crate) fn takes(self, stream: &MediaStream) -> bool {
         let format = stream.current_format;
         match self {
             Self::Video => mjpeg_format(format).is_some() || media_video::is_h264(format),
@@ -1424,15 +1309,18 @@ impl Outputs {
 }
 
 /// What a wire check is given of one stream: what the tester read in it,
-/// the capture, with the output and its Talker Advertise, the frame rates
-/// the VIDEO_CLUSTERs report, where the test reads them, and whether the
-/// arrival times are precise enough to judge bursts.
+/// the capture, with the output and its Talker Advertise, the frame rate
+/// its VIDEO_CLUSTER gives, and whether the arrival times are precise
+/// enough to judge bursts.
 struct Taken<'a> {
     report: &'a VideoReport,
     capture: &'a Capture,
-    rates: &'a [(u16, SamplingRate)],
+    cluster_rate: Option<u32>,
     precise: bool,
 }
+
+/// How a wire test checks the raw stream outputs, if it does.
+type RawWireCheck<'a> = Option<&'a dyn Fn(&RawTaken) -> Finding>;
 
 /// One finding from the findings on several stream outputs, each named by
 /// its output: FAIL if any failed, else INCONCLUSIVE if any was, else
@@ -1475,48 +1363,33 @@ pub(crate) fn combine(findings: Vec<(String, Finding)>) -> Finding {
 }
 
 /// Takes `duration` of the stream of each of the DUT's stream outputs
-/// that `outputs` names, one after another, and checks each with `check`.
+/// that `outputs` names, one after another, and checks each with `check`;
+/// with `raw_check`, those in raw video too.
 fn run_wire(
     harness: &mut dyn Harness,
     outputs: Outputs,
     duration: Nanos,
-    with_rates: bool,
+    raw_check: RawWireCheck,
     check: &dyn Fn(&Taken) -> Finding,
 ) -> Result<Outcome, HarnessError> {
-    let (mut atdecc, model, mut evidence) = match read_streams(harness) {
+    let (mut atdecc, model, mut evidence) = match read_video(harness) {
         Ok(read) => read,
         Err(outcome) => return Ok(outcome),
     };
-    let chosen: Vec<MediaStream> = model
-        .outputs
-        .iter()
-        .filter(|stream| outputs.takes(stream))
-        .cloned()
-        .collect();
-    if chosen.is_empty() {
-        return Ok(Outcome::inconclusive(
-            format!(
-                "the DUT has no stream output whose current format is {}",
-                outputs.name()
-            ),
-            evidence,
-        ));
-    }
-    let rates = if with_rates {
-        match media::video_cluster_rates(&mut atdecc, harness, 0) {
-            Ok(rates) => rates,
-            Err(error) => {
-                return Ok(Outcome::inconclusive(
-                    format!("the frame rates of the DUT's VIDEO_CLUSTERs cannot be read: {error}"),
-                    evidence,
-                ));
+    let mut findings = Vec::new();
+    for output in &model.streams.outputs {
+        if let Some(raw_check) = raw_check
+            && let Some(format) = RawFormat::of(output.current_format)
+        {
+            let lead = Lead::Neighbor;
+            match take_raw(&mut atdecc, harness, output, format, lead, &mut evidence)? {
+                Ok(taken) => findings.push((output.label(), raw_check(&taken))),
+                Err(outcome) => return Ok(outcome),
             }
         }
-    } else {
-        Vec::new()
-    };
-    let mut findings = Vec::new();
-    for output in &chosen {
+        if !outputs.takes(output) {
+            continue;
+        }
         let capture = match capture_output(&mut atdecc, harness, output, duration, &mut evidence)? {
             Ok(capture) => capture,
             Err(outcome) => return Ok(outcome),
@@ -1525,108 +1398,122 @@ fn run_wire(
         let finding = check(&Taken {
             report: &report,
             capture: &capture,
-            rates: &rates,
+            cluster_rate: model
+                .cluster(output)
+                .and_then(|cluster| frames_per_second(cluster.current_sampling_rate))
+                .map(|rate| rate.round() as u32),
             precise: harness.precise_time_stamps(),
         });
         findings.push((output.label(), finding));
+    }
+    if findings.is_empty() {
+        return Ok(Outcome::inconclusive(
+            format!(
+                "the DUT has no stream output whose current format is {}",
+                outputs.name()
+            ),
+            evidence,
+        ));
     }
     Ok(combine(findings).outcome(harness.now(), evidence))
 }
 
 fn run_wire_scan(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        check_wire_scan(taken.report)
-    })
+    run_wire(
+        harness,
+        Outputs::Video,
+        CAPTURE,
+        Some(&raw_video::check_raw_scan),
+        &|taken| check_wire_scan(taken.report),
+    )
 }
 
 fn run_tables(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Mjpeg, CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::Mjpeg, CAPTURE, None, &|taken| {
         check_tables(taken.report)
     })
 }
 
 fn run_sps(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
-        check_sps(taken.report)
+    run_wire(harness, Outputs::H264, CAPTURE, None, &|taken| {
+        check_sps(taken.report, taken.cluster_rate)
     })
 }
 
 fn run_idr(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::H264, IDR_CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::H264, IDR_CAPTURE, None, &|taken| {
         check_idr(taken.report)
     })
 }
 
 fn run_colour(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::H264, CAPTURE, None, &|taken| {
         check_colour(taken.report)
     })
 }
 
 fn run_avtpdu_size(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        check_avtpdu_size(taken.report)
-    })
+    run_wire(
+        harness,
+        Outputs::Video,
+        CAPTURE,
+        Some(&raw_video::check_raw_avtpdu_size),
+        &|taken| check_avtpdu_size(taken.report),
+    )
 }
 
 fn run_mjpeg_packets(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Mjpeg, CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::Mjpeg, CAPTURE, None, &|taken| {
         check_mjpeg_packets(taken.report)
     })
 }
 
 fn run_h264_packets(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::H264, CAPTURE, None, &|taken| {
         check_h264_packets(taken.report)
     })
 }
 
-fn run_reservation(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        check_reservation(&taken.capture.declaration)
+fn run_reservation(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let row = match link_row(harness, pics) {
+        Ok((_, row)) => row,
+        Err(outcome) => return Ok(outcome),
+    };
+    run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
+        check_reservation(taken.report, &taken.capture.declaration, row)
     })
 }
 
 fn run_pacing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        let declaration = &taken.capture.declaration;
+    run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
         check_pacing(
             taken.report,
-            Reservation {
-                max_frame_size: usize::from(declaration.max_frame_size),
-                max_interval_frames: usize::from(declaration.max_interval_frames),
-            },
+            Reservation::of(&taken.capture.declaration),
             taken.precise,
         )
     })
 }
 
 fn run_square_pixels(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::H264, CAPTURE, false, &|taken| {
+    run_wire(harness, Outputs::H264, CAPTURE, None, &|taken| {
         check_square_pixels(taken.report)
     })
 }
 
 fn run_720p_reservation(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        check_720p_reservation(
-            taken.report,
-            taken.capture.output.current_format,
-            &taken.capture.declaration,
-        )
+    run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
+        check_720p_reservation(taken.report, &taken.capture.declaration)
     })
 }
 
 fn run_wire_format(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, false, &|taken| {
-        check_wire_format(taken.report, &taken.capture.output.formats)
-    })
-}
-
-fn run_wire_rate(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_wire(harness, Outputs::Video, CAPTURE, true, &|taken| {
-        check_wire_rate(taken.report, taken.rates)
-    })
+    run_wire(
+        harness,
+        Outputs::Video,
+        CAPTURE,
+        Some(&raw_video::check_raw_format),
+        &|taken| check_wire_format(taken.report, &taken.capture.output.formats),
+    )
 }
 
 /// Runs a check over the DUT's streams.
@@ -1650,10 +1537,6 @@ fn run_h264_offered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, H
     run_check(harness, pics, check_h264_offered)
 }
 
-fn run_progressive(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_check(harness, pics, check_progressive)
-}
-
 fn run_mjpeg_offered(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_check(harness, pics, check_mjpeg_offered)
 }
@@ -1672,15 +1555,6 @@ fn run_720p_accepted(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, 
 
 fn run_accepted_listed(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_check(harness, pics, check_accepted_listed)
-}
-
-fn run_frame_rate(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    let (mut atdecc, _, evidence) = match read_streams(harness) {
-        Ok(read) => read,
-        Err(outcome) => return Ok(outcome),
-    };
-    let rates = media::video_cluster_rates(&mut atdecc, harness, 0);
-    Ok(check_frame_rate(&rates, pics).outcome(harness.now(), evidence))
 }
 
 #[cfg(test)]
@@ -1746,9 +1620,8 @@ mod tests {
         }
     }
 
-    const CHECKS: [(&str, Check); 8] = [
+    const CHECKS: [(&str, Check); 7] = [
         ("BV-01", check_class_b_flags),
-        ("BV-02", check_progressive),
         ("BV-03", check_mjpeg_offered),
         ("BV-06", check_720p_offered),
         ("BV-16", check_offered_listed),
@@ -1787,10 +1660,6 @@ mod tests {
     fn each_broken_device_fails_its_own_check_only() {
         let mut class_a = model(good(), good());
         class_a.inputs[0].flags = StreamFlags::CLASS_A;
-        let mut interlaced = good();
-        let mut octets = interlaced[0].0.to_be_bytes();
-        octets[3] &= !0x80;
-        interlaced.push(StreamFormat(u64::from_be_bytes(octets)));
         let restart_only: Vec<StreamFormat> = good()
             .into_iter()
             .map(|format| match mjpeg_format(format) {
@@ -1806,7 +1675,6 @@ mod tests {
         without_h264.video.h264 = false;
         let cases = [
             ("BV-01", class_a, pics()),
-            ("BV-02", model(interlaced, good()), pics()),
             ("BV-03", model(restart_only, good()), pics()),
             (
                 "BV-06",
@@ -1853,42 +1721,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_frame_rate_is_read_from_the_video_clusters() {
-        let thirty = SamplingRate(30);
-        let finding = check_frame_rate(&Ok(vec![(0, thirty)]), &pics());
-        assert_eq!(finding.verdict, Verdict::Pass, "{finding:?}");
-        assert_eq!(finding.summary, "VIDEO_CLUSTER 0 reports 30 fps");
-        let mut sixty = pics();
-        sixty.video.frame_rate = 60;
-        assert_eq!(
-            check_frame_rate(&Ok(vec![(0, thirty)]), &sixty).verdict,
-            Verdict::Fail
-        );
-        assert_eq!(
-            check_frame_rate(&Ok(Vec::new()), &pics()).verdict,
-            Verdict::Fail
-        );
-        let refused = Err(AtdeccError::Refused {
-            command: "GET_SAMPLING_RATE",
-            status: AemStatus::NOT_IMPLEMENTED.0,
-        });
-        assert_eq!(check_frame_rate(&refused, &pics()).verdict, Verdict::Fail);
-        assert_eq!(
-            check_frame_rate(&Err(AtdeccError::NoResponse("GET_SAMPLING_RATE")), &pics()).verdict,
-            Verdict::Inconclusive
-        );
-        // 29.97 with a pull of 1.
-        let pulled = SamplingRate((1 << 29) | 30);
-        assert_eq!(rate_name(pulled), "29.97 fps");
-    }
-
     use tslan_cert_engine::media_video::{
-        CLASS_B_TRANSIT, H264Packing, JpegPacking, SpsShape, VideoContent, VideoPlan, check_video,
-        video_stream,
+        H264Packing, JpegPacking, SpsShape, VideoContent, VideoPlan, check_video, video_stream,
     };
 
     const STREAM: u64 = 0x0200_5e10_0001_0002;
+
+    /// The largest reservation at 100 Mb/s.
+    fn narrow() -> Reservation {
+        Reservation::largest(LinkRow::Mbps100)
+    }
 
     /// AVTPDUs with the times they arrived.
     type Captured = Vec<(Nanos, Vec<u8>)>;
@@ -1914,26 +1756,19 @@ mod tests {
     }
 
     /// The wire checks that do not pass on `stream`, by requirement.
-    fn wire_failures(
-        stream: &[(Nanos, Vec<u8>)],
-        listed: &[StreamFormat],
-        rate: u32,
-    ) -> Vec<&'static str> {
+    fn wire_failures(stream: &[(Nanos, Vec<u8>)], listed: &[StreamFormat]) -> Vec<&'static str> {
         let report = report_of(stream);
-        let rates = [(0, SamplingRate(rate))];
         let mut checks = vec![
             ("BV-02", check_wire_scan(&report)),
             ("BV-10", check_avtpdu_size(&report)),
-            ("BV-14", check_pacing(&report, Reservation::LARGEST, true)),
-            ("BV-15", check_presentation(&report, CLASS_B_TRANSIT, 0)),
+            ("BV-14", check_pacing(&report, narrow(), true)),
             ("BV-16", check_wire_format(&report, listed)),
-            ("BV-17", check_wire_rate(&report, &rates)),
         ];
         if report.codecs.contains(&CodecName::Mjpeg) {
             checks.push(("BV-04", check_tables(&report)));
             checks.push(("BV-11", check_mjpeg_packets(&report)));
         } else {
-            checks.push(("BV-07", check_sps(&report)));
+            checks.push(("BV-07", check_sps(&report, Some(30))));
             checks.push(("BV-08", check_idr(&report)));
             checks.push(("BV-09", check_colour(&report)));
             checks.push(("BV-12", check_h264_packets(&report)));
@@ -1980,7 +1815,7 @@ mod tests {
         ] {
             let stream = video_stream(&plan);
             assert_eq!(
-                wire_failures(&stream, &listed(), 30),
+                wire_failures(&stream, &listed()),
                 Vec::<&str>::new(),
                 "{plan:?}"
             );
@@ -2028,7 +1863,7 @@ mod tests {
             sample_aspect: Some((4, 3)),
             ..SpsShape::new()
         };
-        let cases: Vec<(&str, Captured, Vec<StreamFormat>, u32)> = vec![
+        let cases: Vec<(&str, Captured, Vec<StreamFormat>)> = vec![
             (
                 "BV-02",
                 video_stream(&VideoPlan {
@@ -2036,44 +1871,37 @@ mod tests {
                     ..VideoPlan::mjpeg(STREAM)
                 }),
                 listed(),
-                30,
             ),
             (
                 "BV-04",
                 video_stream(&mjpeg(|packing| packing.q = 50)),
                 listed(),
-                30,
             ),
             (
                 "BV-07",
                 video_stream(&h264(high, H264Packing::SingleAndFuA, 30)),
                 listed(),
-                30,
             ),
             (
                 "BV-08",
                 video_stream(&h264(SpsShape::new(), H264Packing::SingleAndFuA, 60)),
                 listed(),
-                30,
             ),
             (
                 "BV-09",
                 video_stream(&h264(full_range, H264Packing::SingleAndFuA, 30)),
                 listed(),
-                30,
             ),
             (
                 "BV-10",
                 video_stream(&mjpeg(|packing| packing.room = 1600)),
                 listed(),
-                30,
             ),
-            ("BV-11", tv_everywhere, listed(), 30),
+            ("BV-11", tv_everywhere, listed()),
             (
                 "BV-12",
                 video_stream(&h264(SpsShape::new(), H264Packing::StapB, 30)),
                 listed(),
-                30,
             ),
             (
                 "BV-14",
@@ -2082,70 +1910,88 @@ mod tests {
                     ..VideoPlan::mjpeg(STREAM)
                 }),
                 listed(),
-                30,
-            ),
-            (
-                "BV-15",
-                video_stream(&VideoPlan {
-                    transit: 10 * MILLISECOND,
-                    ..VideoPlan::mjpeg(STREAM)
-                }),
-                listed(),
-                30,
             ),
             (
                 "BV-16",
                 video_stream(&mjpeg(|packing| packing.size = SIZE_1080P)),
                 only_720p,
-                30,
-            ),
-            (
-                "BV-17",
-                video_stream(&VideoPlan::mjpeg(STREAM)),
-                listed(),
-                25,
             ),
             (
                 "BV-29",
                 video_stream(&h264(anamorphic, H264Packing::SingleAndFuA, 30)),
                 listed(),
-                30,
             ),
         ];
-        for (requirement, stream, listed, rate) in cases {
+        for (requirement, stream, listed) in cases {
             assert_eq!(
-                wire_failures(&stream, &listed, rate),
+                wire_failures(&stream, &listed),
                 vec![requirement],
                 "{requirement}"
             );
         }
     }
 
-    #[test]
-    fn a_full_reservation_at_720p_warns() {
-        let declaration = |max_frame_size| TalkerDeclaration {
+    fn reserving(max_frame_size: u16, max_interval_frames: u16) -> TalkerDeclaration {
+        TalkerDeclaration {
             stream_id: STREAM,
             destination: ::atdecc::MacAddress([0x91, 0xe0, 0xf0, 0, 0, 1]),
             vlan_id: 2,
             max_frame_size,
-            max_interval_frames: 1,
+            max_interval_frames,
             priority: 2,
             rank: true,
             accumulated_latency: 50_000,
             failure: None,
             event: avb_mrp::Event::New,
+        }
+    }
+
+    #[test]
+    fn the_reservation_follows_the_link_and_the_pictures() {
+        let verdict = |size, declaration: &TalkerDeclaration, row| {
+            let report = report_of(&video_stream(&mjpeg(|packing| packing.size = size)));
+            check_reservation(&report, declaration, row).verdict
         };
-        let mjpeg = report_of(&video_stream(&VideoPlan::mjpeg(STREAM)));
-        let at_720p = mjpeg_stream_format(1, SIZE_720P);
-        let verdict = |report: &VideoReport, format, size| {
-            check_720p_reservation(report, format, &declaration(size)).verdict
+        let four = reserving(1500, 4);
+        assert_eq!(verdict(SIZE_1080P, &four, LinkRow::Gbps1), Verdict::Pass);
+        assert_eq!(verdict(SIZE_1080P, &four, LinkRow::Mbps100), Verdict::Fail);
+        assert_eq!(verdict(SIZE_720P, &four, LinkRow::Gbps1), Verdict::Fail);
+        let eight = reserving(1500, 8);
+        assert_eq!(verdict(SIZE_1080P, &eight, LinkRow::Gbps1), Verdict::Fail);
+        assert_eq!(verdict(SIZE_1080P, &eight, LinkRow::Gbps2_5), Verdict::Pass);
+        let long = reserving(1501, 1);
+        assert_eq!(verdict(SIZE_1080P, &long, LinkRow::Gbps2_5), Verdict::Fail);
+    }
+
+    #[test]
+    fn the_h264_level_follows_the_picture_and_its_rate() {
+        let sent = |level_idc| {
+            let shape = SpsShape {
+                level_idc,
+                ..SpsShape::new()
+            };
+            report_of(&video_stream(&h264(shape, H264Packing::SingleAndFuA, 30)))
         };
-        assert_eq!(verdict(&mjpeg, at_720p, 1000), Verdict::Pass);
-        assert_eq!(verdict(&mjpeg, at_720p, 1500), Verdict::Warn);
-        let at_1080p = mjpeg_stream_format(1, SIZE_1080P);
-        assert_eq!(verdict(&mjpeg, at_1080p, 1500), Verdict::NotApplicable);
+        let needed = SpsShape::new().level_idc;
+        assert_eq!(check_sps(&sent(needed), None).verdict, Verdict::Pass);
+        assert_eq!(check_sps(&sent(51), None).verdict, Verdict::Fail);
+        assert_eq!(check_sps(&sent(51), Some(30)).verdict, Verdict::Fail);
+        assert_eq!(check_sps(&sent(52), None).verdict, Verdict::Fail);
+        assert_eq!(nominal_rate(33_366_667), 30);
+        assert_eq!(nominal_rate(16_666_667), 60);
+    }
+
+    #[test]
+    fn a_full_reservation_at_720p_warns() {
+        let declaration = |max_frame_size| reserving(max_frame_size, 1);
+        let sent = |size| report_of(&video_stream(&mjpeg(|packing| packing.size = size)));
+        let verdict =
+            |report: &VideoReport, size| check_720p_reservation(report, &declaration(size)).verdict;
+        assert_eq!(verdict(&sent(SIZE_720P), 1000), Verdict::Pass);
+        assert_eq!(verdict(&sent(SIZE_720P), 1500), Verdict::Warn);
+        assert_eq!(verdict(&sent(SIZE_1080P), 1500), Verdict::NotApplicable);
         let h264 = report_of(&video_stream(&VideoPlan::h264(STREAM)));
-        assert_eq!(verdict(&h264, h264_stream_format(), 1500), Verdict::Warn);
+        assert_eq!(verdict(&h264, 1500), Verdict::Warn);
         let finding = |verdict| Finding::new(verdict, "", Vec::new());
         let combined = |verdicts: &[Verdict]| {
             combine(
@@ -2174,12 +2020,9 @@ mod tests {
             spacing: 12_000,
             ..VideoPlan::mjpeg(STREAM)
         }));
+        assert_eq!(check_pacing(&bursty, narrow(), true).verdict, Verdict::Fail);
         assert_eq!(
-            check_pacing(&bursty, Reservation::LARGEST, true).verdict,
-            Verdict::Fail
-        );
-        assert_eq!(
-            check_pacing(&bursty, Reservation::LARGEST, false).verdict,
+            check_pacing(&bursty, narrow(), false).verdict,
             Verdict::Inconclusive
         );
         // A frame too large for the reservation fails on any time stamps.

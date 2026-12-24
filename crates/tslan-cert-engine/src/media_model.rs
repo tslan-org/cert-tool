@@ -15,6 +15,7 @@ use atdecc::descriptor::{
 };
 use atdecc::stream_format::{Cvf, FormatKind, Packing};
 use atdecc::{DecodeError, DescriptorType, StreamFormat};
+use serde::{Deserialize, Serialize};
 
 use crate::entity_model::EntityModel;
 use crate::media::MediaStream;
@@ -78,7 +79,8 @@ fn span(count: u16, base: u16) -> Range<u16> {
 }
 
 /// Which way a stream port, and the streams mapped to it, go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Direction {
     /// STREAM_PORT_INPUT and STREAM_INPUT: what the DUT takes.
     Input,

@@ -126,11 +126,11 @@ impl CallSide {
             .find_map(|call| call.callee_streams)
     }
 
-    /// The format each call output should have now: the one it stated in
-    /// the call it answered or placed, or its own outside a call. With
-    /// the faults that keep its call sound in one format as a callee, its
-    /// sound keeps that format in the calls it answers.
-    pub(super) fn output_formats(&self) -> Vec<(u16, StreamFormat)> {
+    /// The format and class each call output should have now: those it
+    /// stated in the call it answered or placed, or its own outside a
+    /// call. With the faults that keep its call sound in one format as a
+    /// callee, its sound keeps that format in the calls it answers.
+    pub(super) fn output_streams(&self) -> Vec<(u16, StreamFormat, SrClass)> {
         let fixed_sound = matches!(
             self.fault,
             Some(
@@ -143,23 +143,44 @@ impl CallSide {
             .calls
             .iter()
             .rev()
-            .filter(|call| matches!(call.phase, Phase::Accepting | Phase::InCall))
-            .find_map(|call| call.stated);
+            .find(|call| matches!(call.phase, Phase::Accepting | Phase::InCall))
+            .filter(|call| call.stated.is_some());
         let placed = self.placed.last().map(|call| call.own);
+        let Some(side) = incoming.and_then(|call| call.stated).or(placed) else {
+            return self.home.clone();
+        };
+        let caller = incoming.and_then(|call| call.caller_streams);
         self.home
             .iter()
-            .map(|(output, home)| {
-                let stated = |side: SideStreams| match *output {
-                    SOUND_OUTPUT => side.streams.audio,
-                    _ => side.streams.video,
+            .map(|(output, home, home_class)| {
+                let sound = *output == SOUND_OUTPUT;
+                let stated = if sound {
+                    side.streams.audio
+                } else {
+                    side.streams.video
                 };
-                let format = match (incoming, placed) {
-                    (Some(_), _) if fixed_sound && *output == SOUND_OUTPUT => None,
-                    (Some(side), _) => stated(side),
-                    (None, Some(side)) => stated(side),
-                    (None, None) => None,
+                let Some(stated) = stated else {
+                    return (*output, *home, *home_class);
                 };
-                (*output, format.map_or(*home, |stream| stream.format))
+                let class_a = if sound {
+                    !stated.format.is_class_b()
+                } else {
+                    side.stream_classes
+                        .is_some_and(|classes| classes & stream_classes::PICTURE_CLASS_A != 0)
+                };
+                let class = if class_a { SrClass::A } else { SrClass::B };
+                if !(sound && fixed_sound && incoming.is_some()) {
+                    return (*output, stated.format, class);
+                }
+                let asked_class_a = caller
+                    .and_then(|side| side.streams.audio)
+                    .is_some_and(|stream| !stream.format.is_class_b());
+                let class = if asked_class_a {
+                    SrClass::A
+                } else {
+                    *home_class
+                };
+                (*output, *home, class)
             })
             .collect()
     }
@@ -268,8 +289,8 @@ impl FaultyDut {
         let picture = side
             .home
             .iter()
-            .find(|(output, _)| *output == PICTURE_OUTPUT)
-            .map(|(_, format)| CallStream {
+            .find(|(output, _, _)| *output == PICTURE_OUTPUT)
+            .map(|(_, format, _)| CallStream {
                 output: PICTURE_OUTPUT,
                 format: *format,
             })

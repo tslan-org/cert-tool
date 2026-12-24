@@ -1552,11 +1552,6 @@ impl FaultyDut {
         true
     }
 
-    /// Whether it answers GET_LITE_STATUS.
-    pub(crate) fn answers_lite_status(&self) -> bool {
-        self.lite.capable
-    }
-
     /// Sends GET_LITE_STATUS unsolicited to each registered controller but
     /// `except` when a field other than the offset changed, or the offset
     /// crossed the alarm threshold (profile 2.4).

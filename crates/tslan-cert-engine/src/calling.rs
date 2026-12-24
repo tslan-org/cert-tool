@@ -23,6 +23,8 @@ use atdecc::{
 };
 
 use crate::atdecc::{ADP_DESTINATION, ETHERTYPE, Entity};
+use crate::call_model::plain_model;
+use crate::model_responder::ModelResponder;
 use crate::peer::Control;
 use crate::srp::{SrpEvent, SrpPeer, StreamFrame, avtp_stream_id};
 use crate::{
@@ -512,8 +514,12 @@ pub struct CallPeer {
     /// Responses it holds back, each with when it sends it, where to,
     /// and the call it is for.
     held: Vec<(Nanos, MacAddress, Vec<u8>, u64)>,
-    /// When it next advertises its call entity, and the available_index
-    /// it gives.
+    /// The tester's entities a controller can read: its call entity, when
+    /// it plays a callee, and the one with its call outputs, once it has
+    /// [`serve_model`](Self::serve_model).
+    pub models: Vec<ModelResponder>,
+    /// When it next advertises the entities of `models`, and the
+    /// available_index it gives.
     advertise: Option<(Nanos, u32)>,
 }
 
@@ -641,6 +647,7 @@ impl CallPeer {
             streams: None,
             entity: None,
             held: Vec::new(),
+            models: Vec::new(),
             advertise: None,
         }
     }
@@ -649,14 +656,23 @@ impl CallPeer {
     /// policy, advertised in ADP from now, and its call application's
     /// controller.
     pub fn callee(port: PortIndex, entity: EntityPolicy) -> Self {
+        let model = ModelResponder::new(entity.id, plain_model(entity.id));
         Self {
+            models: vec![model],
             entity: Some(entity),
             advertise: Some((0, 0)),
             ..Self::new(port, CALLEE_CONTROLLER)
         }
     }
 
-    /// Stops advertising its call entity.
+    /// Has a controller find and read `model`, advertised in ADP from now.
+    pub fn serve_model(&mut self, now: Nanos, model: ModelResponder) {
+        self.models.push(model);
+        let available_index = self.advertise.map_or(0, |(_, index)| index);
+        self.advertise = Some((now, available_index));
+    }
+
+    /// Stops advertising its entities.
     pub fn depart(&mut self) {
         self.advertise = None;
     }
@@ -783,8 +799,8 @@ impl CallPeer {
         retries.chain(alive).chain(held).chain(advertise).min()
     }
 
-    /// Sends the held responses now due, and the ADP advertisement of its
-    /// call entity when it is due.
+    /// Sends the held responses now due, and the ADP advertisements of its
+    /// entities when they are due.
     fn send_due(&mut self, harness: &mut dyn Harness) -> Result<(), HarnessError> {
         let now = harness.now();
         let mut index = 0;
@@ -797,18 +813,15 @@ impl CallPeer {
             let sent = self.transmit(harness, destination, bytes)?;
             self.sent.push((sent, call_id));
         }
-        if let (Some((next, available_index)), Some(entity)) = (self.advertise, &self.entity)
+        if let Some((next, available_index)) = self.advertise
             && next <= now
         {
-            let id = entity.id;
             self.advertise = Some((now + ADVERTISE_EVERY, available_index + 1));
-            advertise_entity(
-                harness,
-                self.port,
-                id,
-                EntityCapabilities::AEM_SUPPORTED | EntityCapabilities::VENDOR_UNIQUE_SUPPORTED,
-                available_index,
-            )?;
+            for model in &self.models {
+                if let Some(adpdu) = model.advertisement(available_index) {
+                    send_adpdu(harness, self.port, &adpdu)?;
+                }
+            }
         }
         Ok(())
     }
@@ -949,9 +962,41 @@ impl CallPeer {
         Ok(Control::Continue)
     }
 
+    /// Answers a controller that looks for the tester's entities or reads
+    /// their models.
+    fn take_controller_frame(
+        &mut self,
+        harness: &mut dyn Harness,
+        received: &Received,
+    ) -> Result<(), HarnessError> {
+        let frame = &received.frame;
+        if frame.ethertype != ETHERTYPE || frame.source == harness.mac(self.port) {
+            return Ok(());
+        }
+        if let Ok(adpdu) = Adpdu::decode(&frame.payload) {
+            let wanted = adpdu.message_type == AdpMessageType::ENTITY_DISCOVER
+                && (adpdu.entity_id == EntityId(0)
+                    || self
+                        .models
+                        .iter()
+                        .any(|model| model.entity == adpdu.entity_id));
+            if let Some((next, _)) = self.advertise.as_mut().filter(|_| wanted) {
+                *next = harness.now();
+            }
+            return Ok(());
+        }
+        for model in &mut self.models {
+            if model.handle(harness, self.port, received)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes one frame from the DUT: logs it if it is a call message,
     /// answers it if it is a command, and matches it if it is a response
-    /// to one of the peer's own. Other frames are left alone.
+    /// to one of the peer's own. A controller's AEM command to one of its
+    /// entities is answered too, and other frames are left alone.
     pub fn take(
         &mut self,
         harness: &mut dyn Harness,
@@ -963,6 +1008,7 @@ impl CallPeer {
             return Ok(Control::Continue);
         }
         let Some(frame) = CallFrame::decode(received) else {
+            self.take_controller_frame(harness, received)?;
             return Ok(Control::Continue);
         };
         if frame.source == harness.mac(self.port) {
@@ -1103,6 +1149,14 @@ pub fn advertise_entity(
         available_index,
         ..Adpdu::default()
     };
+    send_adpdu(harness, port, &adpdu)
+}
+
+fn send_adpdu(
+    harness: &mut dyn Harness,
+    port: PortIndex,
+    adpdu: &Adpdu,
+) -> Result<(), HarnessError> {
     let Ok(bytes) = adpdu.to_bytes() else {
         return Ok(());
     };

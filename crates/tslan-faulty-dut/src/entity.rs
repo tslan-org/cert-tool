@@ -21,17 +21,24 @@ use ::atdecc::descriptor::{ClockSourceFlags, ClockSourceType, InterfaceFlags};
 use ::atdecc::{
     Adpdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu, AemStatus, DescriptorType,
     EntityCapabilities, EntityId, EntityModelId, ListenerCapabilities, TalkerCapabilities,
+    VendorUniquePdu,
 };
 use tslan_cert_engine::pics::{Pics, Role, SrClass, StreamPortPics};
+use tslan_cert_engine::profiles_query::{self, Entry, Profiles, flags};
 use tslan_cert_engine::sim::Emission;
-use tslan_cert_engine::{MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND};
+use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND};
 
 use crate::atdecc::ETHERTYPE;
+use crate::core_faults::CoreFault;
+use crate::media_audio_entity::PortMappings;
 use crate::{FaultyDut, earliest};
 
 /// The least `buffer_length` of a STREAM_INPUT, in nanoseconds (AVB Core
 /// §5.1), which every stream descriptor gives.
 const BUFFER_LENGTH: u32 = 2_126_000;
+
+/// The `buffer_length` of the buffer-length-short fault.
+const SHORT_BUFFER_LENGTH: u32 = 2_000_000;
 
 /// The max transit time of a stream output that no controller has set,
 /// and the longest it takes, which every listener buffers.
@@ -42,6 +49,9 @@ const LOCK_TIME: Nanos = 60 * SECOND;
 
 /// How many controllers may register on each AVB interface.
 const PLACES: usize = 16;
+
+/// How many register with the registers-eight-controllers fault.
+const FEW_PLACES: usize = 8;
 
 /// How long a registered controller may be silent before the DUT asks
 /// whether it is still there (AVB Core §5.3 gives 30 s to 60 s).
@@ -236,22 +246,25 @@ impl EntityModel {
         self.descriptors.keys().map(|(kind, _)| *kind).collect()
     }
 
-    /// Gives every stream the buffer length of AVB Core §5.1.
-    fn set_buffer_lengths(&mut self) {
+    /// Gives every stream this buffer length.
+    fn set_buffer_lengths(&mut self, buffer_length: u32) {
         for ((kind, _), bytes) in &mut self.descriptors {
             let stream =
                 *kind == DescriptorType::STREAM_INPUT.0 || *kind == DescriptorType::STREAM_OUTPUT.0;
             if stream && bytes.len() >= BUFFER_LENGTH_AT + 4 {
-                put_u32(bytes, BUFFER_LENGTH_AT, BUFFER_LENGTH);
+                put_u32(bytes, BUFFER_LENGTH_AT, buffer_length);
             }
         }
     }
 
-    /// Adds CLOCK_SOURCE 0, INTERNAL, one INPUT_STREAM for each media
-    /// stream input, and CLOCK_DOMAIN 0, which can use them all and now
-    /// uses `current`.
-    fn add_clocks(&mut self, mac: MacAddress, current: u16) {
-        let mut locations = vec![(ClockSourceType::INTERNAL, DescriptorType::ENTITY, 0)];
+    /// Adds CLOCK_SOURCE 0, INTERNAL if it has an `internal` one, one
+    /// INPUT_STREAM for each media stream input, and CLOCK_DOMAIN 0, which
+    /// can use them all and now uses `current`.
+    fn add_clocks(&mut self, mac: MacAddress, current: u16, internal: bool) {
+        let mut locations = Vec::new();
+        if internal {
+            locations.push((ClockSourceType::INTERNAL, DescriptorType::ENTITY, 0));
+        }
         locations.extend(
             self.of_type(DescriptorType::STREAM_INPUT)
                 .filter(|(_, stream)| stream.get(CURRENT_FORMAT_AT) != Some(&TSCF_FORMAT))
@@ -366,6 +379,8 @@ struct Registration {
     /// it has for the last.
     asked: u8,
     answer_by: Nanos,
+    /// How long it may be silent before it is asked.
+    silence: Nanos,
     /// When a time-limited registration ends.
     expires: Option<Nanos>,
 }
@@ -374,7 +389,7 @@ impl Registration {
     /// When it is next to be asked, or dropped.
     fn due(&self) -> Nanos {
         let due = if self.asked == 0 {
-            self.heard + SILENCE
+            self.heard + self.silence
         } else {
             self.answer_by
         };
@@ -410,6 +425,7 @@ struct Seen {
 /// What the entity keeps beside its descriptors.
 #[derive(Default)]
 pub(crate) struct EntityState {
+    fault: Option<CoreFault>,
     model_id: u64,
     /// The names controllers set, by descriptor type, index and name
     /// index, kept across restarts.
@@ -419,9 +435,14 @@ pub(crate) struct EntityState {
     registrations: Vec<Registration>,
     /// The sequence ID of its next CONTROLLER_AVAILABLE.
     command_sequence: u16,
+    /// The one sequence of the shared-notification-sequence fault.
+    shared_sequence: u16,
     clock_source: u16,
     /// The max transit times controllers set, by stream output.
     transit_times: BTreeMap<u16, u64>,
+    /// The max transit times of the outputs that start with another than
+    /// [`DEFAULT_TRANSIT_TIME`].
+    pub(crate) transit_defaults: BTreeMap<u16, u64>,
     pub(crate) counters: EntityCounters,
     seen: Seen,
     /// What it last reported, while a controller is registered.
@@ -431,10 +452,26 @@ pub(crate) struct EntityState {
 }
 
 impl EntityState {
+    pub(crate) fn new(fault: Option<CoreFault>) -> Self {
+        Self {
+            fault,
+            ..Self::default()
+        }
+    }
+
+    fn has(&self, fault: CoreFault) -> bool {
+        self.fault == Some(fault)
+    }
+
     /// Drops what a restart ends: the lock and the registrations.
     pub(crate) fn restart(&mut self) {
         self.lock = None;
-        self.registrations.clear();
+        if !self.has(CoreFault::RegistrationsSurviveRestart) {
+            self.registrations.clear();
+        }
+        if self.has(CoreFault::NamesLostOnRestart) {
+            self.names.clear();
+        }
         self.reported = None;
         self.actor = None;
     }
@@ -473,6 +510,14 @@ impl EntityState {
         self.transit_times
             .get(&index)
             .copied()
+            .unwrap_or(self.default_transit_time(index))
+    }
+
+    /// Its max transit time while no controller has set one.
+    fn default_transit_time(&self, index: u16) -> u64 {
+        self.transit_defaults
+            .get(&index)
+            .copied()
             .unwrap_or(DEFAULT_TRANSIT_TIME)
     }
 
@@ -488,7 +533,12 @@ impl EntityState {
             registration.expires = expires;
             return AemStatus::SUCCESS;
         }
-        if self.registrations.len() >= PLACES {
+        let places = if self.has(CoreFault::RegistersEightControllers) {
+            FEW_PLACES
+        } else {
+            PLACES
+        };
+        if self.registrations.len() >= places {
             return AemStatus::NO_RESOURCES;
         }
         self.registrations.push(Registration {
@@ -498,6 +548,11 @@ impl EntityState {
             heard: now,
             asked: 0,
             answer_by: now,
+            silence: if self.has(CoreFault::NoControllerAvailable) {
+                Nanos::MAX / 2
+            } else {
+                SILENCE
+            },
             expires,
         });
         AemStatus::SUCCESS
@@ -517,8 +572,12 @@ impl EntityState {
             return (AemStatus::NOT_SUPPORTED, answer);
         }
         let refused = self.locked_against(now, controller);
-        if !refused {
-            let unlock = get_u32(&answer, 0).is_some_and(|flags| flags & UNLOCK != 0);
+        let unlock = get_u32(&answer, 0).is_some_and(|flags| flags & UNLOCK != 0);
+        if self.has(CoreFault::LockIgnored) {
+            put_u64(&mut answer, 4, if unlock { 0 } else { controller.0 });
+            return (AemStatus::SUCCESS, answer);
+        }
+        if !refused && !(unlock && self.has(CoreFault::UnlockIgnored)) {
             self.lock = (!unlock).then_some((controller, now + LOCK_TIME));
         }
         let holder = self.holder(now).map_or(0, |holder| holder.0);
@@ -539,13 +598,28 @@ impl FaultyDut {
         self.add_robotics_descriptors(&mut model);
         self.add_voice_descriptors(&mut model);
         self.add_media_descriptors(&mut model);
+        self.add_video_descriptors(&mut model);
+        self.add_audio_descriptors(&mut model);
         self.add_stream_descriptors(&mut model);
         model.add(self.avb_interface_descriptor());
         crate::wireless::add_descriptors(&self.pics, &self.gptp.own, &mut model);
-        model.set_buffer_lengths();
-        model.add_clocks(self.mac, self.entity.clock_source);
+        model.set_buffer_lengths(if self.entity.has(CoreFault::BufferLengthShort) {
+            SHORT_BUFFER_LENGTH
+        } else {
+            BUFFER_LENGTH
+        });
+        let internal = !self.entity.has(CoreFault::NoInternalClockSource);
+        model.add_clocks(self.mac, self.entity.clock_source, internal);
         let robot = self.is_described_robot();
+        let second = self.entity.has(CoreFault::InterfaceIndexMoves).then(|| {
+            self.with_moved_interface(model.clone())
+                .configuration("two ports")
+        });
         model.add(model.configuration(if robot { "robot" } else { "streams" }));
+        if let Some(mut second) = second {
+            put_u16(&mut second, 2, 1);
+            model.add(second);
+        }
         model.add(self.entity_descriptor(
             &model,
             if robot {
@@ -557,19 +631,47 @@ impl FaultyDut {
         model
     }
 
-    /// Sets its `entity_model_id` from its model, once, as it is made.
-    pub(crate) fn number_entity_model(&mut self) {
-        self.entity.model_id = self.entity_model().model_id();
+    /// The model of its second configuration with the
+    /// interface-index-moves fault: `model`, with another port as
+    /// AVB_INTERFACE 0 and its own as AVB_INTERFACE 1.
+    fn with_moved_interface(&self, mut model: EntityModel) -> EntityModel {
+        let mut other = self.mac.0;
+        other[5] ^= 0x80;
+        let clock = self.gptp.own.clock.0;
+        let interface = DescriptorType::AVB_INTERFACE.0;
+        model.descriptors.insert(
+            (interface, 0),
+            interface_descriptor(0, "other port", other, clock, 2),
+        );
+        model.descriptors.insert(
+            (interface, 1),
+            interface_descriptor(1, "port", self.mac.0, clock, 1),
+        );
+        model
     }
 
-    /// Whether it answers any vendor unique query of tsLAN's.
-    fn answers_vendor_unique(&self) -> bool {
-        self.voice.is_some()
-            || self.calling.is_some()
-            || self.answers_lite_status()
-            || self.answers_working_clock_status()
-            || self.pics.has_role(Role::AccessPoint)
-            || self.pics.has_role(Role::Station)
+    /// The descriptors READ_DESCRIPTOR, GET_NAME and SET_NAME find in
+    /// `configuration`: ENTITY and CONFIGURATION belong to none.
+    fn model_in(&self, configuration: u16, descriptor_type: DescriptorType) -> Option<EntityModel> {
+        let model = self.entity_model();
+        let anywhere = descriptor_type == DescriptorType::ENTITY
+            || descriptor_type == DescriptorType::CONFIGURATION;
+        match configuration {
+            _ if anywhere => Some(model),
+            0 => Some(model),
+            1 if self.entity.has(CoreFault::InterfaceIndexMoves) => {
+                Some(self.with_moved_interface(model))
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets its `entity_model_id` from its model, once, as it is made.
+    pub(crate) fn number_entity_model(&mut self) {
+        if self.entity.has(CoreFault::EntityModelIdZero) {
+            return;
+        }
+        self.entity.model_id = self.entity_model().model_id();
     }
 
     /// The `entity_capabilities` of its ENTITY descriptor.
@@ -577,15 +679,17 @@ impl FaultyDut {
         let mut capabilities = EntityCapabilities::AEM_SUPPORTED
             | EntityCapabilities::GPTP_SUPPORTED
             | EntityCapabilities::AEM_INTERFACE_INDEX_VALID;
-        if self.pics.sr_classes.contains(&SrClass::A) {
+        let states_classes = !self.entity.has(CoreFault::ClassCapabilitiesClear);
+        if states_classes && self.pics.sr_classes.contains(&SrClass::A) {
             capabilities |= EntityCapabilities::CLASS_A_SUPPORTED;
         }
-        if self.pics.sr_classes.contains(&SrClass::B) {
+        if states_classes && self.pics.sr_classes.contains(&SrClass::B) {
             capabilities |= EntityCapabilities::CLASS_B_SUPPORTED;
         }
-        if self.answers_vendor_unique() {
+        if !self.entity.has(CoreFault::VendorUniqueClear) {
             capabilities |= EntityCapabilities::VENDOR_UNIQUE_SUPPORTED;
         }
+        capabilities |= self.association_capabilities();
         capabilities
     }
 
@@ -596,6 +700,7 @@ impl FaultyDut {
         put_u64(&mut bytes, 4, self.entity_id().0);
         put_u64(&mut bytes, 12, self.entity.model_id);
         put_u32(&mut bytes, 20, self.entity_capabilities().0);
+        put_u64(&mut bytes, 40, self.association_id());
         let sources = model.count(DescriptorType::STREAM_OUTPUT);
         put_u16(&mut bytes, 24, sources);
         if sources > 0 {
@@ -612,8 +717,67 @@ impl FaultyDut {
         put_u16(&mut bytes, 112, 0xffff);
         put_u16(&mut bytes, 114, 0xffff);
         put_name(&mut bytes, 116, "1.0.0");
-        put_u16(&mut bytes, 308, 1);
+        put_u16(&mut bytes, 308, model.count(DescriptorType::CONFIGURATION));
         bytes
+    }
+
+    /// The entry of each profile its PICS claims, in order of number.
+    fn profile_entries(&self) -> Vec<Entry> {
+        let mut roles = profiles_query::role_flags(&self.pics);
+        if self.entity.has(CoreFault::ProfileRoleLeftOut) {
+            roles &= !flags::LISTENER;
+        }
+        let mut entries: Vec<Entry> = self
+            .pics
+            .profiles
+            .iter()
+            .filter_map(|claim| Entry::of(claim, roles))
+            .collect();
+        entries.sort_by_key(|entry| entry.profile);
+        if self.entity.has(CoreFault::ProfileLeftOut) {
+            entries.truncate(1);
+        }
+        if self.entity.has(CoreFault::ProfilesOutOfOrder) {
+            entries.reverse();
+        }
+        if self.entity.has(CoreFault::ProfileDraftClear) {
+            for entry in &mut entries {
+                entry.flags &= !flags::DRAFT;
+            }
+        }
+        entries
+    }
+
+    /// Answers GET_PROFILES (§5.5).
+    pub(crate) fn handle_get_profiles(&self, frame: &Frame, out: &mut Vec<Emission>) {
+        let Ok(command) = VendorUniquePdu::decode(&frame.payload) else {
+            return;
+        };
+        let entity = profiles_query::command(DescriptorType::ENTITY, 0);
+        let for_entity = command.payload.get(..entity.len()) == Some(&entity[..])
+            || self.entity.has(CoreFault::ProfilesOfAnyDescriptor);
+        let (status, payload) = if self.entity.has(CoreFault::NoGetProfiles) {
+            (AemStatus::NOT_IMPLEMENTED, command.payload.to_vec())
+        } else if for_entity {
+            let profiles = Profiles::new(self.profile_entries());
+            (AemStatus::SUCCESS, profiles.encode())
+        } else {
+            (AemStatus::NO_SUCH_DESCRIPTOR, command.payload.to_vec())
+        };
+        let response = VendorUniquePdu {
+            header: AecpHeader {
+                message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
+                status: status.0,
+                ..command.header
+            },
+            protocol_id: profiles_query::PROTOCOL_ID,
+            payload: &payload,
+        };
+        let mut bytes = vec![0; AecpHeader::LEN + 6 + payload.len()];
+        if let Ok(length) = response.encode(&mut bytes) {
+            bytes.truncate(length);
+            self.emit_atdecc(frame.source, bytes, out);
+        }
     }
 
     /// AVB_INTERFACE 0, its one wired port.
@@ -629,6 +793,7 @@ impl FaultyDut {
         };
         adpdu.entity_model_id = EntityModelId(self.entity.model_id);
         adpdu.entity_capabilities = self.advertised_capabilities();
+        adpdu.association_id = self.association_id();
         adpdu.talker_stream_sources = get_u16(entity, 24).unwrap_or(0);
         adpdu.talker_capabilities = TalkerCapabilities(get_u16(entity, 26).unwrap_or(0));
         adpdu.listener_stream_sinks = get_u16(entity, 28).unwrap_or(0);
@@ -641,9 +806,8 @@ impl FaultyDut {
         let configuration = get_u16(payload, 0)?;
         let (descriptor_type, index) = target(payload.get(4..)?)?;
         let mut bytes = self
-            .entity_model()
-            .get(descriptor_type, index)
-            .filter(|_| in_configuration(descriptor_type, configuration))?
+            .model_in(configuration, descriptor_type)?
+            .get(descriptor_type, index)?
             .to_vec();
         for ((kind, number, name_index), name) in &self.entity.names {
             if (*kind, *number) == (descriptor_type.0, index)
@@ -662,10 +826,8 @@ impl FaultyDut {
         let (descriptor_type, index) = target(payload)?;
         let name_index = get_u16(payload, 4)?;
         let configuration = get_u16(payload, 6)?;
-        let model = self.entity_model();
-        let bytes = model
-            .get(descriptor_type, index)
-            .filter(|_| in_configuration(descriptor_type, configuration))?;
+        let model = self.model_in(configuration, descriptor_type)?;
+        let bytes = model.get(descriptor_type, index)?;
         let Some(offset) = name_offset(descriptor_type, name_index) else {
             return Some((AemStatus::BAD_ARGUMENTS, payload.to_vec()));
         };
@@ -699,7 +861,12 @@ impl FaultyDut {
         } else {
             match get_u16(payload, 2) {
                 None => AemStatus::BAD_ARGUMENTS,
-                Some(0) if self.streams_in_use() => AemStatus::STREAM_IS_RUNNING,
+                Some(0)
+                    if self.streams_in_use()
+                        && !self.entity.has(CoreFault::SetConfigurationWhileStreaming) =>
+                {
+                    AemStatus::STREAM_IS_RUNNING
+                }
                 Some(0) => AemStatus::SUCCESS,
                 Some(_) => AemStatus::NO_SUCH_DESCRIPTOR,
             }
@@ -764,6 +931,9 @@ impl FaultyDut {
                 }
                 AemStatus::SUCCESS
             }
+            DescriptorType::STREAM_OUTPUT if self.entity.has(CoreFault::StartStreamingOnOutput) => {
+                AemStatus::SUCCESS
+            }
             DescriptorType::STREAM_OUTPUT => AemStatus::NOT_SUPPORTED,
             _ => AemStatus::BAD_ARGUMENTS,
         };
@@ -789,7 +959,7 @@ impl FaultyDut {
                 Some(0) => {
                     self.entity.transit_times.remove(&index);
                 }
-                Some(time) if time <= DEFAULT_TRANSIT_TIME => {
+                Some(time) if time <= self.entity.default_transit_time(index) => {
                     self.entity.transit_times.insert(index, time);
                 }
                 _ => status = AemStatus::BAD_ARGUMENTS,
@@ -816,6 +986,21 @@ impl FaultyDut {
             response.extend_from_slice(&clock.to_be_bytes());
         }
         response
+    }
+
+    /// ACQUIRE_ENTITY's response: it cannot be acquired.
+    fn acquire_response(&self, sender: Sender, payload: &[u8]) -> (AemStatus, Vec<u8>) {
+        let mut answer = payload.to_vec();
+        let status = match self.entity.fault {
+            Some(CoreFault::AcquireSucceeds) => {
+                answer.resize(16, 0);
+                put_u64(&mut answer, 4, sender.controller.0);
+                AemStatus::SUCCESS
+            }
+            Some(CoreFault::AcquireNotImplemented) => AemStatus::NOT_IMPLEMENTED,
+            _ => AemStatus::NOT_SUPPORTED,
+        };
+        (status, answer)
     }
 
     /// ENTITY_AVAILABLE's response: whether it is locked, and by whom.
@@ -877,7 +1062,7 @@ impl FaultyDut {
         payload: &[u8],
     ) -> Option<(AemStatus, Vec<u8>)> {
         let answer = match command_type {
-            AemCommandType::ACQUIRE_ENTITY => Some((AemStatus::NOT_SUPPORTED, payload.to_vec())),
+            AemCommandType::ACQUIRE_ENTITY => Some(self.acquire_response(sender, payload)),
             AemCommandType::LOCK_ENTITY => {
                 Some(self.entity.lock_entity(now, sender.controller, payload))
             }
@@ -900,6 +1085,9 @@ impl FaultyDut {
                     command_type == AemCommandType::SET_MAX_TRANSIT_TIME,
                     payload,
                 ),
+            AemCommandType::GET_AS_PATH if self.entity.has(CoreFault::NoGetAsPath) => {
+                Some((AemStatus::NOT_IMPLEMENTED, payload.to_vec()))
+            }
             AemCommandType::GET_AS_PATH => self.as_path(payload),
             AemCommandType::GET_DYNAMIC_INFO => Some(self.dynamic_info(now, sender, payload)),
             AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
@@ -932,11 +1120,12 @@ impl FaultyDut {
         payload.to_vec()
     }
 
-    /// What START_STREAMING, STOP_STREAMING and LOCK_ENTITY change, which
-    /// no GET command reads.
-    fn unread_state(&self, now: Nanos) -> (Option<EntityId>, Vec<bool>) {
+    /// What START_STREAMING, STOP_STREAMING, LOCK_ENTITY and the mapping
+    /// commands change, which no GET command of theirs reads.
+    fn unread_state(&self, now: Nanos) -> (Option<EntityId>, Vec<bool>, PortMappings) {
         let stopped = self.srp.inputs.iter().map(|input| input.stopped).collect();
-        (self.entity.holder(now), stopped)
+        let mappings = self.media_model.mappings().clone();
+        (self.entity.holder(now), stopped, mappings)
     }
 
     /// Carries out an AEM command: refuses one that changes state while
@@ -982,6 +1171,8 @@ impl FaultyDut {
             return Vec::new();
         }
         let target_entity_id = self.entity_id();
+        let shares = self.entity.has(CoreFault::SharedNotificationSequence);
+        let shared_sequence = &mut self.entity.shared_sequence;
         self.entity
             .registrations
             .iter_mut()
@@ -992,8 +1183,15 @@ impl FaultyDut {
                     status: AemStatus::SUCCESS.0,
                     target_entity_id,
                     controller_entity_id: registration.controller,
-                    sequence_id: registration.sequence,
+                    sequence_id: if shares {
+                        *shared_sequence
+                    } else {
+                        registration.sequence
+                    },
                 };
+                if shares {
+                    *shared_sequence = shared_sequence.wrapping_add(1);
+                }
                 registration.sequence = registration.sequence.wrapping_add(1);
                 (registration.mac, header)
             })
@@ -1015,7 +1213,7 @@ impl FaultyDut {
     }
 
     /// Sends one AEM message of the entity's own.
-    fn emit_aem(
+    pub(crate) fn emit_aem(
         &self,
         destination: MacAddress,
         header: AecpHeader,
@@ -1075,7 +1273,9 @@ impl FaultyDut {
                 return true;
             }
             if registration.asked >= MOST_ASKED {
-                return false;
+                registration.heard = now;
+                registration.asked = 0;
+                return self.entity.has(CoreFault::KeepsSilentController);
             }
             if registration.asked == 0 {
                 self.entity.command_sequence = self.entity.command_sequence.wrapping_add(1);
@@ -1112,7 +1312,11 @@ impl FaultyDut {
         };
         for ((command_type, payload, part), (.., part_before)) in reports.iter().zip(&before) {
             if part != part_before {
+                let others = (*command_type == AemCommandType::GET_STREAM_INFO
+                    && self.entity.has(CoreFault::NotifiesFirstControllerOnly))
+                .then(|| self.entity.registrations.split_off(1));
                 self.notify(*command_type, payload, actor, out);
+                self.entity.registrations.extend(others.unwrap_or_default());
             }
         }
     }
@@ -1221,14 +1425,6 @@ pub(crate) fn interface_descriptor(
     bytes[93] = (-3i8) as u8;
     put_u16(&mut bytes, 96, port_number);
     bytes
-}
-
-/// Whether a descriptor of this type is there in `configuration`: ENTITY
-/// and CONFIGURATION belong to none, and the others to its only one.
-fn in_configuration(descriptor_type: DescriptorType, configuration: u16) -> bool {
-    configuration == 0
-        || descriptor_type == DescriptorType::ENTITY
-        || descriptor_type == DescriptorType::CONFIGURATION
 }
 
 /// Where name `name_index` lies in a descriptor of this type, if it has

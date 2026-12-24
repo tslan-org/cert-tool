@@ -14,6 +14,7 @@ profiles = [
 ]
 roles = ["talker", "listener"]
 sr_classes = ["a", "b"]
+restart = "atdecc-reboot"
 
 [device]
 name = "basic audio endpoint"

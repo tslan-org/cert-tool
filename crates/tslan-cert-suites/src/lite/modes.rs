@@ -11,6 +11,8 @@ use tslan_cert_engine::lite::{PDELAY_DESTINATION, beacon, msrp, untag};
 use tslan_cert_engine::restart;
 use tslan_cert_engine::{Frame, OperatorTask, Received};
 
+use crate::entity_model::deregister;
+
 use super::*;
 
 /// The Endpoint Declaration TLV's type in the profile, and the type its
@@ -890,6 +892,22 @@ pub(super) fn unsolicited(
     harness: &mut dyn Harness,
     _pics: &Pics,
 ) -> Result<Outcome, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let mut is_registered = false;
+    let outcome = unsolicited_to(&mut atdecc, harness, &mut is_registered);
+    if is_registered {
+        deregister(&mut atdecc, harness)?;
+    }
+    outcome
+}
+
+/// LITE-13.1 with the controller `atdecc`; `is_registered` says whether the
+/// DUT has registered it.
+fn unsolicited_to(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    is_registered: &mut bool,
+) -> Result<Outcome, HarnessError> {
     const UP_SETTLE: Nanos = SECOND;
     const NOTICE: Nanos = 2 * SECOND;
     const FOLLOW: Nanos = 6 * SECOND;
@@ -901,7 +919,6 @@ pub(super) fn unsolicited(
     const OTHER_CONTROLLER: u64 = 0x0000_0000_0000_00b2;
 
     let mut evidence = Vec::new();
-    let mut atdecc = Atdecc::new(harness);
     let mut controller = LiteController::new();
     let registered = atdecc.controller_id();
     if let Err(error) = atdecc.entity(harness, 0) {
@@ -912,7 +929,7 @@ pub(super) fn unsolicited(
     let up = harness.now();
     peer.run_until(harness, up + UP_SETTLE, &mut |_| Control::Continue)?;
     match atdecc.register_unsolicited(harness, 0) {
-        Ok(()) => {}
+        Ok(()) => *is_registered = true,
         Err(AtdeccError::Refused { status, .. }) => {
             return Ok(Outcome::fail(
                 format!(
@@ -934,7 +951,7 @@ pub(super) fn unsolicited(
     let mut notices: Vec<(Nanos, LiteStatus)> = Vec::new();
 
     // A change of mode: a notice is due if GET_LITE_STATUS shows it.
-    let standard = match lite_status(&mut controller, &mut atdecc, harness, &mut evidence)? {
+    let standard = match lite_status(&mut controller, atdecc, harness, &mut evidence)? {
         Ok(status) => status,
         Err(outcome) => return Ok(outcome),
     };
@@ -948,7 +965,7 @@ pub(super) fn unsolicited(
         }
         Control::Continue
     })?;
-    let lite = match lite_status(&mut controller, &mut atdecc, harness, &mut evidence)? {
+    let lite = match lite_status(&mut controller, atdecc, harness, &mut evidence)? {
         Ok(status) => status,
         Err(outcome) => return Ok(outcome),
     };
@@ -975,7 +992,7 @@ pub(super) fn unsolicited(
     // A change of configuration, by another controller.
     let mut other = Atdecc::new(harness).with_controller(EntityId(OTHER_CONTROLLER));
     let mut other_controller = LiteController::new();
-    let allowed = match controller.status(&mut atdecc, harness, 0) {
+    let allowed = match controller.status(atdecc, harness, 0) {
         Ok(status) => status.flags.contains(LiteFlags::ESCALATION_ALLOWED),
         Err(error) => return unreadable(error, evidence),
     };
@@ -1002,11 +1019,11 @@ pub(super) fn unsolicited(
     let told = notices.iter().find(|(time, status)| {
         *time >= configured && status.flags.contains(LiteFlags::ESCALATION_ALLOWED) != allowed
     });
-    let reported = match controller.status(&mut atdecc, harness, 0) {
+    let reported = match controller.status(atdecc, harness, 0) {
         Ok(status) => status.flags.contains(LiteFlags::ESCALATION_ALLOWED),
         Err(error) => return unreadable(error, evidence),
     };
-    let restored = controller.set_escalation(&mut atdecc, harness, 0, allowed);
+    let restored = controller.set_escalation(atdecc, harness, 0, allowed);
     if reported == allowed {
         evidence.push(note(
             harness.now(),
@@ -1083,7 +1100,7 @@ pub(super) fn unsolicited(
         *time >= stepped && offset_of(status).is_some_and(|offset| offset > OFFSET_ALARM)
     });
     let Some((alarm_time, alarm_status)) = alarm.cloned() else {
-        let status = match followed(&mut controller, &mut atdecc, harness, &mut evidence)? {
+        let status = match followed(&mut controller, atdecc, harness, &mut evidence)? {
             Ok(status) => status,
             Err(outcome) => return Ok(outcome),
         };

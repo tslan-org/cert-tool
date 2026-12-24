@@ -987,13 +987,19 @@ pub struct Pacing {
     pub allowed: usize,
 }
 
-/// The intervals a pacing window spans: 2 ms in Class B.
+/// The intervals a pacing window spans: 2 ms in Class B, 1 ms in Class A.
 pub const PACING_WINDOW: usize = 8;
 
 /// How AVTPDUs that arrived at `times`, in order, were paced, for a
 /// reservation of `max_interval_frames` a Class B interval.
 pub fn pacing(times: &[Nanos], max_interval_frames: usize) -> Pacing {
-    let window = PACING_WINDOW as Nanos * CLASS_B_INTERVAL;
+    pacing_in(times, max_interval_frames, CLASS_B_INTERVAL)
+}
+
+/// The same for a reservation of `max_interval_frames` in each `interval`,
+/// the class interval of either class.
+pub fn pacing_in(times: &[Nanos], max_interval_frames: usize, interval: Nanos) -> Pacing {
+    let window = PACING_WINDOW as Nanos * interval;
     let mut most = (0, times.first().copied().unwrap_or(0));
     let mut start = 0;
     for (end, time) in times.iter().enumerate() {
@@ -1021,62 +1027,6 @@ pub fn frame_budget(
 ) -> usize {
     let intervals = (frame_period / CLASS_B_INTERVAL).max(1) as usize;
     intervals * max_frame_size * max_interval_frames
-}
-
-/// A frame whose presentation time breaks BV-15's bounds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PresentationProblem {
-    pub time: Nanos,
-    pub note: String,
-}
-
-/// The presentation time rule (Basic Video §4): a frame is due one frame
-/// period and the max transit time after the encoder has it, and the
-/// talker sends it within that period, so its presentation time is no
-/// earlier than `transit` after its last AVTPDU arrives and no later than
-/// `period` plus `transit` after its first, within `tolerance`. Times are
-/// the tester's, and gPTP time is the tester's plus `offset`.
-pub fn presentation_problems(
-    frames: &[VideoFrame],
-    period: Nanos,
-    transit: Nanos,
-    tolerance: Nanos,
-    offset: Nanos,
-) -> Vec<PresentationProblem> {
-    let mut problems = Vec::new();
-    for frame in frames {
-        let Some(presentation) = frame.presentation else {
-            continue;
-        };
-        let last = frame.last_arrival + offset;
-        let due = Nanos::from(cvf::unwrap_timestamp(presentation, last as i64));
-        let after_last = due - last;
-        let after_first = due - (frame.first_arrival + offset);
-        let note = if after_last < transit - tolerance {
-            Some(format!(
-                "due {:.1} ms after its last AVTPDU arrived, under the {:.1} ms max transit time",
-                crate::milliseconds(after_last),
-                crate::milliseconds(transit)
-            ))
-        } else if after_first > period + transit + tolerance {
-            Some(format!(
-                "due {:.1} ms after its first AVTPDU arrived, over a frame period and the max transit time, {:.1} ms",
-                crate::milliseconds(after_first),
-                crate::milliseconds(period + transit)
-            ))
-        } else {
-            None
-        };
-        if let Some(note) = note
-            && problems.len() < 8
-        {
-            problems.push(PresentationProblem {
-                time: frame.last_arrival,
-                note,
-            });
-        }
-    }
-    problems
 }
 
 /// The octets of a CVF AVTPDU.
@@ -1645,16 +1595,6 @@ mod tests {
         assert_eq!(report.frame_period(), Some(FASTEST_PERIOD));
         let pacing = pacing(&stream.iter().map(|(time, _)| *time).collect::<Vec<_>>(), 1);
         assert!(pacing.most_in_window <= pacing.allowed, "{pacing:?}");
-        assert!(
-            presentation_problems(
-                &report.frames,
-                FASTEST_PERIOD,
-                CLASS_B_TRANSIT,
-                MILLISECOND,
-                0
-            )
-            .is_empty()
-        );
     }
 
     #[test]
@@ -1950,16 +1890,6 @@ mod tests {
                 assert!(problems.is_empty(), "{plan:?}: {problems:?}");
             }
             assert_eq!(report.frame_period(), Some(FASTEST_PERIOD));
-            assert!(
-                presentation_problems(
-                    &report.frames,
-                    FASTEST_PERIOD,
-                    CLASS_B_TRANSIT,
-                    MILLISECOND,
-                    0
-                )
-                .is_empty()
-            );
             let paced = pacing(&report.arrivals, 1);
             assert!(paced.most_in_window <= paced.allowed);
         }
@@ -1980,33 +1910,6 @@ mod tests {
         let result = pacing(&burst, 1);
         assert!(result.most_in_window > result.allowed, "{result:?}");
         assert_eq!(frame_budget(FASTEST_PERIOD, 1500, 1), 133 * 1500);
-    }
-
-    #[test]
-    fn presentation_times_too_early_or_late_are_found() {
-        let packing = JpegPacking::new(40_000);
-        let stream = mjpeg_stream(&packing, 3, FASTEST_PERIOD);
-        let report = check_video(&borrowed(&stream));
-        let mut early = report.frames.clone();
-        for frame in &mut early {
-            frame.presentation = frame
-                .presentation
-                .map(|time| time.wrapping_sub(FASTEST_PERIOD as u32));
-        }
-        assert_eq!(
-            presentation_problems(&early, FASTEST_PERIOD, CLASS_B_TRANSIT, MILLISECOND, 0).len(),
-            3
-        );
-        let mut late = report.frames.clone();
-        for frame in &mut late {
-            frame.presentation = frame
-                .presentation
-                .map(|time| time.wrapping_add(FASTEST_PERIOD as u32));
-        }
-        assert_eq!(
-            presentation_problems(&late, FASTEST_PERIOD, CLASS_B_TRANSIT, MILLISECOND, 0).len(),
-            3
-        );
     }
 
     #[test]

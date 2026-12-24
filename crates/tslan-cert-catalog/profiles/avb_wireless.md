@@ -62,7 +62,7 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | WL-50 | Answers GET_WIRELESS_STATUS with SUCCESS, with NO_SUCH_DESCRIPTOR for an interface index it does not have, or with NOT_SUPPORTED for an interface that is not wireless | M | §5.1 |
 | WL-51 | Reports each GET_WIRELESS_STATUS field that does not apply to its role, or whose value it does not know, with the value given for that case | M | §5.1 |
 | WL-52 | Sets the unassigned bits of `flags` and `config_flags`, and the reserved field of SET_WIRELESS_CONFIG, to zero | M | §5.1, §5.2 |
-| WL-53 | Answers SET_WIRELESS_CONFIG with the interface's configuration after the command has been applied; with BAD_ARGUMENTS for a set reserved bit, or for CLASS_A_ALLOWED set on a station or on an AP that delivers fewer than 12000 frames a second; and with ENTITY_ACQUIRED or ENTITY_LOCKED when another controller has acquired or locked the entity | M | §5.2 |
+| WL-53 | Answers SET_WIRELESS_CONFIG with the interface's configuration after the command has been applied; with BAD_ARGUMENTS for a set reserved bit, or for CLASS_A_ALLOWED set on a station or on an AP that delivers fewer than 12000 frames a second; and with ENTITY_LOCKED when another controller has locked the entity, or ENTITY_ACQUIRED when another controller has acquired the entity of an AP | M | §5.2 |
 | WL-54 | AP applies a change of CLASS_A_ALLOWED to streams already declared by running admission again, and does not keep the flag across restarts | M | §5.2 |
 | WL-55 | AP implements SET_WIRELESS_CONFIG; a station that does not implement it answers NOT_IMPLEMENTED | M | §5.2 |
 | WL-56 | Mode A over FTM: station requests the log -5 burst parameters | R | §2.3 |

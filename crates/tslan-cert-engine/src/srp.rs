@@ -719,8 +719,9 @@ pub struct FrameContext {
     pub stream_id: u64,
     /// The AVTP sequence number.
     pub sequence: u8,
-    /// The frame's presentation time, the low 32 bits of the tester's
-    /// time 2 ms ahead.
+    /// The frame's presentation time, the low 32 bits of the domain 0
+    /// time it was due at plus the stream's
+    /// [`transit`](TesterStream::transit).
     pub timestamp: u32,
     /// Frames sent before this one.
     pub index: u64,
@@ -739,6 +740,11 @@ pub struct TesterStream {
     pub format: StreamFormat,
     /// The time between frames.
     pub interval: Nanos,
+    /// The times between frames, over and over, for a stream whose frames
+    /// are not evenly spaced; empty when `interval` holds throughout.
+    pub gaps: Vec<Nanos>,
+    /// How far ahead of its frames their presentation times are.
+    pub transit: Nanos,
     /// Builds each frame's AVTPDU.
     pub builder: PayloadBuilder,
     sending: bool,
@@ -787,6 +793,8 @@ impl TesterStream {
             declaration,
             format,
             interval,
+            gaps: Vec::new(),
+            transit: 2 * MILLISECOND,
             builder,
             sending: false,
             sequence: 0,
@@ -815,6 +823,12 @@ impl TesterStream {
             layout.interval(),
             aaf_builder(layout),
         )
+    }
+
+    /// The time from the next frame to the one after it.
+    fn gap(&self) -> Nanos {
+        let place = usize::try_from(self.sent).unwrap_or(0) % self.gaps.len().max(1);
+        self.gaps.get(place).copied().unwrap_or(self.interval)
     }
 
     /// The stream's ID: the tester's MAC address and its unique ID.
@@ -1455,25 +1469,39 @@ impl SrpPeer {
         Ok(control)
     }
 
+    /// The domain 0 time when the tester's clock reads `local`: its own
+    /// grandmaster's while it leads the domain, else its clock's.
+    pub fn domain0_time(&self, local: Nanos) -> Nanos {
+        self.domain0
+            .as_ref()
+            .map_or(local, |grandmaster| grandmaster.time(local))
+    }
+
     /// Sends the frames of the tester's streams that are due, and no more
-    /// than a few late ones.
+    /// than a few late ones, or a millisecond's worth.
     fn send_streams(&mut self, harness: &mut dyn Harness) -> Result<(), HarnessError> {
-        const MOST_LATE: u32 = 4;
+        const MOST_LATE: Nanos = 4;
         let mac = self.mac;
         let port = self.port;
+        let grandmaster = self.domain0.as_ref();
         for stream in &mut self.streams {
+            let most_late = MOST_LATE.max(MILLISECOND / 2 / stream.interval.max(1));
             let mut late = 0;
             while stream.sending && stream.next_due <= harness.now() {
                 let now = harness.now();
-                if late >= MOST_LATE {
+                if late >= most_late {
                     // Too far behind: start again from now.
                     stream.next_due = now + stream.interval;
                     break;
                 }
+                let time = grandmaster.map_or(stream.next_due, |grandmaster| {
+                    grandmaster.time(stream.next_due)
+                });
+                let gap = stream.gap();
                 let context = FrameContext {
                     stream_id: stream.stream_id(),
                     sequence: stream.sequence,
-                    timestamp: (now + 2 * MILLISECOND) as u32,
+                    timestamp: (time + stream.transit) as u32,
                     index: stream.sent,
                 };
                 let avtpdu = (stream.builder)(&context);
@@ -1492,7 +1520,7 @@ impl SrpPeer {
                 harness.send(port, &frame)?;
                 stream.sequence = stream.sequence.wrapping_add(1);
                 stream.sent += 1;
-                stream.next_due += stream.interval;
+                stream.next_due += gap;
                 late += 1;
             }
         }
@@ -1997,6 +2025,106 @@ mod tests {
         fn handle_transmitted(&mut self, _now: Nanos, _token: u64, _out: &mut Vec<Emission>) {}
 
         fn set_link(&mut self, _now: Nanos, _port: PortIndex, _up: bool) {}
+    }
+
+    /// A tester stream whose frames carry only their presentation time.
+    fn timed_stream(mac: MacAddress) -> TesterStream {
+        TesterStream::new(
+            mac,
+            0,
+            class_domain(SrClass::B),
+            StreamFormat(0),
+            64,
+            MILLISECOND,
+            Box::new(|context| context.timestamp.to_be_bytes().to_vec()),
+        )
+    }
+
+    /// Records when each stream frame came and what it carries.
+    #[derive(Default)]
+    struct Recorder(std::rc::Rc<std::cell::RefCell<Vec<(Nanos, u32)>>>);
+
+    impl SimDevice for Recorder {
+        fn mac(&self, _port: PortIndex) -> MacAddress {
+            MacAddress([2, 0, 0, 0, 0, 9])
+        }
+
+        fn poll_timeout(&self) -> Option<Nanos> {
+            None
+        }
+
+        fn handle_timeout(&mut self, _now: Nanos, _out: &mut Vec<Emission>) {}
+
+        fn handle_frame(
+            &mut self,
+            now: Nanos,
+            _port: PortIndex,
+            frame: &Frame,
+            _out: &mut Vec<Emission>,
+        ) {
+            if let Some(inner) = inner(frame).filter(|inner| inner.tag.is_some())
+                && let Some(timestamp) = inner.payload.first_chunk()
+            {
+                self.0
+                    .borrow_mut()
+                    .push((now, u32::from_be_bytes(*timestamp)));
+            }
+        }
+
+        fn handle_transmitted(&mut self, _now: Nanos, _token: u64, _out: &mut Vec<Emission>) {}
+
+        fn set_link(&mut self, _now: Nanos, _port: PortIndex, _up: bool) {}
+    }
+
+    /// The frames a stream sends in 10 ms, by a tester that leads domain 0
+    /// or not.
+    fn sent_frames(leads: bool, change: impl Fn(&mut TesterStream)) -> (Nanos, Vec<(Nanos, u32)>) {
+        let recorder = Recorder::default();
+        let frames = recorder.0.clone();
+        let mut harness = SimHarness::new(Box::new(recorder), SimConfig::default());
+        let mut peer = SrpPeer::new(&harness, 0).without_gptp();
+        if leads {
+            peer = peer.with_domain0_grandmaster(&harness);
+        }
+        let mut stream = timed_stream(harness.mac(0));
+        change(&mut stream);
+        let now = harness.now();
+        stream.sending = true;
+        stream.next_due = now;
+        peer.streams.push(stream);
+        peer.run_for(&mut harness, 10 * MILLISECOND)
+            .expect("harness");
+        let offset = peer.domain0_time(now) - now;
+        let taken = frames.borrow().clone();
+        (offset, taken)
+    }
+
+    #[test]
+    fn presentation_times_are_in_the_domain_0_time_the_tester_gives() {
+        let delay = SimConfig::default().link_delay;
+        for (leads, transit) in [
+            (true, 2 * MILLISECOND),
+            (true, 50 * MILLISECOND),
+            (false, 0),
+        ] {
+            let (offset, frames) = sent_frames(leads, |stream| stream.transit = transit);
+            assert_eq!(offset != 0, leads);
+            assert!(frames.len() >= 10);
+            for (arrival, timestamp) in frames {
+                assert_eq!(timestamp, (arrival - delay + offset + transit) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_with_uneven_frames_repeats_its_gaps() {
+        let gaps = [MILLISECOND, 2 * MILLISECOND];
+        let (_, frames) = sent_frames(false, |stream| stream.gaps = gaps.to_vec());
+        let between: Vec<Nanos> = frames
+            .windows(2)
+            .map(|pair| pair[1].0 - pair[0].0)
+            .collect();
+        assert_eq!(between[..4], [gaps[0], gaps[1], gaps[0], gaps[1]]);
     }
 
     #[test]

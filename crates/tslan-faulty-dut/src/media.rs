@@ -1,7 +1,6 @@
 //! Audio and video in the simulated DUT, for the Basic Audio, Extended
 //! Audio and Basic Video profiles: the formats its stream inputs and
-//! outputs list, the frame rate its VIDEO_CLUSTER reports, the audio and
-//! video its talker sends, and a fault for each media requirement a test
+//! outputs list, the audio and video its talker sends, and a fault for each media requirement a test
 //! checks.
 //!
 //! A DUT whose PICS claims a media profile answers READ_DESCRIPTOR of its
@@ -9,30 +8,37 @@
 //! profiles ask of it, and its stream outputs send through the payloads
 //! here: AAF with a tone in the channels its talker uses, or video made as
 //! the Basic Video Profile says, one frame each frame period, each frame's
-//! AVTPDUs one a Class B interval.
+//! AVTPDUs spread evenly over the Class B intervals. Raw video is in
+//! `media_raw`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
-use atdecc::descriptor::{DescriptorType, SamplingRate, StreamFlags};
-use atdecc::{AemCommandType, AemStatus, StreamFormat};
+use atdecc::StreamFormat;
+use atdecc::descriptor::{DescriptorType, StreamFlags};
 use avb_stream::aaf;
 use tslan_cert_engine::media;
 use tslan_cert_engine::media_audio::{
-    self, AafFormat, BASIC_RATE, EXTENDED_RATES, aaf_24_in_32, table_formats,
+    self, AafFormat, BASIC_RATE, EXTENDED_RATES, aaf_24_in_32, at_both_depths, table_formats,
 };
+use tslan_cert_engine::media_model::Direction;
+use tslan_cert_engine::media_raw::RawFormat;
 use tslan_cert_engine::media_video::{
     self, CLASS_B_INTERVAL, H264Packing, JpegPacking, MOST_AVTPDU, RESTART_TYPES, SIZE_720P,
     SIZE_1080P, SpsShape, VideoContent, VideoPlan, h264_stream_format, mjpeg_format,
     mjpeg_stream_format,
 };
 use tslan_cert_engine::pics::{
-    AudioPics, DeviceInfo, Pics, PictureSize, Role, SrClass, StreamPortPics, StreamsPics, VideoPics,
+    AudioPics, DeviceInfo, PairedAudioPics, Pics, PictureSize, Restart, Role, SrClass,
+    StreamPortPics, StreamsPics, VideoPics,
 };
 use tslan_cert_engine::playback::{self, AudioRecording};
-use tslan_cert_engine::{MILLISECOND, Nanos, SECOND, Verdict};
+use tslan_cert_engine::video_limits::{LinkRow, SIZE_240P, lowest_level};
+use tslan_cert_engine::{Nanos, SECOND, Verdict};
 
 use crate::claim;
-use crate::entity::{EntityModel, target};
+use crate::entity::EntityModel;
+use crate::media_audio_entity::{self, VideoChoice, model_fault};
+use crate::media_raw::{self, RawPayload, VideoFault};
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
 
@@ -95,10 +101,10 @@ pub enum MediaFault {
     WideReservation,
     /// BV-14: each MJPEG frame's AVTPDUs in a burst, 12 µs apart.
     BurstyVideo,
-    /// BV-16: MJPEG sent at 1080p from an output that lists 720p only,
+    /// BV-16: MJPEG in 1080p from an output that lists 720p only,
     /// though the PICS offers 1080p too.
     UnlistedSize,
-    /// BV-17: the VIDEO_CLUSTER reports 25 frames a second for a stream
+    /// BV-17: the VIDEO_CLUSTER reports 60 frames a second for a stream
     /// of 30.
     WrongFrameRate,
     /// BV-20: MJPEG accepted at 1080p only.
@@ -256,7 +262,7 @@ impl FaultKind for MediaFault {
             Self::WideReservation => "reserves 1600-octet AVTPDUs for its 1080p video",
             Self::BurstyVideo => "sends each MJPEG frame's AVTPDUs in a burst",
             Self::UnlistedSize => "sends MJPEG at 1080p from an output that lists 720p only",
-            Self::WrongFrameRate => "reports 25 frames a second for a stream of 30",
+            Self::WrongFrameRate => "reports 60 frames a second for a stream of 30",
             Self::No720pAccepted => "lists MJPEG inputs at 1080p only",
             Self::OneTypeAt1080p => "lists MJPEG inputs at 1080p in type 1 only",
             Self::ClassBAtClassARate => "sends a Class B stream in 6-sample frames, 8000 a second",
@@ -272,6 +278,13 @@ impl FaultKind for MediaFault {
                 Verdict::Warn
             }
             _ => Verdict::Fail,
+        }
+    }
+
+    fn still_passes(&self) -> &'static [&'static str] {
+        match self {
+            Self::HighProfile => &["BV-07.2"],
+            _ => &[],
         }
     }
 
@@ -337,19 +350,29 @@ impl FaultKind for MediaFault {
                 video_talker_with(vec![h264_stream_format(), mjpeg_720p])
             }
             Self::No720pAccepted => {
-                let mut pics = video_listener_with(mjpeg_stream_format(0, SIZE_1080P));
-                pics.video.mjpeg_sizes = [PictureSize::Hd1080].into();
+                let mut pics = video_listener_with(1_000, mjpeg_stream_format(0, SIZE_1080P));
+                pics.video.mjpeg_sizes = [PictureSize::Qvga240, PictureSize::Hd1080].into();
                 pics
             }
-            Self::OneTypeAt1080p => video_listener(),
+            // On a slow link, where 1080p is not required of it.
+            Self::OneTypeAt1080p => {
+                let mut pics = video_listener_at(100);
+                pics.video.mjpeg_sizes.insert(PictureSize::Hd1080);
+                pics
+            }
             Self::ClassBAtClassARate => {
                 basic_audio_with(SrClass::B, class_a_stereo, class_b_stereo)
             }
             Self::NoH264Offered => {
                 let mut pics = video_talker_with(vec![mjpeg_720p]);
                 pics.video.h264 = false;
+                pics.video.h264_sizes.clear();
                 pics
             }
+            Self::UnlistedSize => video_talker_with(vec![
+                mjpeg_stream_format(1, SIZE_1080P),
+                h264_stream_format(),
+            ]),
             // Its MJPEG goes at 1080p, so that its 720p H.264 shows the
             // 720p reservation only BV-30 is about.
             Self::WideReservation => video_talker_with(vec![
@@ -363,10 +386,11 @@ impl FaultKind for MediaFault {
             | Self::FullRangeUndescribed
             | Self::TvEverywhere
             | Self::StapB
-            | Self::UnlistedSize
             | Self::WrongFrameRate
             | Self::NonSquarePixels
-            | Self::FullReservationAt720p => video_talker(),
+            | Self::FullReservationAt720p => {
+                video_talker_with(vec![mjpeg_720p, h264_stream_format()])
+            }
         }
     }
 }
@@ -387,7 +411,8 @@ const OPERATOR_LISTENS: Nanos = SECOND;
 
 impl FaultyDut {
     /// What its outputs played from `from` to `to`: a voice endpoint's own
-    /// sound, or else output 1 plays input 1's channel 1, and so on.
+    /// sound, or else the channels of input 1 mapped to them, output 1
+    /// playing channel 1 at first, and so on.
     pub(crate) fn played_outputs(&self, from: Nanos, to: Nanos) -> Option<AudioRecording> {
         if let Some(recording) = self.local_sound_recording(from, to) {
             return Some(recording);
@@ -400,6 +425,7 @@ impl FaultyDut {
         let layout = aaf::Layout::of(input.format)?;
         let channels = usize::from(layout.channels);
         let skipped = usize::from(fault(self.fault) == Some(MediaFault::ListenerSkipsFirst));
+        let sources = self.played_channels(0, outputs);
         let mut recording = AudioRecording {
             rate: layout.sample_rate,
             channels: vec![Vec::new(); outputs],
@@ -410,8 +436,9 @@ impl FaultyDut {
             .filter(|(time, _)| (from..=to).contains(time))
         {
             for samples in words.chunks_exact(channels) {
-                for (output, played) in recording.channels.iter_mut().enumerate() {
-                    let word = samples.get(output + skipped).copied().unwrap_or(0);
+                for (source, played) in sources.iter().zip(&mut recording.channels) {
+                    let word = source.and_then(|channel| samples.get(channel + skipped));
+                    let word = word.copied().unwrap_or(0);
                     played.push((f64::from(word) / 2_147_483_648.0) as f32);
                 }
             }
@@ -448,7 +475,7 @@ impl FaultyDut {
 // The sample PICS
 
 /// A device of this name.
-fn named(name: &str) -> DeviceInfo {
+pub(crate) fn named(name: &str) -> DeviceInfo {
     DeviceInfo {
         name: name.to_owned(),
         ..DeviceInfo::default()
@@ -456,7 +483,7 @@ fn named(name: &str) -> DeviceInfo {
 }
 
 /// A stream input or output of `class` in `format`.
-fn port(class: SrClass, format: StreamFormat) -> StreamPortPics {
+pub(crate) fn port(class: SrClass, format: StreamFormat) -> StreamPortPics {
     StreamPortPics {
         class: Some(class),
         format: format!("{:#018x}", format.0),
@@ -472,7 +499,7 @@ pub fn basic_audio() -> Pics {
 
 /// [`basic_audio`] with an output and an input of `class` in the formats
 /// given.
-fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -> Pics {
+pub(crate) fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -> Pics {
     Pics {
         device: named("basic audio endpoint"),
         profiles: vec![claim("avb_core"), claim("audio_basic")],
@@ -489,6 +516,7 @@ fn basic_audio_with(class: SrClass, output: StreamFormat, input: StreamFormat) -
             inputs: vec![port(class, input)],
             ..StreamsPics::default()
         },
+        restart: Restart::AtdeccReboot,
         ..Pics::endpoint()
     }
 }
@@ -538,59 +566,100 @@ fn extended_audio_with(streams: [(SrClass, StreamFormat); 3]) -> Pics {
     pics
 }
 
-/// A Basic Video talker at 30 frames a second: MJPEG of type 1 at 720p
-/// from its first stream output, H.264 from its second.
+/// A Basic Video talker at 30 frames a second on a 1 Gb/s link: MJPEG of
+/// type 1 at 720p from its first stream output, H.264 from its second, raw
+/// 240p in Class A from its third, and MJPEG at 1080p, two frames an
+/// interval, from its fourth.
 pub fn video_talker() -> Pics {
-    video_talker_with(vec![
+    let mut pics = video_talker_with(vec![
         mjpeg_stream_format(1, SIZE_720P),
         h264_stream_format(),
-    ])
+    ]);
+    pics.streams
+        .outputs
+        .push(port(SrClass::B, mjpeg_stream_format(1, SIZE_1080P)));
+    pics
 }
 
-/// [`video_talker`] with Class B stream outputs in the formats given.
-fn video_talker_with(outputs: Vec<StreamFormat>) -> Pics {
+/// A talker as [`video_talker`] with Class B stream outputs in the formats
+/// given, then its raw one.
+pub(crate) fn video_talker_with(outputs: Vec<StreamFormat>) -> Pics {
+    let mut outputs: Vec<StreamPortPics> = outputs
+        .into_iter()
+        .map(|format| port(SrClass::B, format))
+        .collect();
+    outputs.push(media_raw::raw_output());
     Pics {
         device: named("video talker"),
         profiles: vec![claim("avb_core"), claim("video_basic")],
         roles: [Role::Talker].into(),
-        sr_classes: [SrClass::B].into(),
+        sr_classes: [SrClass::A, SrClass::B].into(),
         video: VideoPics {
             mjpeg_sizes: [PictureSize::Hd720, PictureSize::Hd1080].into(),
+            raw_sizes: [PictureSize::Qvga240].into(),
+            h264_sizes: [PictureSize::Hd720, PictureSize::Hd1080].into(),
             h264: true,
             mjpeg_restart_markers: true,
             frame_rate: 30,
+            link_rate_mbps: 1_000,
             ..VideoPics::default()
         },
         streams: StreamsPics {
-            outputs: outputs
-                .into_iter()
-                .map(|format| port(SrClass::B, format))
-                .collect(),
+            outputs,
             ..StreamsPics::default()
         },
         ..Pics::endpoint()
     }
 }
 
-/// A Basic Video listener of MJPEG and H.264 at both picture sizes. Its
-/// first stream input is AAF, for its sound, as AVB Core's listener tests
-/// send AAF to the first input.
+/// The association ID the video listener shares with the entity that
+/// plays its sound.
+const ASSOCIATION_ID: &str = "0x02005e0000000001";
+
+/// A Basic Video listener on a 1 Gb/s link, which presents whole pictures,
+/// of MJPEG, H.264 and raw video at the sizes the profile asks for, one
+/// entity of an association. Its first stream input is AAF, which
+/// accompanies no video, as AVB Core's listener tests send AAF to the
+/// first input.
 pub fn video_listener() -> Pics {
-    video_listener_with(mjpeg_stream_format(0, SIZE_720P))
+    video_listener_at(1_000)
 }
 
-/// [`video_listener`] with its MJPEG input in `mjpeg`.
-fn video_listener_with(mjpeg: StreamFormat) -> Pics {
+/// [`video_listener`] on a link of `link_rate_mbps`, with the picture sizes
+/// the profile asks for at that rate.
+pub fn video_listener_at(link_rate_mbps: u32) -> Pics {
+    video_listener_with(link_rate_mbps, mjpeg_stream_format(0, SIZE_720P))
+}
+
+/// [`video_listener_at`] with its MJPEG input in `mjpeg`.
+fn video_listener_with(link_rate_mbps: u32, mjpeg: StreamFormat) -> Pics {
+    let row = LinkRow::of(link_rate_mbps);
+    let up_to = |largest: (u16, u16)| {
+        [
+            PictureSize::Qvga240,
+            PictureSize::Hd720,
+            PictureSize::Hd1080,
+            PictureSize::Uhd2160,
+        ]
+        .into_iter()
+        .filter(move |size| size.pixels() <= largest)
+    };
+    let largest = row.listener_largest();
     Pics {
         device: named("video listener"),
         profiles: vec![claim("avb_core"), claim("video_basic")],
         roles: [Role::Listener].into(),
         sr_classes: [SrClass::B].into(),
         video: VideoPics {
-            mjpeg_sizes: [PictureSize::Hd720, PictureSize::Hd1080].into(),
+            mjpeg_sizes: up_to(largest.min(SIZE_1080P)).collect(),
+            raw_sizes: up_to(row.listener_raw().size).collect(),
+            h264_sizes: up_to(largest)
+                .filter(|size| *size != PictureSize::Qvga240)
+                .collect(),
             h264: true,
-            mjpeg_restart_markers: false,
-            frame_rate: 0,
+            whole_pictures: true,
+            link_rate_mbps,
+            association_id: ASSOCIATION_ID.to_owned(),
             ..VideoPics::default()
         },
         streams: StreamsPics {
@@ -598,6 +667,7 @@ fn video_listener_with(mjpeg: StreamFormat) -> Pics {
                 port(SrClass::B, aaf_24_in_32(BASIC_RATE, SrClass::B, 2)),
                 port(SrClass::B, mjpeg),
                 port(SrClass::B, h264_stream_format()),
+                port(SrClass::B, media_raw::raw(SIZE_240P, 30).stream_format()),
             ],
             ..StreamsPics::default()
         },
@@ -605,14 +675,88 @@ fn video_listener_with(mjpeg: StreamFormat) -> Pics {
     }
 }
 
-/// The media samples: Basic Audio, Extended Audio, a video talker and a
-/// video listener.
+/// A camera with a microphone and a display with a speaker in one
+/// device, which claims Basic Video and Basic Audio: an AAF stream, an
+/// MJPEG, an H.264 and a raw stream each way, the audio accompanying every
+/// video stream. It also sends MJPEG at 1080p, two frames an interval.
+pub fn av_endpoint() -> Pics {
+    let streams = |mjpeg| {
+        [
+            aaf_24_in_32(BASIC_RATE, SrClass::B, 2),
+            mjpeg,
+            h264_stream_format(),
+            media_raw::raw(SIZE_240P, 30).stream_format(),
+        ]
+        .map(|format| port(SrClass::B, format))
+        .to_vec()
+    };
+    let mut paired_audio: Vec<PairedAudioPics> = Direction::BOTH
+        .into_iter()
+        .flat_map(|direction| {
+            [1, 2, 3].map(|video_stream| PairedAudioPics {
+                direction,
+                video_stream,
+                audio_streams: vec![0],
+            })
+        })
+        .collect();
+    paired_audio.push(PairedAudioPics {
+        direction: Direction::Output,
+        video_stream: 4,
+        audio_streams: vec![0],
+    });
+    let mut pics = basic_audio();
+    pics.device = named("audio and video endpoint");
+    pics.profiles.push(claim("video_basic"));
+    pics.video = VideoPics {
+        mjpeg_sizes: [
+            PictureSize::Qvga240,
+            PictureSize::Hd720,
+            PictureSize::Hd1080,
+        ]
+        .into(),
+        raw_sizes: [PictureSize::Qvga240, PictureSize::Hd720].into(),
+        h264_sizes: [PictureSize::Hd720, PictureSize::Hd1080].into(),
+        h264: true,
+        mjpeg_restart_markers: false,
+        frame_rate: 30,
+        link_rate_mbps: 1_000,
+        paired_audio,
+        ..VideoPics::default()
+    };
+    pics.streams.outputs = streams(mjpeg_stream_format(1, SIZE_720P));
+    pics.streams.outputs[3] = media_raw::raw_output();
+    pics.streams
+        .outputs
+        .push(port(SrClass::B, mjpeg_stream_format(1, SIZE_1080P)));
+    pics.streams.inputs = streams(mjpeg_stream_format(0, SIZE_720P));
+    pics
+}
+
+/// A Basic Video talker and listener on a 2.5 Gb/s link.
+pub(crate) fn fast_video_endpoint() -> Pics {
+    let mut pics = video_listener_at(2_500);
+    let talker = video_talker();
+    pics.device = named("2.5 Gb/s video endpoint");
+    pics.roles.insert(Role::Talker);
+    pics.sr_classes = talker.sr_classes;
+    pics.streams.outputs = talker.streams.outputs;
+    pics.video.frame_rate = talker.video.frame_rate;
+    pics
+}
+
+/// The media samples: Basic Audio, Extended Audio, a video talker, a video
+/// listener on a fast and a slow link, a faster video endpoint, and an
+/// endpoint of audio and video.
 pub(crate) fn sample_pics() -> Vec<Pics> {
     vec![
         basic_audio(),
         extended_audio(),
         video_talker(),
         video_listener(),
+        video_listener_at(100),
+        fast_video_endpoint(),
+        av_endpoint(),
     ]
 }
 
@@ -620,7 +764,7 @@ pub(crate) fn sample_pics() -> Vec<Pics> {
 // The formats its descriptors list
 
 /// Whether the PICS claims a media profile, so the DUT lists its formats.
-fn media_profiles(pics: &Pics) -> bool {
+pub(crate) fn media_profiles(pics: &Pics) -> bool {
     ["audio_basic", "audio_extended", "video_basic"]
         .iter()
         .any(|key| pics.claims(key))
@@ -653,18 +797,21 @@ fn packed(formats: Vec<StreamFormat>, pick: impl Fn(&AafFormat) -> bool) -> Vec<
         .collect()
 }
 
-/// The AAF formats an audio stream lists.
-fn audio_formats(pics: &Pics, fault: Option<MediaFault>) -> Vec<StreamFormat> {
-    let mut formats = table_formats(BASIC_RATE);
+/// The AAF formats an audio stream lists, each at both bit depths.
+fn audio_formats(pics: &Pics, dut_fault: Option<Fault>) -> Vec<StreamFormat> {
+    let mut formats = at_both_depths(table_formats(BASIC_RATE));
     if pics.claims("audio_extended") {
         for rate in EXTENDED_RATES {
-            formats.extend(table_formats(rate));
+            formats.extend(at_both_depths(table_formats(rate)));
         }
     }
     let basic = |found: &AafFormat| found.rate == BASIC_RATE;
     let class_a = |found: &AafFormat| found.class() == Some(SrClass::A);
-    match fault {
-        Some(MediaFault::PackedSamples) => packed(formats, basic),
+    let mut formats = media_audio_entity::listed_depths(formats, model_fault(dut_fault));
+    match fault(dut_fault) {
+        Some(MediaFault::PackedSamples) => {
+            packed(formats, |found| basic(found) && found.is_24_in_32())
+        }
         Some(MediaFault::NoClassB) => without(formats, |found| {
             basic(found) && found.class() == Some(SrClass::B)
         }),
@@ -678,10 +825,16 @@ fn audio_formats(pics: &Pics, fault: Option<MediaFault>) -> Vec<StreamFormat> {
             basic(found) && class_a(found) && found.channels == 16
         }),
         Some(MediaFault::OversizeAudio) => {
-            formats.push(aaf_24_in_32(BASIC_RATE, SrClass::B, 32));
+            formats.extend(at_both_depths(vec![aaf_24_in_32(
+                BASIC_RATE,
+                SrClass::B,
+                32,
+            )]));
             formats
         }
-        Some(MediaFault::PackedHighRates) => packed(formats, |found| !basic(found)),
+        Some(MediaFault::PackedHighRates) => {
+            packed(formats, |found| !basic(found) && found.is_24_in_32())
+        }
         Some(MediaFault::NoClassAAt192) => {
             without(formats, |found| found.rate == 192_000 && class_a(found))
         }
@@ -708,23 +861,20 @@ fn interlaced(format: StreamFormat) -> StreamFormat {
 }
 
 /// The picture sizes the PICS offers or accepts MJPEG at.
-fn picture_sizes(pics: &Pics) -> Vec<(u16, u16)> {
-    pics.video
-        .mjpeg_sizes
-        .iter()
-        .map(|size| match size {
-            PictureSize::Hd720 => SIZE_720P,
-            PictureSize::Hd1080 => SIZE_1080P,
-        })
-        .collect()
+pub(crate) fn picture_sizes(pics: &Pics) -> Vec<(u16, u16)> {
+    media_raw::sizes(&pics.video.mjpeg_sizes).collect()
 }
 
 /// The video formats a stream output lists, `current` among them.
 fn video_output_formats(
     pics: &Pics,
     current: StreamFormat,
-    fault: Option<MediaFault>,
+    dut_fault: Option<Fault>,
 ) -> Vec<StreamFormat> {
+    if let Some(raw) = RawFormat::of(current) {
+        return media_raw::raw_output_formats(pics, raw, media_raw::fault(dut_fault));
+    }
+    let fault = fault(dut_fault);
     if media_video::is_h264(current) {
         return vec![current];
     }
@@ -746,7 +896,8 @@ fn video_output_formats(
 }
 
 /// The video formats a stream input lists.
-fn video_input_formats(pics: &Pics, fault: Option<MediaFault>) -> Vec<StreamFormat> {
+fn video_input_formats(pics: &Pics, dut_fault: Option<Fault>) -> Vec<StreamFormat> {
+    let fault = fault(dut_fault);
     let mut formats = Vec::new();
     for size in picture_sizes(pics) {
         let kinds: &[u8] = if fault == Some(MediaFault::OneTypeAt1080p) && size == SIZE_1080P {
@@ -759,49 +910,34 @@ fn video_input_formats(pics: &Pics, fault: Option<MediaFault>) -> Vec<StreamForm
     if pics.video.h264 {
         formats.push(h264_stream_format());
     }
+    formats.extend(media_raw::raw_input_formats(
+        pics,
+        media_raw::fault(dut_fault),
+    ));
     formats
 }
 
 impl FaultyDut {
     /// The formats a media DUT's stream input or output lists, the current
-    /// one first if the others leave it out.
-    fn media_formats(
+    /// one first if the others leave it out, but for the unlisted-size
+    /// fault.
+    pub(crate) fn media_formats(
         &self,
         descriptor_type: DescriptorType,
         current: StreamFormat,
     ) -> Vec<StreamFormat> {
-        let fault = fault(self.fault);
         let mut formats = if !current.is_video() {
-            audio_formats(&self.pics, fault)
+            audio_formats(&self.pics, self.fault)
         } else if descriptor_type == DescriptorType::STREAM_OUTPUT {
-            video_output_formats(&self.pics, current, fault)
+            video_output_formats(&self.pics, current, self.fault)
         } else {
-            video_input_formats(&self.pics, fault)
+            video_input_formats(&self.pics, self.fault)
         };
-        if !formats.contains(&current) {
+        let unlisted = fault(self.fault) == Some(MediaFault::UnlistedSize) && current.is_video();
+        if !formats.contains(&current) && !unlisted {
             formats.insert(0, current);
         }
         formats
-    }
-
-    /// Whether the media module answers this AEM command: GET_SAMPLING_RATE
-    /// of a VIDEO_CLUSTER, for a DUT that claims the Basic Video Profile.
-    pub(crate) fn answers_media_command(
-        &self,
-        command_type: AemCommandType,
-        payload: &[u8],
-    ) -> bool {
-        command_type == AemCommandType::GET_SAMPLING_RATE
-            && self.pics.claims("video_basic")
-            && target(payload).is_some_and(|(descriptor_type, _)| {
-                descriptor_type == DescriptorType::VIDEO_CLUSTER
-            })
-    }
-
-    /// The answer to an AEM command [`Self::answers_media_command`] takes.
-    pub(crate) fn media_aem_response(&self, payload: &[u8]) -> (AemStatus, Vec<u8>) {
-        self.video_cluster_rate(payload)
-            .unwrap_or((AemStatus::NO_SUCH_DESCRIPTOR, payload.to_vec()))
     }
 
     /// Adds its STREAM_INPUTs and STREAM_OUTPUTs to `model`, each with
@@ -838,12 +974,16 @@ impl FaultyDut {
         };
         let video_class_a =
             current.is_video() && fault(self.fault) == Some(MediaFault::VideoClassA);
-        let flags = if class == SrClass::B && !video_class_a {
+        let formats = self.media_formats(descriptor_type, current);
+        let flags = if !current.is_video() {
+            media_audio_entity::audio_flags(&formats, model_fault(self.fault))
+        } else if class == SrClass::A && RawFormat::of(current).is_some() {
+            StreamFlags(StreamFlags::CLASS_A.0 | StreamFlags::CLASS_B.0)
+        } else if class == SrClass::B && !video_class_a {
             StreamFlags::CLASS_B
         } else {
             StreamFlags::CLASS_A
         };
-        let formats = self.media_formats(descriptor_type, current);
         Some(media::stream_descriptor(
             descriptor_type,
             index,
@@ -852,22 +992,6 @@ impl FaultyDut {
             current,
             &formats,
         ))
-    }
-
-    /// GET_SAMPLING_RATE of its one VIDEO_CLUSTER: its frame rate.
-    fn video_cluster_rate(&self, payload: &[u8]) -> Option<(AemStatus, Vec<u8>)> {
-        let (_, index) = target(payload)?;
-        if index != 0 {
-            return None;
-        }
-        let rate = if fault(self.fault) == Some(MediaFault::WrongFrameRate) {
-            25
-        } else {
-            30
-        };
-        let mut answer = payload.get(..4)?.to_vec();
-        answer.extend_from_slice(&SamplingRate(rate).0.to_be_bytes());
-        Some((AemStatus::SUCCESS, answer))
     }
 }
 
@@ -889,14 +1013,46 @@ fn payload(
         return None;
     }
     let format = output.stream_format(&pics.audio)?;
-    let fault = fault(dut_fault);
     if format.is_video() {
-        return VideoPayload::new(format, fault)
-            .map(|payload| Box::new(payload) as Box<dyn StreamPayload>);
+        return video_payload(pics, format, VideoChoice::default(), dut_fault);
     }
     let channels = pics.audio.talker_channels.max(1);
-    let shift = u16::from(fault == Some(MediaFault::SecondChannel));
-    TonePayload::new(format, shift..channels + shift)
+    tone_payload(format, 0..channels, dut_fault)
+}
+
+/// Video in `format`, with the frame rate and H.264 picture size a
+/// controller chose.
+pub(crate) fn video_payload(
+    pics: &Pics,
+    format: StreamFormat,
+    choice: VideoChoice,
+    dut_fault: Option<Fault>,
+) -> Option<Box<dyn StreamPayload>> {
+    let video_fault = media_raw::fault(dut_fault);
+    if RawFormat::of(format).is_some() {
+        return RawPayload::new(format, video_fault)
+            .map(|payload| Box::new(payload) as Box<dyn StreamPayload>);
+    }
+    let choice = VideoChoice {
+        size: choice
+            .size
+            .or_else(|| media_raw::sizes(&pics.video.h264_sizes).next()),
+        ..choice
+    };
+    VideoPayload::chosen(format, choice, fault(dut_fault)).map(|payload| {
+        Box::new(payload.of_device(pics, choice.rate, video_fault)) as Box<dyn StreamPayload>
+    })
+}
+
+/// AAF in `format` with a tone in `channels`, or the channels after them
+/// with the second-channel fault.
+pub(crate) fn tone_payload(
+    format: StreamFormat,
+    channels: impl IntoIterator<Item = u16>,
+    dut_fault: Option<Fault>,
+) -> Option<Box<dyn StreamPayload>> {
+    let shift = u16::from(fault(dut_fault) == Some(MediaFault::SecondChannel));
+    TonePayload::new(format, channels.into_iter().map(|channel| channel + shift))
         .map(|payload| Box::new(payload) as Box<dyn StreamPayload>)
 }
 
@@ -905,7 +1061,7 @@ pub struct TonePayload {
     format: StreamFormat,
     layout: aaf::Layout,
     /// The channels the tone is in, from 0.
-    channels: std::ops::Range<u16>,
+    channels: BTreeSet<u16>,
     /// Samples each channel has sent.
     sent: usize,
 }
@@ -913,11 +1069,11 @@ pub struct TonePayload {
 impl TonePayload {
     /// A 1 kHz tone in `channels` of `format`, or None if `format` is not
     /// AAF.
-    pub fn new(format: StreamFormat, channels: std::ops::Range<u16>) -> Option<Self> {
+    pub fn new(format: StreamFormat, channels: impl IntoIterator<Item = u16>) -> Option<Self> {
         Some(Self {
             format,
             layout: aaf::Layout::of(format)?,
-            channels,
+            channels: channels.into_iter().collect(),
             sent: 0,
         })
     }
@@ -940,8 +1096,8 @@ impl StreamPayload for TonePayload {
         let period = usize::try_from(self.layout.sample_rate / 1000)
             .unwrap_or(48)
             .max(2);
-        let channels = self.channels.clone();
-        let tone = move |place: usize, channel: u16| -> i32 {
+        let channels = &self.channels;
+        let tone = |place: usize, channel: u16| -> i32 {
             if !channels.contains(&channel) {
                 return 0;
             }
@@ -967,13 +1123,8 @@ impl StreamPayload for TonePayload {
 /// The largest AVTPDU the talker sends and reserves for a 720p stream.
 const FRAME_SIZE_AT_720P: usize = 1000;
 
-/// How long after the talker sends a frame's first AVTPDU it says the
-/// AVTPDU is to be presented: [`VideoPayload`] takes it back off to find
-/// when the frame started.
-const TALKER_LEAD: Nanos = 2 * MILLISECOND;
-
-/// Video, one frame each frame period, each frame's AVTPDUs one a Class B
-/// interval.
+/// Compressed video, one frame each frame period, each frame's AVTPDUs one
+/// a Class B interval, or two at a picture size over 720p.
 ///
 /// The talker asks for the time between AVTPDUs before it takes each one,
 /// so the payload builds each frame ahead, and its `interval` is the gap
@@ -982,6 +1133,7 @@ pub struct VideoPayload {
     format: StreamFormat,
     plan: VideoPlan,
     max_frame_size: u16,
+    max_interval_frames: u16,
     /// The AVTPDUs of the frame being sent, each with the time to wait
     /// after it.
     queue: VecDeque<(Nanos, Vec<u8>)>,
@@ -989,6 +1141,10 @@ pub struct VideoPayload {
     frames: usize,
     /// When the frame last built started, in gPTP time.
     frame_start: Nanos,
+    /// The next AVTPDU is a frame's first.
+    starts_frame: bool,
+    /// Leave the frame period out of the presentation times.
+    late: bool,
     /// Set `tv` in every AVTPDU.
     tv_everywhere: bool,
 }
@@ -997,6 +1153,16 @@ impl VideoPayload {
     /// The payload of an output in `format`, with the DUT's fault, or None
     /// if `format` is neither MJPEG nor H.264.
     pub fn new(format: StreamFormat, fault: Option<MediaFault>) -> Option<Self> {
+        Self::chosen(format, VideoChoice::default(), fault)
+    }
+
+    /// [`Self::new`] at the frame rate a controller chose, and for H.264
+    /// the picture size.
+    pub(crate) fn chosen(
+        format: StreamFormat,
+        choice: VideoChoice,
+        fault: Option<MediaFault>,
+    ) -> Option<Self> {
         let mut plan = if media_video::is_h264(format) {
             VideoPlan::h264(0)
         } else {
@@ -1010,6 +1176,12 @@ impl VideoPayload {
                 ..VideoPlan::mjpeg(0)
             }
         };
+        if let VideoContent::H264 { shape, .. } = &mut plan.content
+            && let Some(size) = choice.size
+        {
+            shape.size = size;
+            shape.level_idc = lowest_level((size.0.into(), size.1.into()), 30).unwrap_or(40);
+        }
         let mut max_frame_size = u16::try_from(MOST_AVTPDU).unwrap_or(u16::MAX);
         let size = match &plan.content {
             VideoContent::Mjpeg(packing) => packing.size,
@@ -1030,16 +1202,13 @@ impl VideoPayload {
             (Some(MediaFault::OversizeVideo), VideoContent::Mjpeg(packing)) => {
                 packing.room = 1600;
             }
-            (Some(MediaFault::UnlistedSize), VideoContent::Mjpeg(packing)) => {
-                packing.size = SIZE_1080P;
-            }
             (Some(MediaFault::BurstyVideo), VideoContent::Mjpeg(_)) => plan.spacing = 12_000,
             (Some(MediaFault::HighProfile), VideoContent::H264 { shape, .. }) => {
                 *shape = SpsShape {
                     profile_idc: 100,
                     constraints: 0,
                     level_idc: 42,
-                    ..SpsShape::new()
+                    ..*shape
                 };
             }
             (Some(MediaFault::RareIdr), VideoContent::H264 { idr_every, .. }) => *idr_every = 60,
@@ -1062,12 +1231,75 @@ impl VideoPayload {
             format,
             plan,
             max_frame_size,
+            max_interval_frames: 1,
             queue: VecDeque::new(),
             frames: 0,
             frame_start: 0,
+            starts_frame: false,
+            late: false,
             tv_everywhere: fault == Some(MediaFault::TvEverywhere)
                 && mjpeg_format(format).is_some(),
         })
+    }
+
+    /// The payload at the frame rate `chosen`, or that of `pics`, and the
+    /// reservation its link rate allows, with the DUT's fault.
+    fn of_device(mut self, pics: &Pics, chosen: Option<u32>, fault: Option<VideoFault>) -> Self {
+        let rate = match fault {
+            Some(VideoFault::MoreFramesThanRate) => 30,
+            _ => chosen.unwrap_or(pics.video.frame_rate).max(1),
+        };
+        self.plan.period = SECOND / Nanos::from(rate);
+        self.late = fault == Some(VideoFault::LateVideo);
+        let slow_link = LinkRow::of(pics.video.link_rate_mbps) == LinkRow::Mbps100;
+        match &mut self.plan.content {
+            VideoContent::Mjpeg(packing) => {
+                if packing.size > SIZE_720P && !slow_link {
+                    self.max_interval_frames = 2;
+                }
+                if fault == Some(VideoFault::Wide720pInterval) {
+                    const NARROW: u16 = 700;
+                    let less = usize::from(self.max_frame_size - NARROW);
+                    self.max_frame_size = NARROW;
+                    packing.room -= less;
+                    self.max_interval_frames = 2;
+                }
+            }
+            VideoContent::H264 {
+                shape, idr_every, ..
+            } => {
+                if rate < 30 {
+                    *idr_every = rate as usize;
+                }
+                if rate > 30 {
+                    let size = (shape.size.0.into(), shape.size.1.into());
+                    shape.level_idc = lowest_level(size, rate).unwrap_or(shape.level_idc);
+                }
+                if fault == Some(VideoFault::LevelAboveNeed) {
+                    shape.level_idc = 40;
+                }
+            }
+        }
+        if self.plan.spacing == CLASS_B_INTERVAL {
+            self.plan.spacing = CLASS_B_INTERVAL / Nanos::from(self.max_interval_frames);
+        }
+        self
+    }
+
+    /// Moves the presentation times of the frame built ahead to a start at
+    /// `start`.
+    fn start_at(&mut self, start: Nanos) {
+        let moved = (start - self.frame_start) as u32;
+        self.frame_start = start;
+        for (_, avtpdu) in &mut self.queue {
+            if avtpdu[1] & 0x01 != 0
+                && let Some(octets) = avtpdu[12..].first_chunk_mut::<4>()
+            {
+                *octets = u32::from_be_bytes(*octets)
+                    .wrapping_add(moved)
+                    .to_be_bytes();
+            }
+        }
     }
 
     /// Builds the frame that starts at `start`, in gPTP time.
@@ -1075,6 +1307,7 @@ impl VideoPayload {
         let built = media_video::video_frame(&self.plan, self.frames, start);
         self.frames += 1;
         self.frame_start = start;
+        self.starts_frame = true;
         let sends: Vec<Nanos> = built.iter().map(|(after, _)| *after).collect();
         for (place, (after, avtpdu)) in built.into_iter().enumerate() {
             let next = sends.get(place + 1).copied().unwrap_or(self.plan.period);
@@ -1094,13 +1327,42 @@ impl StreamPayload for VideoPayload {
     }
 
     fn interval(&self) -> Nanos {
-        self.queue.front().map_or(CLASS_B_INTERVAL, |(gap, _)| *gap)
+        self.queue
+            .front()
+            .map_or(self.plan.spacing, |(gap, _)| *gap)
+    }
+
+    fn max_interval_frames(&self, _class: SrClass) -> u16 {
+        self.max_interval_frames
+    }
+
+    fn start(&mut self) {
+        self.queue.clear();
+    }
+
+    fn fall_back(&mut self) -> bool {
+        let falls = self.max_interval_frames > 1;
+        if falls {
+            self.max_interval_frames = 1;
+            self.max_frame_size = self.max_frame_size.min(MOST_AVTPDU as u16);
+            self.plan.spacing = CLASS_B_INTERVAL;
+            self.queue.clear();
+        }
+        falls
     }
 
     fn pdu(&mut self, frame: &TalkerFrame) -> Vec<u8> {
+        let start = Nanos::from(frame.presentation) - frame.transit;
+        self.plan.transit = if self.late {
+            frame.transit - self.plan.period
+        } else {
+            frame.transit
+        };
         if self.queue.is_empty() {
-            let presentation = Nanos::from(frame.presentation);
-            self.build(presentation - TALKER_LEAD);
+            self.build(start);
+        }
+        if std::mem::take(&mut self.starts_frame) {
+            self.start_at(start);
         }
         let Some((_, mut avtpdu)) = self.queue.pop_front() else {
             return Vec::new();
@@ -1132,6 +1394,7 @@ mod tests {
             stream_id: 0x0200_5e10_0001_0001,
             sequence,
             presentation,
+            transit: 0,
             uncertain: false,
             index: u64::from(sequence),
         }
@@ -1166,6 +1429,8 @@ mod tests {
             ("audio-extended.toml", extended_audio()),
             ("video-talker.toml", video_talker()),
             ("video-listener.toml", video_listener()),
+            ("av-endpoint.toml", av_endpoint()),
+            ("video-listener-100m.toml", video_listener_at(100)),
         ];
         for (file, sample) in samples {
             let path = format!("{}/../../scripts/pics/{file}", env!("CARGO_MANIFEST_DIR"));

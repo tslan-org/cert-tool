@@ -7,18 +7,21 @@ use std::collections::BTreeMap;
 use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, AcmpStatus, Acmpdu};
 use ::atdecc::{MacAddress as AtdeccMac, StreamId};
 use avb_mrp::mrpdu::Event;
-use avb_mrp::msrp::{self, TalkerDeclaration};
+use avb_mrp::msrp::{self, ListenerState, TalkerDeclaration};
 use tslan_cert_engine::pics::{Advertise, SrClass};
 use tslan_cert_engine::sim::Emission;
-use tslan_cert_engine::srp::class_intervals;
 use tslan_cert_engine::{Nanos, SECOND};
 
 use crate::FaultyDut;
+use crate::media_raw::VideoFault;
 use crate::srp::{SrpFault, VLAN_ETHERTYPE, tagged_avtp};
 use crate::streams::{PROBED_ADVERTISING, STREAM_START_DELAY, StreamOutput, TalkerFrame};
 
 /// The latency the talker declares for itself.
 const TALKER_LATENCY: u32 = 50_000;
+
+/// How long it stays withdrawn before it declares a smaller reservation.
+const WITHDRAWN: Nanos = SECOND;
 
 /// The most frames it sends at once to catch up.
 const MOST_LATE_FRAMES: u32 = 8;
@@ -47,6 +50,9 @@ impl FaultyDut {
         if self.srp_fault() == Some(SrpFault::AdvertisesFirstOutputOnly) && output.index > 0 {
             return false;
         }
+        if now < output.withdrawn_until {
+            return false;
+        }
         match self.pics.streams.advertise {
             Advertise::Always => true,
             Advertise::WhenProbed => now < output.advertise_until,
@@ -55,11 +61,6 @@ impl FaultyDut {
 
     /// The Talker Advertise of `output`.
     pub(crate) fn talker_declaration(&self, output: &StreamOutput) -> TalkerDeclaration {
-        let interval = output.payload.interval().max(1);
-        let frames_per_second = u64::try_from(SECOND / interval).unwrap_or(1);
-        let max_interval_frames = frames_per_second
-            .div_ceil(u64::from(class_intervals(output.class)))
-            .max(1);
         let mut max_frame_size = output.payload.max_frame_size();
         if self.srp_fault() == Some(SrpFault::TspecTooSmall) {
             max_frame_size = max_frame_size.saturating_sub(8);
@@ -69,7 +70,7 @@ impl FaultyDut {
             destination: avb_mrp::MacAddress(output.destination.0),
             vlan_id: output.tag.vlan,
             max_frame_size,
-            max_interval_frames: u16::try_from(max_interval_frames).unwrap_or(u16::MAX),
+            max_interval_frames: output.payload.max_interval_frames(output.class),
             priority: output.tag.priority,
             rank: true,
             accumulated_latency: TALKER_LATENCY,
@@ -80,17 +81,35 @@ impl FaultyDut {
 
     /// Whether a listener that can receive stream output `index` is
     /// registered.
-    fn listener_ready(&self, index: u16) -> bool {
+    pub(crate) fn listener_ready(&self, index: u16) -> bool {
         self.srp
             .listeners
             .get(&self.stream_id(index))
             .is_some_and(|state| state.ready())
     }
 
+    /// Withdraws the outputs whose listener has no bandwidth for them, to
+    /// declare them again with one frame an interval (Basic Video, §4).
+    fn fall_back(&mut self, now: Nanos) {
+        if self.video_fault() == Some(VideoFault::NoFallback) {
+            return;
+        }
+        for index in 0..self.srp.outputs.len() {
+            let unique = u16::try_from(index).unwrap_or(u16::MAX);
+            let refused = self.srp.listeners.get(&self.stream_id(unique))
+                == Some(&ListenerState::AskingFailed);
+            let output = &mut self.srp.outputs[index];
+            if refused && output.payload.fall_back() {
+                output.withdrawn_until = now + WITHDRAWN;
+            }
+        }
+    }
+
     /// Declares its outputs' Talker Advertise, and starts and stops their
     /// streams, after a change.
     pub(crate) fn update_talkers(&mut self, now: Nanos) {
         let fault = self.srp_fault();
+        self.fall_back(now);
         for index in 0..self.srp.outputs.len() {
             let class = self.srp.outputs[index].class;
             let domain = self.class_domain(class);
@@ -110,10 +129,10 @@ impl FaultyDut {
                 let declaration = self.talker_declaration(output);
                 wanted.insert(declaration.stream_id, msrp::talker_value(&declaration));
             }
-            if output.advertise_until > now {
-                expiry = Some(
-                    expiry.map_or(output.advertise_until, |at| at.min(output.advertise_until)),
-                );
+            for until in [output.advertise_until, output.withdrawn_until] {
+                if until > now {
+                    expiry = Some(expiry.map_or(until, |at| at.min(until)));
+                }
             }
         }
         self.srp.next_advertise_expiry = expiry;
@@ -124,6 +143,7 @@ impl FaultyDut {
             let reserved = self.advertises(output, now)
                 && self.listener_ready(unique)
                 && self.class_reaches_neighbor(output.class)
+                && !self.holds_back_pair(unique)
                 && (fault != Some(SrpFault::NeedsConnectTx) || output.connections > 0);
             let keeps_on = fault == Some(SrpFault::StreamsOnAfterLeave) && output.streaming;
             let wanted = output.manual || reserved || keeps_on;
@@ -132,6 +152,7 @@ impl FaultyDut {
                 output.streaming = true;
                 output.next_frame = now + STREAM_START_DELAY;
                 output.sent = 0;
+                output.payload.start();
             } else if !wanted {
                 output.streaming = false;
             }
@@ -153,12 +174,12 @@ impl FaultyDut {
         let bursts = self.srp_fault() == Some(SrpFault::BurstyTalker);
         let uncertain = false;
         let uncertain = uncertain || self.timing_uncertain(now);
-        let local = self.local(now);
+        let time = self.domain0_time(now);
         for index in 0..self.srp.outputs.len() {
             let unique = u16::try_from(index).unwrap_or(u16::MAX);
             let stream_id = self.stream_id(unique);
             let transit = Nanos::from(self.entity.transit_time(unique));
-            let presentation = u64::try_from(local + transit).unwrap_or(0);
+            let presentation = u64::try_from(time + transit).unwrap_or(0);
             let mut frames = Vec::new();
             let output = &mut self.srp.outputs[index];
             let mut late = 0;
@@ -170,6 +191,7 @@ impl FaultyDut {
                         stream_id,
                         sequence: output.sequence,
                         presentation,
+                        transit,
                         uncertain,
                         index: output.sent,
                     };

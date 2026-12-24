@@ -33,6 +33,7 @@ mod bridge_forward;
 mod bridge_gptp;
 mod bridge_mrp;
 mod calling;
+mod core_faults;
 mod domain1;
 mod entity;
 mod gptp;
@@ -40,6 +41,9 @@ mod gptp_domain0;
 mod listener;
 mod lite;
 mod media;
+mod media_audio_entity;
+mod media_entity;
+mod media_raw;
 mod robotics;
 mod srp;
 mod srp_acmp;
@@ -53,10 +57,13 @@ mod wireless;
 
 pub use crate::bridge::{BridgeFault, FaultyBridge};
 pub use crate::calling::{CallFault, person_answered_pics};
+pub use crate::core_faults::CoreFault;
 pub use crate::domain1::Domain1Fault;
 pub use crate::gptp::GptpFault;
 pub use crate::lite::LiteFault;
-pub use crate::media::MediaFault;
+pub use crate::media::{MediaFault, video_listener, video_listener_at, video_talker};
+pub use crate::media_audio_entity::MediaModelFault;
+pub use crate::media_raw::VideoFault;
 pub use crate::robotics::RoboticsFault;
 pub use crate::srp::{SrpFault, advertises_when_probed, many_outputs, stream_endpoint};
 pub use crate::streams::{AafPayload, PayloadBuilder, StreamPayload, TalkerFrame};
@@ -81,10 +88,13 @@ pub enum Fault {
     Srp(SrpFault),
     Wireless(WirelessFault),
     Media(MediaFault),
+    MediaModel(MediaModelFault),
     Voice(VoiceFault),
     Calling(CallFault),
     Bridge(BridgeFault),
     Lite(LiteFault),
+    Core(CoreFault),
+    Video(VideoFault),
 }
 
 /// What a protocol module's faults say about themselves.
@@ -109,6 +119,11 @@ pub trait FaultKind {
     fn also_misses(&self) -> &'static [&'static str] {
         &[]
     }
+    /// The tests of its requirement that check another part of it, which
+    /// it passes.
+    fn still_passes(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 impl Fault {
@@ -122,10 +137,13 @@ impl Fault {
         all.extend(SrpFault::ALL.iter().copied().map(Self::Srp));
         all.extend(WirelessFault::ALL.iter().copied().map(Self::Wireless));
         all.extend(MediaFault::ALL.iter().copied().map(Self::Media));
+        all.extend(MediaModelFault::ALL.iter().copied().map(Self::MediaModel));
         all.extend(VoiceFault::ALL.iter().copied().map(Self::Voice));
         all.extend(CallFault::ALL.iter().copied().map(Self::Calling));
         all.extend(BridgeFault::ALL.iter().copied().map(Self::Bridge));
         all.extend(LiteFault::ALL.iter().copied().map(Self::Lite));
+        all.extend(CoreFault::ALL.iter().copied().map(Self::Core));
+        all.extend(VideoFault::ALL.iter().copied().map(Self::Video));
         all
     }
 
@@ -139,10 +157,13 @@ impl Fault {
             Self::Srp(fault) => fault,
             Self::Wireless(fault) => fault,
             Self::Media(fault) => fault,
+            Self::MediaModel(fault) => fault,
             Self::Voice(fault) => fault,
             Self::Calling(fault) => fault,
             Self::Bridge(fault) => fault,
             Self::Lite(fault) => fault,
+            Self::Core(fault) => fault,
+            Self::Video(fault) => fault,
         }
     }
 
@@ -178,6 +199,11 @@ impl Fault {
     /// The recommendations it also leaves out, whose tests give WARN.
     pub fn also_misses(self) -> &'static [&'static str] {
         self.kind().also_misses()
+    }
+
+    /// The tests of its requirement that it passes.
+    pub fn still_passes(self) -> &'static [&'static str] {
+        self.kind().still_passes()
     }
 }
 
@@ -269,12 +295,16 @@ pub struct FaultyDut {
     domain0: gptp_domain0::Domain0,
     domain1: domain1::Domain1,
     srp: srp::SrpState,
+    media_model: media_audio_entity::MediaModelState,
     voice: Option<voice::VoiceUnit>,
     assistant: Option<voice::Assistant>,
     calling: Option<calling::CallSide>,
     lite: lite::LiteEndpoint,
     /// The output the simulated operator was asked about last, and when.
     tone_question: Option<(Nanos, u16)>,
+    /// The H.264 level the simulated operator was asked about last, and
+    /// when.
+    picture_question: Option<(Nanos, u8)>,
 }
 
 impl FaultyDut {
@@ -300,7 +330,7 @@ impl FaultyDut {
             mac,
             clock_offset: 37 * SECOND + 123_456,
             clock_ppm: 12.5,
-            entity: entity::EntityState::default(),
+            entity: entity::EntityState::new(core_faults::fault(fault)),
             gptp: GptpPort::new(mac, gptp::fault(fault), software_time),
             robotics,
             tscf: tscf::SensorTalker::for_pics(pics, fault),
@@ -308,12 +338,16 @@ impl FaultyDut {
             domain0: gptp_domain0::Domain0::new(pics, gptp::fault(fault)),
             domain1: domain1::Domain1::new(pics, mac, domain1::fault(fault), software_time),
             srp: srp::SrpState::new(&streaming, fault),
+            media_model: media_audio_entity::MediaModelState::default(),
             voice: voice::VoiceUnit::for_pics(pics, fault),
             assistant: voice::Assistant::for_pics(pics, fault),
             calling: calling::CallSide::for_pics(pics, fault),
             lite: lite::LiteEndpoint::new(pics, mac, lite::fault(fault)),
             tone_question: None,
+            picture_question: None,
         };
+        dut.start_media_model();
+        dut.set_video_transit_times();
         dut.number_entity_model();
         dut
     }
@@ -372,6 +406,8 @@ pub mod subtype {
     pub const ACMP: u8 = 0xfc;
     pub const TSCF: u8 = 0x05;
     pub const AAF: u8 = 0x02;
+    pub const CVF: u8 = 0x03;
+    pub const RVF: u8 = 0x07;
     pub const MAAP: u8 = 0xfe;
 }
 
@@ -387,7 +423,7 @@ impl FaultyDut {
             subtype::AECP => self.handle_aecp(now, frame, out),
             subtype::TSCF => self.handle_robotics_frame(now, frame, out),
             subtype::ACMP => self.handle_acmp(now, frame, out),
-            subtype::AAF => self.handle_stream_pdu(now, frame, out),
+            subtype::AAF | subtype::CVF | subtype::RVF => self.handle_stream_pdu(now, frame, out),
             subtype::MAAP => self.handle_robotics_maap(now, frame, out),
             _ => {}
         }
@@ -452,6 +488,9 @@ impl SimDevice for FaultyDut {
         frame: &Frame,
         out: &mut Vec<Emission>,
     ) {
+        if self.srp_restarting(now) || self.robotics_restarting(now) {
+            return;
+        }
         self.handle_lite_frame(now, frame, out);
         match frame.ethertype {
             AVTP_ETHERTYPE => self.handle_avtp(now, frame, out),
@@ -486,6 +525,9 @@ impl SimDevice for FaultyDut {
             | OperatorTask::EndCall
             | OperatorTask::DeclineCall => self.ask_calling_operator(now, task),
             OperatorTask::ConfirmTone { output } => self.ask_listening_operator(now, output),
+            OperatorTask::ConfirmPicture { level_idc, .. } => {
+                self.ask_watching_operator(now, level_idc)
+            }
             OperatorTask::RestartDut => self.power_cycle(now),
             OperatorTask::SetMediaVlan { .. } => self.ask_lite_operator(now, task),
             OperatorTask::ReassociateStation => false,
@@ -498,6 +540,7 @@ impl SimDevice for FaultyDut {
 
     fn operator_answer(&mut self, now: Nanos) -> Option<bool> {
         self.listening_answer(now)
+            .or_else(|| self.watching_answer(now))
             .or_else(|| self.voice_operator_answer(now))
     }
 

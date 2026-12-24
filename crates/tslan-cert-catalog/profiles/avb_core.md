@@ -71,6 +71,7 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | CORE-52 | Sends an unsolicited notification to each registered controller, other than the one that made the change, when its dynamic state changes | M | §5.3 |
 | CORE-53 | Sends CONTROLLER_AVAILABLE to a registered controller that has been silent for 30 s to 60 s, and removes one that does not answer | M | §5.3 |
 | CORE-54 | Responds to the commands of §5.4, refusing SET_CONFIGURATION and SET_MAX_TRANSIT_TIME with STREAM_IS_RUNNING while a stream is in use, and START_STREAMING and STOP_STREAMING on a stream output with NOT_SUPPORTED | M | §5.4 |
+| CORE-55 | Answers GET_PROFILES with one entry for each tsLAN profile it follows, each with the version it was built to, its roles and the DRAFT flag, and lists a profile only if it meets every mandatory requirement of that profile for those roles | M | §5.5 |
 
 ---
 

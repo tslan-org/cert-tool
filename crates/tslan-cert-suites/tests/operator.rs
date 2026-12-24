@@ -10,6 +10,7 @@ use tslan_cert_suites::Role;
 use tslan_cert_suites::audio::PLAYBACK;
 use tslan_cert_suites::calling::OPERATOR_TESTS;
 use tslan_cert_suites::calling::{ACTION_TESTS, PERSON_TESTS};
+use tslan_cert_suites::entity_model::RESTART_OPTIONAL;
 use tslan_cert_suites::voice::{EVENT_TESTS, LOCAL_SOUND};
 use tslan_cert_suites::{OperatorNeed, Pics, RESTART_TESTS, Restart, TestCase};
 use tslan_faulty_dut::Fault;
@@ -217,6 +218,33 @@ fn the_playback_test_asks_the_operator_about_each_output() {
     );
 }
 
+/// A simulated Basic Video listener at 1 Gb/s.
+fn video_listener() -> Pics {
+    tslan_faulty_dut::video_listener()
+}
+
+#[test]
+fn the_picture_tests_ask_the_operator_about_each_clip() {
+    let pics = video_listener();
+    for (id, clips) in [("BV-21.1", 3), ("BV-56.1", 1)] {
+        assert_eq!(
+            tslan_cert_suites::operator_need(case(id), &pics, 0),
+            Some(OperatorNeed::WatchPictures)
+        );
+        let (outcome, asked) = run(id, &pics, true);
+        assert_eq!(outcome.verdict, Verdict::Pass, "{id}: {}", outcome.summary);
+        assert_eq!(asked, clips, "{id}");
+        let (outcome, asked) = run(id, &pics, false);
+        assert_eq!(outcome.verdict, Verdict::Inconclusive, "{id}");
+        assert!(
+            outcome.summary.contains("no operator"),
+            "{id}: {}",
+            outcome.summary
+        );
+        assert_eq!(asked, 1, "{id}");
+    }
+}
+
 #[test]
 fn with_an_audio_input_the_playback_test_asks_no_one() {
     let pics = audio_listener();
@@ -329,8 +357,14 @@ fn a_dut_that_cannot_restart_skips_the_restart_tests() {
     for id in RESTART_TESTS {
         let mut pics = restarted_by_operator(id);
         pics.restart = Restart::None;
-        assert!((case(id).applies)(&pics).is_some(), "{id}");
         assert_eq!(tslan_cert_suites::operator_need(case(id), &pics, 0), None);
+        if RESTART_OPTIONAL.contains(id) {
+            let (outcome, asked) = run(id, &pics, false);
+            assert_eq!(outcome.verdict, Verdict::Pass, "{id}: {}", outcome.summary);
+            assert_eq!(asked, 0, "{id}");
+            continue;
+        }
+        assert!((case(id).applies)(&pics).is_some(), "{id}");
     }
 }
 

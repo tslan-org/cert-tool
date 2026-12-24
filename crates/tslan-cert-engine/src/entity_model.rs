@@ -255,6 +255,20 @@ fn is_stream_port(descriptor_type: DescriptorType) -> bool {
     )
 }
 
+/// The descriptors a descriptor leads to: a type, the first's index and
+/// how many. `unit` is the type of the descriptor that led to it, which
+/// says whose clusters and maps a stream port has.
+pub fn leads_to(
+    unit: Option<DescriptorType>,
+    descriptor_type: DescriptorType,
+    octets: &[u8],
+) -> Vec<(DescriptorType, u16, u16)> {
+    match unit {
+        Some(unit) if is_stream_port(descriptor_type) => port_children(unit, octets),
+        _ => children(descriptor_type, octets),
+    }
+}
+
 /// A model being read.
 struct Reading<'a> {
     atdecc: &'a mut Atdecc,
@@ -305,10 +319,7 @@ impl Reading<'_> {
             }
         };
         self.unanswered = 0;
-        let below = match unit {
-            Some(unit) if is_stream_port(descriptor_type) => port_children(unit, &octets),
-            _ => children(descriptor_type, &octets),
-        };
+        let below = leads_to(unit, descriptor_type, &octets);
         self.model.descriptors.insert(key, octets);
         let configuration = match descriptor_type {
             DescriptorType::CONFIGURATION => index,

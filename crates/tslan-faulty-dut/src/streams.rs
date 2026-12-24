@@ -29,6 +29,8 @@ pub struct TalkerFrame {
     pub sequence: u8,
     /// The presentation time, in gPTP nanoseconds on the DUT's clock.
     pub presentation: u64,
+    /// The stream's max transit time, which `presentation` has added.
+    pub transit: Nanos,
     /// The timestamp is uncertain (tu), as after a grandmaster change.
     pub uncertain: bool,
     /// Frames the output sent before this one since it started.
@@ -45,6 +47,20 @@ pub trait StreamPayload {
     fn max_frame_size(&self) -> u16;
     /// The time between frames.
     fn interval(&self) -> Nanos;
+    /// The most frames it sends in an interval of `class`: MSRP's
+    /// MaxIntervalFrames.
+    fn max_interval_frames(&self, class: SrClass) -> u16 {
+        let frames_per_second = u64::try_from(SECOND / self.interval().max(1)).unwrap_or(1);
+        let frames = frames_per_second.div_ceil(u64::from(class_intervals(class)));
+        u16::try_from(frames.max(1)).unwrap_or(u16::MAX)
+    }
+    /// The stream starts, from its first frame.
+    fn start(&mut self) {}
+    /// Goes down to one frame an interval, if it sends more and can.
+    /// Whether it did.
+    fn fall_back(&mut self) -> bool {
+        false
+    }
     /// The AVTPDU of one frame, from its subtype on.
     fn pdu(&mut self, frame: &TalkerFrame) -> Vec<u8>;
 }
@@ -135,6 +151,9 @@ pub struct StreamOutput {
     pub connections: u16,
     /// Until when it advertises, for a talker that advertises when probed.
     pub advertise_until: Nanos,
+    /// Until when it stays withdrawn before it advertises a smaller
+    /// reservation.
+    pub withdrawn_until: Nanos,
     /// Its priority and VLAN, from its class's Domain.
     pub tag: Tag,
 }
@@ -234,6 +253,7 @@ pub(crate) fn outputs(pics: &Pics, fault: Option<Fault>) -> Vec<StreamOutput> {
                 sent: 0,
                 connections: 0,
                 advertise_until: 0,
+                withdrawn_until: 0,
                 tag: Tag {
                     priority: domain.priority,
                     vlan: domain.vlan_id,
@@ -286,6 +306,7 @@ impl FaultyDut {
             output.streaming = true;
             output.next_frame = now + STREAM_START_DELAY;
             output.sent = 0;
+            output.payload.start();
         }
         true
     }

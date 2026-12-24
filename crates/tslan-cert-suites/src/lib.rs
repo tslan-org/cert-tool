@@ -10,6 +10,7 @@ use tslan_cert_engine::{Evidence, Harness, HarnessError, Nanos, Outcome, Verdict
 
 pub mod avb_core;
 pub mod controller_available;
+pub mod entity_model;
 pub mod gptp_working_clock;
 pub mod lite;
 pub mod robotics;
@@ -19,9 +20,15 @@ pub mod wireless;
 pub mod audio;
 pub mod bridge;
 pub mod calling;
+mod media_changes;
+pub mod media_model;
+pub mod raw_video;
 pub mod tscf;
 pub mod tscf_srp;
 pub mod video;
+pub mod video_formats;
+pub mod video_listeners;
+pub mod video_model;
 pub mod voice;
 pub mod voice_events;
 
@@ -97,11 +104,22 @@ pub enum OperatorNeed {
     /// To cause voice events, make the DUT play its own sounds, and say
     /// what it plays and shows.
     VoiceActions,
+    /// To say whether the DUT's display shows tslan-cert's test pattern.
+    WatchPictures,
 }
 
 /// The tests that restart the DUT: with ATDECC REBOOT, or by asking the
 /// operator to when the PICS says `restart = "operator"`.
-pub const RESTART_TESTS: &[&str] = &["CORE-17.1", "CORE-22.1", "LITE-14.1", "VA-11.1", "VA-26.1"];
+pub const RESTART_TESTS: &[&str] = &[
+    "CORE-17.1",
+    "CORE-22.1",
+    "CORE-47.1",
+    "CORE-51.1",
+    "LITE-14.1",
+    "BA-19.1",
+    "VA-11.1",
+    "VA-26.1",
+];
 
 /// One test.
 pub struct TestCase {
@@ -228,9 +246,14 @@ pub fn all() -> Vec<&'static TestCase> {
     all.extend(avb_core::DOMAIN0_TESTS.iter());
     all.extend(gptp_working_clock::TESTS.iter());
     all.extend(srp::TESTS.iter());
+    all.extend(entity_model::TESTS.iter());
     all.extend(wireless::TESTS.iter());
     all.extend(audio::TESTS.iter());
     all.extend(video::TESTS.iter());
+    all.extend(media_model::TESTS.iter());
+    all.extend(video_formats::TESTS.iter());
+    all.extend(raw_video::TESTS.iter());
+    all.extend(video_listeners::TESTS.iter());
     all.extend(voice::TESTS.iter());
     all.extend(calling::TESTS.iter());
     all.extend(bridge::TESTS.iter());
@@ -245,6 +268,8 @@ pub fn operator_need(case: &TestCase, pics: &Pics, audio_inputs: u16) -> Option<
         Some(OperatorNeed::AnswerCalls)
     } else if audio::needs_operator(case.id, audio_inputs) {
         Some(OperatorNeed::ListenToOutputs)
+    } else if video_listeners::OPERATOR_TESTS.contains(&case.id) {
+        Some(OperatorNeed::WatchPictures)
     } else if voice::needs_operator(case.id, pics) {
         Some(OperatorNeed::VoiceActions)
     } else if pics.restart == Restart::Operator && RESTART_TESTS.contains(&case.id) {

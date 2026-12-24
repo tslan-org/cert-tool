@@ -99,7 +99,18 @@ impl AafFormat {
     /// 24-bit samples packed in 32-bit integers, as both audio profiles
     /// require.
     pub fn is_24_in_32(&self) -> bool {
-        self.sample_format == aaf::sample_format::INT_32 && self.bit_depth == 24
+        self.is_at_depth(24)
+    }
+
+    /// 32-bit samples in 32-bit integers, as both audio profiles require
+    /// beside the 24-bit ones.
+    pub fn is_32_bit(&self) -> bool {
+        self.is_at_depth(32)
+    }
+
+    /// Samples of `bit_depth` bits in 32-bit integers.
+    pub fn is_at_depth(&self, bit_depth: u8) -> bool {
+        self.sample_format == aaf::sample_format::INT_32 && self.bit_depth == bit_depth
     }
 
     /// Integer samples, in any packing: 16, 24 or 32 bits.
@@ -158,6 +169,65 @@ pub fn offers(formats: &[StreamFormat], rate: u32, class: SrClass, channels: u16
     aaf_formats(formats).iter().any(|format| {
         format.rate == rate && format.class() == Some(class) && format.carries(channels)
     })
+}
+
+/// The two bit depths the audio profiles ask for in 32-bit integers.
+pub const BIT_DEPTHS: [u8; 2] = [24, 32];
+
+/// Whether `formats` offer AAF at `rate` in `class` with `channels`
+/// channels of `bit_depth`-bit samples in 32-bit integers.
+pub fn offers_at_depth(
+    formats: &[StreamFormat],
+    rate: u32,
+    class: SrClass,
+    channels: u16,
+    bit_depth: u8,
+) -> bool {
+    aaf_formats(formats).iter().any(|format| {
+        format.rate == rate
+            && format.class() == Some(class)
+            && format.is_at_depth(bit_depth)
+            && format.carries(channels)
+    })
+}
+
+/// Which stream sizes and classes `formats` list at `rate` without one of
+/// the [`BIT_DEPTHS`], a sentence for each, or that they list no AAF in
+/// 32-bit integers there at all.
+pub fn bit_depth_problems(formats: &[StreamFormat], rate: u32) -> Vec<String> {
+    let listed: Vec<AafFormat> = aaf_formats(formats)
+        .into_iter()
+        .filter(|format| format.rate == rate)
+        .collect();
+    if listed.is_empty() {
+        return vec![format!("lists no AAF format at {}", rate_name(rate))];
+    }
+    let sizes: BTreeSet<(SrClass, u16)> = listed
+        .iter()
+        .filter_map(|format| Some((format.class()?, format.channels)))
+        .collect();
+    sizes
+        .into_iter()
+        .flat_map(|size| BIT_DEPTHS.map(|bit_depth| (size, bit_depth)))
+        .filter(|((class, channels), bit_depth)| {
+            !offers_at_depth(formats, rate, *class, *channels, *bit_depth)
+        })
+        .map(|((class, channels), bit_depth)| {
+            format!(
+                "lists {channels} channels in {} at {} without a format of {bit_depth}-bit \
+                 samples in 32-bit integers",
+                class_name(class),
+                rate_name(rate)
+            )
+        })
+        .collect()
+}
+
+/// `format`, an AAF one, with samples of `bit_depth` bits.
+pub fn at_bit_depth(format: StreamFormat, bit_depth: u8) -> StreamFormat {
+    let mut octets = format.0.to_be_bytes();
+    octets[3] = bit_depth;
+    StreamFormat(u64::from_be_bytes(octets))
 }
 
 /// The stream sizes of the table that `formats` offer at `rate` in
@@ -665,6 +735,15 @@ pub fn table_formats(rate: u32) -> Vec<StreamFormat> {
     formats
 }
 
+/// `formats` with each AAF one at both of the [`BIT_DEPTHS`], the 24-bit
+/// one first.
+pub fn at_both_depths(formats: Vec<StreamFormat>) -> Vec<StreamFormat> {
+    formats
+        .into_iter()
+        .flat_map(|format| BIT_DEPTHS.map(|bit_depth| at_bit_depth(format, bit_depth)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use avb_stream::formats;
@@ -700,6 +779,7 @@ mod tests {
         let class_a = AafFormat::of(formats::aaf(192_000, 2, 32, 8000)).unwrap();
         assert_eq!(class_a.class(), Some(SrClass::A));
         assert!(!class_a.is_24_in_32());
+        assert!(class_a.is_32_bit());
         assert!(AafFormat::of(formats::am824(48_000, 8)).is_none());
     }
 
@@ -740,6 +820,32 @@ mod tests {
         assert_eq!(sizes_at(&[up_to], 48_000, SrClass::B), vec![2, 8]);
         assert!(offers(&[up_to], 48_000, SrClass::B, 6));
         assert!(!offers(&[up_to], 48_000, SrClass::A, 2));
+    }
+
+    #[test]
+    fn a_size_at_one_bit_depth_only_is_found() {
+        let both = at_both_depths(table_formats(BASIC_RATE));
+        assert_eq!(both.len(), 14);
+        assert!(AafFormat::of(both[1]).unwrap().is_32_bit());
+        assert_eq!(both[1], formats::aaf(48_000, 2, 32, 8000));
+        assert_eq!(bit_depth_problems(&both, BASIC_RATE), Vec::<String>::new());
+        assert_eq!(
+            bit_depth_problems(&both[..3], BASIC_RATE),
+            [
+                "lists 8 channels in Class A at 48 kHz without a format of 32-bit samples in \
+                 32-bit integers"
+            ]
+        );
+        assert_eq!(bit_depth_problems(&both, 96_000).len(), 1);
+        // One up-to format of 8 channels at 32 bits serves both sizes.
+        let mut up_to = formats::aaf(48_000, 8, 32, 4000);
+        up_to.0 |= 0x0080_0000_0000_0000;
+        let mut listed = vec![up_to];
+        listed.extend([2, 8].map(|size| aaf_24_in_32(48_000, SrClass::B, size)));
+        assert_eq!(
+            bit_depth_problems(&listed, BASIC_RATE),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

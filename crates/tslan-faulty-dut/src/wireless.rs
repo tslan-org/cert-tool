@@ -106,6 +106,9 @@ pub enum WirelessFault {
     /// Takes SET_WIRELESS_CONFIG from a controller while another holds a
     /// lock on the entity.
     SetConfigIgnoresLock,
+    /// A station that answers SET_WIRELESS_CONFIG with ENTITY_ACQUIRED
+    /// while another controller holds a lock on the entity.
+    LockedAsAcquired,
     /// Keeps CLASS_A_ALLOWED across a restart.
     ClassAAllowedPersists,
     /// A station without SET_WIRELESS_CONFIG that answers it with
@@ -134,6 +137,7 @@ impl WirelessFault {
         Self::UndefinedStatusFlag,
         Self::ReservedConfigBitTaken,
         Self::SetConfigIgnoresLock,
+        Self::LockedAsAcquired,
         Self::ClassAAllowedPersists,
         Self::StationSetConfigNotSupported,
         Self::NegativeRttAsValid,
@@ -156,6 +160,7 @@ impl FaultKind for WirelessFault {
             Self::UndefinedStatusFlag => "undefined-status-flag",
             Self::ReservedConfigBitTaken => "reserved-config-bit-taken",
             Self::SetConfigIgnoresLock => "set-config-ignores-lock",
+            Self::LockedAsAcquired => "locked-as-acquired",
             Self::ClassAAllowedPersists => "class-a-allowed-persists",
             Self::StationSetConfigNotSupported => "station-set-config-not-supported",
             Self::NegativeRttAsValid => "negative-rtt-as-valid",
@@ -175,7 +180,8 @@ impl FaultKind for WirelessFault {
             Self::UndefinedStatusFlag => "WL-52",
             Self::ClassAAllowedBelow12000
             | Self::ReservedConfigBitTaken
-            | Self::SetConfigIgnoresLock => "WL-53",
+            | Self::SetConfigIgnoresLock
+            | Self::LockedAsAcquired => "WL-53",
             Self::ClassAAllowedPersists => "WL-54",
             Self::StationSetConfigNotSupported => "WL-55",
             Self::NegativeRttAsValid => "WL-40",
@@ -211,6 +217,9 @@ impl FaultKind for WirelessFault {
             Self::SetConfigIgnoresLock => {
                 "takes SET_WIRELESS_CONFIG while another controller has locked the entity"
             }
+            Self::LockedAsAcquired => {
+                "a station that answers SET_WIRELESS_CONFIG with ENTITY_ACQUIRED while it is locked"
+            }
             Self::ClassAAllowedPersists => "keeps CLASS_A_ALLOWED across a restart",
             Self::StationSetConfigNotSupported => {
                 "a station without SET_WIRELESS_CONFIG that answers it with NOT_SUPPORTED"
@@ -228,6 +237,7 @@ impl FaultKind for WirelessFault {
         match self {
             Self::ModeBAsCapable
             | Self::WiredInterfaceNoSuchDescriptor
+            | Self::LockedAsAcquired
             | Self::NegativeRttAsValid => station_pics(WirelessMode::ModeB),
             Self::InterimBurstAsCapable
             | Self::InterimBurstUnreported
@@ -699,7 +709,12 @@ impl WirelessDut {
             {
                 let mut answer = data.get(..2).map_or_else(|| vec![0, 0], <[u8]>::to_vec);
                 answer.extend_from_slice(&[self.config_flags(), 0, 0, 0]);
-                (AemStatus::ENTITY_LOCKED, answer, false)
+                let status = if self.fault == Some(WirelessFault::LockedAsAcquired) {
+                    AemStatus::ENTITY_ACQUIRED
+                } else {
+                    AemStatus::ENTITY_LOCKED
+                };
+                (status, answer, false)
             }
             WirelessCommandType::SET_WIRELESS_CONFIG => self.set_config(data),
             _ => unanswered(AemStatus::NOT_IMPLEMENTED),

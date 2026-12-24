@@ -246,11 +246,12 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// Every kind of simulated DUT with an entity of its own, with the faults
-/// that are tried on it.
+/// that are tried on it, but for those that break the entity model itself.
 fn every_entity() -> Vec<(Pics, Option<Fault>)> {
     let samples = sample_pics().into_iter().map(|pics| (pics, None));
     let faulty = Fault::all()
         .into_iter()
+        .filter(|fault| !["CORE-45", "CORE-46"].contains(&fault.requirement()))
         .map(|fault| (fault.pics(), Some(fault)));
     samples
         .chain(faulty)

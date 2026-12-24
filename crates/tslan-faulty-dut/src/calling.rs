@@ -13,9 +13,11 @@
 //! answer, it answers the call that rings, as a person would. It keeps
 //! the timers of §4.1 and the limits on ringing of §4.3. Asked by the
 //! operator, it places, ends or declines a call (the caller side is in
-//! `caller`).
+//! `caller`). As a controller it reads the `path_latency` of the outputs
+//! it plays (in `latency`).
 
 mod caller;
+mod latency;
 
 use ::atdecc::acmp::{AcmpFlags, AcmpMessageType, Acmpdu};
 use ::atdecc::call::{CallMessageType, CallStatus, CallStream, CallStreams};
@@ -158,6 +160,11 @@ pub enum CallFault {
     AbandonsWithoutCancel,
     /// Ends an answered call without CALL_HANG_UP.
     HangsUpSilently,
+    /// Plays a call without reading the clusters of the other side's
+    /// outputs.
+    IgnoresPathLatency,
+    /// Sets CLASS_A, and answers every caller in Class B.
+    ClassAFallsBack,
 }
 
 impl CallFault {
@@ -214,6 +221,8 @@ impl CallFault {
         Self::RefusesCallsSilently,
         Self::AbandonsWithoutCancel,
         Self::HangsUpSilently,
+        Self::IgnoresPathLatency,
+        Self::ClassAFallsBack,
     ];
 }
 
@@ -272,6 +281,8 @@ impl FaultKind for CallFault {
             Self::RefusesCallsSilently => "refuses-calls-silently",
             Self::AbandonsWithoutCancel => "abandons-without-cancel",
             Self::HangsUpSilently => "hangs-up-silently",
+            Self::IgnoresPathLatency => "ignores-path-latency",
+            Self::ClassAFallsBack => "call-class-a-falls-back",
         }
     }
 
@@ -329,6 +340,8 @@ impl FaultKind for CallFault {
             Self::RefusesCallsSilently => "CALL-56",
             Self::AbandonsWithoutCancel => "CALL-57",
             Self::HangsUpSilently => "CALL-58",
+            Self::IgnoresPathLatency => "CALL-06",
+            Self::ClassAFallsBack => "CALL-59",
         }
     }
 
@@ -404,6 +417,10 @@ impl FaultKind for CallFault {
             Self::RefusesCallsSilently => "refuses calls without CALL_BUSY or CALL_DECLINE",
             Self::AbandonsWithoutCancel => "abandons a ringing call without CALL_CANCEL",
             Self::HangsUpSilently => "ends an answered call without CALL_HANG_UP",
+            Self::IgnoresPathLatency => {
+                "plays a call without reading the path_latency of the other side's clusters"
+            }
+            Self::ClassAFallsBack => "sets CLASS_A but answers calls in Class A in Class B",
         }
     }
 
@@ -648,8 +665,10 @@ pub(crate) struct CallSide {
     placed_count: u64,
     /// What the operator was asked to do, and when they do it.
     action: Option<(Nanos, OperatorTask)>,
-    /// The formats of its call outputs outside a call.
-    home: Vec<(u16, StreamFormat)>,
+    /// The formats and classes of its call outputs outside a call.
+    home: Vec<(u16, StreamFormat, SrClass)>,
+    /// What it reads of the other side's entity model.
+    latency: latency::LatencyReader,
     /// The protocol version of the command it answers now.
     answering_version: u16,
     /// It sends and takes H.264 pictures.
@@ -684,7 +703,7 @@ impl CallSide {
             .into_iter()
             .filter_map(|output| {
                 let port = pics.streams.outputs.get(usize::from(output))?;
-                Some((output, port.stream_format(&pics.audio)?))
+                Some((output, port.stream_format(&pics.audio)?, port.sr_class()))
             })
             .collect();
         calls.then(|| Self {
@@ -705,6 +724,7 @@ impl CallSide {
             placed_count: 0,
             action: None,
             home,
+            latency: latency::LatencyReader::default(),
             answering_version: 0,
             h264: pics.video.h264,
         })
@@ -774,6 +794,7 @@ impl CallSide {
     /// Its own streams for the call, matched to the caller's (§4.6).
     fn own_streams(&self, entity: EntityId, call: &Call) -> SideStreams {
         let caller = call.caller_streams;
+        let class_a = self.pics.class_a && self.fault != Some(CallFault::ClassAFallsBack);
         let audio_only = call.ring_flags & ring_flags::AUDIO_ONLY != 0;
         let mut classes = 0;
         let caller_sound = caller.and_then(|side| side.streams.audio);
@@ -783,9 +804,7 @@ impl CallSide {
                 classes |= stream_classes::SOUND_CLASS_A;
                 SOUND_CLASS_A
             }
-            Some(stream)
-                if sound_suits(stream.format) && (!caller_sound_a || self.pics.class_a) =>
-            {
+            Some(stream) if sound_suits(stream.format) && (!caller_sound_a || class_a) => {
                 if caller_sound_a {
                     classes |= stream_classes::SOUND_CLASS_A;
                 }
@@ -802,7 +821,10 @@ impl CallSide {
                     .is_some_and(|classes| classes & stream_classes::PICTURE_CLASS_A != 0)
             });
             match caller_picture {
-                Some(stream) if self.picture_suits(stream.format, caller_picture_a) => {
+                Some(stream)
+                    if self.picture_suits(stream.format, caller_picture_a)
+                        && (!caller_picture_a || class_a) =>
+                {
                     if caller_picture_a {
                         classes |= stream_classes::PICTURE_CLASS_A;
                     }
@@ -1494,6 +1516,7 @@ impl FaultyDut {
             return;
         }
         if !is_call(frame) {
+            self.take_descriptor(frame, out);
             return;
         }
         let Ok(pdu) = VendorUniquePdu::decode(&frame.payload) else {
@@ -1538,6 +1561,9 @@ impl FaultyDut {
         let vendor_unique = adpdu
             .entity_capabilities
             .contains(EntityCapabilities::VENDOR_UNIQUE_SUPPORTED);
+        if adpdu.message_type == ::atdecc::AdpMessageType::ENTITY_AVAILABLE {
+            side.latency.see(&adpdu, frame.source);
+        }
         let probes = vendor_unique || side.fault == Some(CallFault::ProbesEveryEntity);
         if adpdu.message_type != ::atdecc::AdpMessageType::ENTITY_AVAILABLE
             || adpdu.entity_id == entity
@@ -1883,6 +1909,7 @@ impl FaultyDut {
     /// outputs the caller stated, from the answer or the preview until
     /// the call ends (§4.2, §4.8).
     fn refresh_call_streams(&mut self, now: Nanos, out: &mut Vec<Emission>) {
+        self.read_path_latency(out);
         let Some(side) = self.calling.as_mut() else {
             return;
         };
@@ -1909,7 +1936,7 @@ impl FaultyDut {
             .filter(binds)
             .find_map(|call| call.caller_streams)
             .or_else(|| side.placed_bound());
-        let formats = side.output_formats();
+        let outputs = side.output_streams();
         let caller_preview = side.placed_previewing();
         let state = &mut side.streams;
         let newly_answered = answered && !state.answered;
@@ -1952,23 +1979,17 @@ impl FaultyDut {
             .collect();
         state.bound = wanted;
         let mut formats_changed = false;
-        for (output, format) in formats {
+        for (output, format, class) in outputs {
             let Some(stream) = self.srp.outputs.get_mut(usize::from(output)) else {
                 continue;
             };
-            let changed = stream.payload.format() != format;
+            let changed = stream.payload.format() != format || stream.class != class;
             if !changed && !sending_changed {
                 continue;
             }
             if let Some(payload) = call_payload_of(output, format, sending, fault) {
                 stream.payload = payload;
-                if changed && matches!(format.kind(), FormatKind::Aaf(_)) {
-                    stream.class = if format.is_class_b() {
-                        SrClass::B
-                    } else {
-                        SrClass::A
-                    };
-                }
+                stream.class = class;
                 formats_changed |= changed;
             }
         }

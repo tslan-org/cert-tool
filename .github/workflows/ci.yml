@@ -44,6 +44,14 @@ jobs:
             echo "::error::the run with a fault ended $status, not 1 (a FAIL)"
             exit 1
           fi
+      - name: Against a simulated video talker at 1 Gb/s
+        run: |
+          sudo DUT=sim PICS=scripts/pics/video-talker.toml scripts/try-on-veth.sh -- \
+            BV-13.1 BV-49.1 BV-50.1
+      - name: Against a simulated video listener at 100 Mb/s
+        run: |
+          sudo DUT=sim PICS=scripts/pics/video-listener-100m.toml scripts/try-on-veth.sh -- \
+            BV-54.1 BV-54.2
       - name: Against ptp4l
         run: |
           sudo apt-get update -q

@@ -405,7 +405,7 @@ mod tests {
             .iter()
             .find(|profile| profile.key == "avb_core")
             .unwrap();
-        assert_eq!(core.requirements.len(), 54);
+        assert_eq!(core.requirements.len(), 55);
         assert_eq!(core.requirement("CORE-04").unwrap().reference, "§2.2");
         assert_eq!(core.requirement("CORE-33").unwrap().reference, "§2.5");
 

@@ -3,12 +3,17 @@
 //! on one port, and the picture frames of IEEE 1722's CVF.
 
 use atdecc::StreamFormat;
+use atdecc::call::CallStream;
+use avb_stream::cvf::Codec;
 
-use crate::calling::{CallPeer, SOUND_CLASS_B, StreamSide};
+use crate::calling::{
+    CallPeer, MJPEG_720P, SOUND_CLASS_A, SOUND_CLASS_B, StreamSide, stream_classes,
+};
+use crate::media_video::{JpegPacking, cvf_avtpdu, mjpeg_payloads};
 use crate::pics::{Pics, SrClass};
 use crate::srp::{TesterStream, class_domain};
 use crate::voice_streams::neighbor;
-use crate::{Harness, PortIndex};
+use crate::{Harness, MacAddress, PortIndex, SECOND};
 
 /// The AVTP subtype of CVF, the compressed video format.
 pub const CVF_SUBTYPE: u8 = 0x03;
@@ -22,6 +27,9 @@ const CVF_MJPEG: u8 = 0x00;
 
 /// The tester's call sound output, as it states it in a call.
 pub const TESTER_SOUND_OUTPUT: u16 = 0;
+
+/// The tester's call picture output, as it states it in a call.
+pub const TESTER_PICTURE_OUTPUT: u16 = 1;
 
 /// Gives `peer` a stream neighbor on its port, which advertises the call
 /// sound the peer states, in Class B, and has the peer state the
@@ -40,11 +48,96 @@ pub fn add_call_streams_in(
     port: PortIndex,
     format: StreamFormat,
 ) -> u64 {
+    add_sound(peer, harness, pics, port, format, SrClass::B)
+}
+
+/// The streams of the tester's side of a call, by stream ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallMedia {
+    pub sound: u64,
+    pub picture: Option<u64>,
+}
+
+/// Gives `peer` a stream neighbor on its port as [`add_call_streams`]
+/// does, with sound in `class`, and pictures in MJPEG at 720p in the same
+/// class if `pictures`; the peer states them all.
+pub fn add_call_media(
+    peer: &mut CallPeer,
+    harness: &mut dyn Harness,
+    pics: &Pics,
+    class: SrClass,
+    pictures: bool,
+) -> CallMedia {
+    let class_a = class == SrClass::A;
+    let format = if class_a {
+        SOUND_CLASS_A
+    } else {
+        SOUND_CLASS_B
+    };
+    let sound = add_sound(peer, harness, pics, peer.port, format, class);
+    let mut classes = if class_a {
+        stream_classes::SOUND_CLASS_A
+    } else {
+        0
+    };
+    let mut picture = None;
+    if pictures && let Some(side) = peer.streams.as_mut() {
+        let stream = picture_stream(harness.mac(peer.port), class);
+        picture = Some(stream.stream_id());
+        side.peer.add_stream(harness.now(), stream, true);
+        peer.policy.streams.streams.video = Some(CallStream {
+            output: TESTER_PICTURE_OUTPUT,
+            format: MJPEG_720P,
+        });
+        if class_a {
+            classes |= stream_classes::PICTURE_CLASS_A;
+        }
+    }
+    peer.policy.streams.stream_classes = Some(classes);
+    CallMedia { sound, picture }
+}
+
+/// The tester's pictures: small MJPEG frames of one AVTPDU, 30 a second.
+fn picture_stream(mac: MacAddress, class: SrClass) -> TesterStream {
+    const SCAN_OCTETS: usize = 1000;
+    let payload = mjpeg_payloads(&JpegPacking::new(SCAN_OCTETS), 0).concat();
+    let frame_size = CVF_HEADER_LEN + payload.len();
+    TesterStream::new(
+        mac,
+        TESTER_PICTURE_OUTPUT,
+        class_domain(class),
+        MJPEG_720P,
+        u16::try_from(frame_size).unwrap_or(u16::MAX),
+        SECOND / 30,
+        Box::new(move |context| {
+            cvf_avtpdu(
+                Codec::Mjpeg,
+                context.stream_id,
+                context.sequence,
+                Some(context.timestamp),
+                None,
+                true,
+                &payload,
+            )
+        }),
+    )
+}
+
+/// Gives `peer` a stream neighbor on `port` that advertises sound in
+/// `format` and `class`, and has the peer state it.
+fn add_sound(
+    peer: &mut CallPeer,
+    harness: &mut dyn Harness,
+    pics: &Pics,
+    port: PortIndex,
+    format: StreamFormat,
+    class: SrClass,
+) -> u64 {
     let mut neighbor = neighbor(harness, pics, port);
     let stream = TesterStream::aaf(
         harness.mac(port),
         TESTER_SOUND_OUTPUT,
-        class_domain(SrClass::B),
+        class_domain(class),
         format,
     );
     let stream_id = stream.stream_id();

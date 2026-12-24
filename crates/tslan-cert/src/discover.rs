@@ -31,6 +31,8 @@ use tslan_cert_engine::{Frame, Harness, HarnessError, MacAddress, Nanos, PortInd
 /// What discovery found on the cable, item by item.
 #[derive(Debug, Default)]
 pub struct Findings {
+    /// The rate of the port's link in Mb/s, if the port gives one.
+    pub link_rate_mbps: Option<u32>,
     /// The entities that answered ENTITY_DISCOVER, by entity ID.
     pub entities: BTreeMap<u64, (MacAddress, Adpdu)>,
     /// The ENTITY descriptor of the one entity, if it could be read.
@@ -99,7 +101,10 @@ pub fn discover(
     port: PortIndex,
     watch: Nanos,
 ) -> Result<Findings, HarnessError> {
-    let mut findings = Findings::default();
+    let mut findings = Findings {
+        link_rate_mbps: harness.link_rate_mbps(port),
+        ..Findings::default()
+    };
     send_entity_discover(harness, port)?;
     let mut peer = GptpPeer::new(harness, port);
     let deadline = harness.now() + watch;
@@ -450,6 +455,10 @@ pub fn propose(findings: &Findings) -> Proposal {
                  receives video; remove it if it does not claim the profile"
                     .to_owned(),
             );
+            if let Some(rate) = findings.link_rate_mbps {
+                pics.video.link_rate_mbps = rate;
+                seen(&mut notes, format!("link rate: {rate} Mb/s, the port's"));
+            }
         }
     }
 
@@ -757,6 +766,19 @@ mod tests {
         assert_eq!(proposal.pics.sr_classes, [SrClass::A, SrClass::C].into());
         assert_eq!(proposal.pics.roles, [Role::Talker].into());
         assert!(proposal.notes.iter().any(|note| note.seen));
+    }
+
+    #[test]
+    fn proposes_the_ports_rate_for_a_video_device() {
+        let device = tslan_faulty_dut::device(&tslan_faulty_dut::video_talker(), None, false);
+        let config = SimConfig {
+            link_rate_mbps: Some(1_000),
+            ..SimConfig::default()
+        };
+        let mut harness = SimHarness::new(device, config);
+        let proposal = propose(&discover(&mut harness, 0, 5 * SECOND).unwrap());
+        assert!(proposal.pics.claims("video_basic"));
+        assert_eq!(proposal.pics.video.link_rate_mbps, 1_000);
     }
 
     #[test]

@@ -12,6 +12,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::media_model::Direction;
+
 /// A role a device plays, as the profiles name them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -413,28 +415,38 @@ pub struct Pics {
 /// A picture size of the Basic Video Profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PictureSize {
+    /// 320 × 240.
+    #[serde(rename = "240p")]
+    Qvga240,
     /// 1280 × 720.
     #[serde(rename = "720p")]
     Hd720,
     /// 1920 × 1080.
     #[serde(rename = "1080p")]
     Hd1080,
+    /// 3840 × 2160.
+    #[serde(rename = "2160p")]
+    Uhd2160,
 }
 
 impl PictureSize {
     /// Its width and height in pixels.
     pub fn pixels(self) -> (u16, u16) {
         match self {
+            Self::Qvga240 => (320, 240),
             Self::Hd720 => (1280, 720),
             Self::Hd1080 => (1920, 1080),
+            Self::Uhd2160 => (3840, 2160),
         }
     }
 
     /// Its name in the PICS, such as `720p`.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Qvga240 => "240p",
             Self::Hd720 => "720p",
             Self::Hd1080 => "1080p",
+            Self::Uhd2160 => "2160p",
         }
     }
 }
@@ -446,6 +458,10 @@ impl PictureSize {
 pub struct VideoPics {
     /// The picture sizes it sends or takes MJPEG in.
     pub mjpeg_sizes: BTreeSet<PictureSize>,
+    /// The picture sizes it sends or takes raw video in.
+    pub raw_sizes: BTreeSet<PictureSize>,
+    /// The picture sizes it sends or takes H.264 in.
+    pub h264_sizes: BTreeSet<PictureSize>,
     /// It offers H.264 (a talker) or accepts it (a listener).
     pub h264: bool,
     /// It offers or accepts MJPEG with restart markers, RFC 2435's types
@@ -453,9 +469,49 @@ pub struct VideoPics {
     pub mjpeg_restart_markers: bool,
     /// The frames per second its talker sends; 0 when not given.
     pub frame_rate: u32,
+    /// The largest picture its talker's source gives; without it, the
+    /// source gives every size.
+    pub source_max_size: Option<PictureSize>,
+    /// The most frames per second its talker's source gives; 0 when it
+    /// gives every rate.
+    pub source_max_frame_rate: u32,
+    /// Its listener presents a picture once it has the whole of it, not
+    /// line by line.
+    pub whole_pictures: bool,
     /// The rate of the link to the DUT in Mb/s, which sets the formats it
     /// must have; 0 reads it from the tester's port.
     pub link_rate_mbps: u32,
+    /// The association ID it shares with the entity that sends or takes
+    /// its accompanying audio or video, 64 bits in hex, such as
+    /// `"0x02005e0000000001"`; empty when that is in its own entity.
+    pub association_id: String,
+    /// The audio streams that accompany its video streams.
+    pub paired_audio: Vec<PairedAudioPics>,
+}
+
+/// The audio streams that accompany one video stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedAudioPics {
+    /// Whether they are the DUT's stream outputs or its stream inputs.
+    pub direction: Direction,
+    /// The index of the video stream.
+    pub video_stream: u16,
+    /// The indexes of the audio streams.
+    pub audio_streams: Vec<u16>,
+}
+
+impl VideoPics {
+    /// The association ID, if one is given and reads.
+    pub fn association(&self) -> Option<u64> {
+        parse_hex(&self.association_id)
+    }
+}
+
+/// A number in hex with `0x` before it.
+fn parse_hex(text: &str) -> Option<u64> {
+    let digits = text.trim().strip_prefix("0x")?;
+    u64::from_str_radix(digits, 16).ok()
 }
 
 /// Why a PICS file could not be used.
@@ -464,6 +520,8 @@ pub enum PicsError {
     Read(std::io::Error),
     Parse(toml::de::Error),
     Write(toml::ser::Error),
+    /// An item that disagrees with another, or has a value it cannot have.
+    Invalid(String),
 }
 
 impl core::fmt::Display for PicsError {
@@ -472,6 +530,7 @@ impl core::fmt::Display for PicsError {
             Self::Read(error) => write!(formatter, "{error}"),
             Self::Parse(error) => write!(formatter, "{error}"),
             Self::Write(error) => write!(formatter, "{error}"),
+            Self::Invalid(problem) => write!(formatter, "{problem}"),
         }
     }
 }
@@ -509,7 +568,69 @@ impl Pics {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, PicsError> {
-        toml::from_str(text).map_err(PicsError::Parse)
+        let pics: Self = toml::from_str(text).map_err(PicsError::Parse)?;
+        match pics.problem() {
+            Some(problem) => Err(PicsError::Invalid(problem)),
+            None => Ok(pics),
+        }
+    }
+
+    /// The first of its items that cannot hold: Class A calls with a
+    /// protocol that has none, a stream it does not list, or an association
+    /// ID that is none.
+    fn problem(&self) -> Option<String> {
+        if self.calling.class_a && self.calling.protocol_version < 3 {
+            return Some(
+                "calling.class_a needs calling.protocol_version 3: version 2 has no CLASS_A flag \
+                 and no stream_classes to state a class with"
+                    .to_owned(),
+            );
+        }
+        let video = &self.video;
+        if !video.association_id.is_empty() && video.association().unwrap_or(0) == 0 {
+            return Some(format!(
+                "video.association_id: \"{}\" is not a number in hex, such as \
+                 \"0x02005e0000000001\"",
+                video.association_id
+            ));
+        }
+        video
+            .paired_audio
+            .iter()
+            .enumerate()
+            .find_map(|(place, pair)| {
+                self.pair_problem(pair)
+                    .map(|problem| format!("video.paired_audio[{place}]: {problem}"))
+            })
+    }
+
+    /// What is wrong with the streams `pair` names.
+    fn pair_problem(&self, pair: &PairedAudioPics) -> Option<String> {
+        let (list, streams) = match pair.direction {
+            Direction::Input => ("streams.inputs", &self.streams.inputs),
+            Direction::Output => ("streams.outputs", &self.streams.outputs),
+        };
+        if pair.audio_streams.is_empty() {
+            return Some("audio_streams names no stream".to_owned());
+        }
+        let named = std::iter::once((pair.video_stream, true))
+            .chain(pair.audio_streams.iter().map(|index| (*index, false)));
+        for (index, video) in named {
+            let Some(stream) = streams.get(usize::from(index)) else {
+                return Some(format!(
+                    "there is no stream {index} in {list}, which has {}",
+                    streams.len()
+                ));
+            };
+            let is_video = stream
+                .stream_format(&self.audio)
+                .is_some_and(|format| format.is_video());
+            if is_video != video {
+                let kind = if video { "a video" } else { "an audio" };
+                return Some(format!("stream {index} in {list} is not {kind} stream"));
+            }
+        }
+        None
     }
 
     pub fn to_toml(&self) -> Result<String, PicsError> {
@@ -650,6 +771,18 @@ mod tests {
     }
 
     #[test]
+    fn class_a_calls_need_protocol_version_3() {
+        let of_version = |version: u16| {
+            Pics::from_toml(&format!(
+                "[calling]\nprotocol_version = {version}\nclass_a = true\n"
+            ))
+        };
+        assert!(of_version(3).is_ok());
+        let error = of_version(2).expect_err("a contradiction").to_string();
+        assert!(error.contains("calling.class_a"), "{error}");
+    }
+
+    #[test]
     fn reads_a_written_file() {
         let pics = Pics::from_toml(
             r#"
@@ -695,6 +828,49 @@ mod tests {
         assert_eq!(pics.audio.listener_channels, 2);
         assert_eq!(PictureSize::Hd1080.pixels(), (1920, 1080));
         assert_eq!(Pics::from_toml(&pics.to_toml().unwrap()).unwrap(), pics);
+    }
+
+    const CAMERA: &str = r#"
+        [streams]
+        outputs = [
+            { class = "b", format = "0x0205021800806000" },
+            { class = "b", format = "0x030200800001a05a" },
+        ]
+    "#;
+
+    #[test]
+    fn reads_which_audio_accompanies_which_video() {
+        let text = format!(
+            "{CAMERA}\n[video]\nassociation_id = \"0x02005e0000000001\"\n\
+             [[video.paired_audio]]\ndirection = \"output\"\nvideo_stream = 1\naudio_streams = [0]"
+        );
+        let pics = Pics::from_toml(&text).unwrap();
+        assert_eq!(pics.video.association(), Some(0x0200_5e00_0000_0001));
+        let pair = &pics.video.paired_audio[0];
+        assert_eq!(pair.direction, Direction::Output);
+        assert_eq!((pair.video_stream, &pair.audio_streams[..]), (1, &[0][..]));
+        assert_eq!(Pics::from_toml(&pics.to_toml().unwrap()).unwrap(), pics);
+    }
+
+    #[test]
+    fn refuses_a_pair_of_streams_it_does_not_list() {
+        let problem = |direction: &str, video: u16, audio: &str| {
+            let text = format!(
+                "{CAMERA}\n[[video.paired_audio]]\ndirection = \"{direction}\"\n\
+                 video_stream = {video}\naudio_streams = {audio}"
+            );
+            Pics::from_toml(&text).unwrap_err().to_string()
+        };
+        assert_eq!(
+            problem("output", 2, "[0]"),
+            "video.paired_audio[0]: there is no stream 2 in streams.outputs, which has 2"
+        );
+        assert!(problem("output", 1, "[0, 5]").contains("no stream 5"));
+        assert!(problem("input", 1, "[0]").contains("streams.inputs, which has 0"));
+        assert!(problem("output", 0, "[0]").contains("stream 0 in streams.outputs is not a video"));
+        assert!(problem("output", 1, "[1]").contains("is not an audio stream"));
+        assert!(problem("output", 1, "[]").contains("names no stream"));
+        assert!(Pics::from_toml("[video]\nassociation_id = \"12\"").is_err());
     }
 
     #[test]

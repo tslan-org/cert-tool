@@ -67,6 +67,14 @@ pub enum OperatorTask {
     /// Say whether the DUT's indicator shows `state`, as Voice Assistant
     /// numbers the indicator states.
     ConfirmIndicator { state: u8 },
+    /// Say whether the DUT's display shows tslan-cert's moving test
+    /// pattern, sent in H.264 at `level_idc`, with pictures `height` lines
+    /// high.
+    ConfirmPicture {
+        level_idc: u8,
+        height: u16,
+        frames_per_second: u8,
+    },
 }
 
 /// The name of a Voice Assistant indicator state.
@@ -136,6 +144,16 @@ impl OperatorTask {
                 "does the DUT's indicator show the state {}?",
                 indicator_name(state)
             ),
+            Self::ConfirmPicture {
+                level_idc,
+                height,
+                frames_per_second,
+            } => format!(
+                "does the DUT's display show a moving test pattern of coloured bars, with no \
+                 broken pictures (H.264 level {}, {height}p at {frames_per_second} frames per \
+                 second)?",
+                crate::video_limits::level_name(level_idc)
+            ),
         }
     }
 
@@ -146,6 +164,7 @@ impl OperatorTask {
             Self::ConfirmTone { .. }
                 | Self::ConfirmLocalSound { .. }
                 | Self::ConfirmIndicator { .. }
+                | Self::ConfirmPicture { .. }
         )
     }
 }

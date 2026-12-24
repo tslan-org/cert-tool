@@ -486,6 +486,10 @@ impl Shared {
             (Self::Port(_), OperatorNeed::VoiceActions) => {
                 "stay by the DUT, do what is asked of it, and answer y or n about what it plays and shows"
             }
+            #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::WatchPictures) => {
+                "stay where you see the DUT's display, and answer y or n when asked what it shows"
+            }
         }
     }
 
@@ -681,6 +685,7 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
                 OperatorNeed::SetMediaVlan => "as the media VLAN is set at the DUT",
                 OperatorNeed::VoiceActions =>
                     "as voice events, the DUT's own sounds and its indicator need a person",
+                OperatorNeed::WatchPictures => "as only a person sees the DUT's display",
             },
             shared.operator(*need)
         );

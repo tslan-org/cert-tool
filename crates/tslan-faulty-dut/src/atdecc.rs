@@ -62,7 +62,10 @@ impl FaultyDut {
         }
         match command_type {
             command if self.answers_media_command(command, payload) => {
-                self.media_aem_response(payload)
+                self.media_aem_response(now, command, payload)
+            }
+            command if self.answers_video_command(command, payload) => {
+                self.video_aem_response(now, command, payload)
             }
             AemCommandType::GET_AVB_INFO
                 if Self::targets(payload, DescriptorType::AVB_INTERFACE) =>
@@ -84,7 +87,12 @@ impl FaultyDut {
         }
     }
 
-    fn emit_atdecc(&self, destination: MacAddress, payload: Vec<u8>, out: &mut Vec<Emission>) {
+    pub(crate) fn emit_atdecc(
+        &self,
+        destination: MacAddress,
+        payload: Vec<u8>,
+        out: &mut Vec<Emission>,
+    ) {
         self.emit(
             destination,
             ETHERTYPE,
@@ -140,6 +148,11 @@ impl FaultyDut {
                 if tslan_cert_engine::domain1_status::is_command(&frame.payload) =>
             {
                 self.handle_domain1_status(now, frame, out)
+            }
+            AecpMessageType::VENDOR_UNIQUE_COMMAND
+                if tslan_cert_engine::profiles_query::is_command(&frame.payload) =>
+            {
+                self.handle_get_profiles(frame, out)
             }
             AecpMessageType::VENDOR_UNIQUE_COMMAND if crate::voice::is_voice(frame) => {
                 self.handle_voice_command(now, frame, out)

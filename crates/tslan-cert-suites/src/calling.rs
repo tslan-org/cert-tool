@@ -22,6 +22,7 @@
 
 mod callee_checks;
 mod caller_checks;
+mod stream_checks;
 
 use atdecc::acmp::AcmpMessageType;
 use atdecc::call::{CallMessageType, CallStatus, CallStream, CallStreams};
@@ -53,13 +54,6 @@ use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 
 /// The AV Calling requirements covered without a test.
 pub const UNTESTED: &[UntestedRequirement] = &[
-    UntestedRequirement {
-        requirement: "CALL-06",
-        how: Untested::NotTestable(
-            "when sound and pictures leave the DUT can be seen only at its speaker and display, \
-             with the media probe, which tslan-cert does not have yet",
-        ),
-    },
     UntestedRequirement {
         requirement: "CALL-08",
         how: Untested::NotTestable(
@@ -95,7 +89,7 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     },
 ];
 
-pub static TESTS: [TestCase; 59] = [
+pub static TESTS: [TestCase; 62] = [
     TestCase {
         id: "CALL-01.1",
         requirement: "CALL-01",
@@ -137,6 +131,34 @@ pub static TESTS: [TestCase; 59] = [
         applies: call_stream_callees,
         ports: 1,
         run: call_sound_format,
+    },
+    TestCase {
+        id: "CALL-06.1",
+        requirement: "CALL-06",
+        title: "Callee reads path_latency first",
+        purpose: "Calls the DUT from an entity whose model gives the path_latency of its sound \
+            and pictures, under an entity_model_id the DUT has not seen; starts the streams 1 s \
+            after the DUT binds to them, and checks that it read the AUDIO_CLUSTERs and the \
+            VIDEO_CLUSTER before the presentation time of each stream's first frame. When the \
+            DUT presents them is not checked: that shows only at its speaker and display.",
+        observes: Observes::Wire,
+        duration_seconds: 6,
+        applies: call_stream_callees,
+        ports: 1,
+        run: stream_checks::callee_reads_latency,
+    },
+    TestCase {
+        id: "CALL-06.2",
+        requirement: "CALL-06",
+        title: "Caller reads path_latency first",
+        purpose: "Has the operator place a call to the tester, answers it from an entity whose \
+            model gives the path_latency of its sound and pictures, under an entity_model_id \
+            the DUT has not seen, and checks what the DUT read of it as CALL-06.1 does.",
+        observes: Observes::Wire,
+        duration_seconds: 9,
+        applies: stream_callers,
+        ports: 1,
+        run: caller_checks::caller_reads_latency,
     },
     TestCase {
         id: "CALL-09.1",
@@ -868,6 +890,20 @@ pub static TESTS: [TestCase; 59] = [
         ports: 1,
         run: caller_checks::caller_hangs_up,
     },
+    TestCase {
+        id: "CALL-59.1",
+        requirement: "CALL-59",
+        title: "Calls in Class A",
+        purpose: "Checks that the DUT sets CLASS_A in its CALL_PROBE response, calls it twice \
+            with sound and pictures in Class A, and checks that CALL_ACCEPT states both in \
+            Class A with no fallback, that the DUT advertises its call outputs with Class A's \
+            priority, and that it declares Listener Ready for the tester's Class A streams.",
+        observes: Observes::WireAndManagement,
+        duration_seconds: 12,
+        applies: class_a_callees,
+        ports: 1,
+        run: stream_checks::class_a_call,
+    },
 ];
 
 /// A test for call entities.
@@ -986,6 +1022,14 @@ pub fn version_3_stream_callees(pics: &Pics) -> Option<&'static str> {
     call_stream_callees(pics).or_else(|| version_3_callees(pics))
 }
 
+/// A test for callees of protocol version 3 that claim Class A for their
+/// call streams, and whose streams the tester can have them send.
+pub fn class_a_callees(pics: &Pics) -> Option<&'static str> {
+    version_3_stream_callees(pics).or_else(|| {
+        (!pics.calling.class_a).then_some("the DUT does not support Class A for its call streams")
+    })
+}
+
 /// A test for callees whose call application has a controller of its
 /// own.
 pub fn separate_controller_callees(pics: &Pics) -> Option<&'static str> {
@@ -1002,6 +1046,11 @@ pub fn callers(pics: &Pics) -> Option<&'static str> {
     callees(pics).or_else(|| {
         (!pics.calling.places_calls).then_some("the DUT takes calls but does not place them")
     })
+}
+
+/// A test for callers whose inputs the tester can see bound.
+pub fn stream_callers(pics: &Pics) -> Option<&'static str> {
+    callers(pics).or_else(|| call_stream_callees(pics))
 }
 
 /// A test for callers of protocol version 3.
@@ -1052,6 +1101,7 @@ pub const OPERATOR_TESTS: &[&str] = &[
     "CALL-02.1",
     "CALL-03.1",
     "CALL-04.1",
+    "CALL-06.1",
     "CALL-11.1",
     "CALL-15.1",
     "CALL-17.1",
@@ -1065,6 +1115,7 @@ pub const OPERATOR_TESTS: &[&str] = &[
     "CALL-44.1",
     "CALL-46.1",
     "CALL-56.1",
+    "CALL-59.1",
 ];
 
 /// The tests of a DUT that a person answers, which ask the operator to
@@ -1074,6 +1125,7 @@ pub const PERSON_TESTS: &[&str] = &["CALL-55.1"];
 /// The tests that have the operator place, end or decline calls on the
 /// DUT, whether a person answers it or not.
 pub const ACTION_TESTS: &[&str] = &[
+    "CALL-06.2",
     "CALL-14.2",
     "CALL-29.1",
     "CALL-36.2",
@@ -2743,9 +2795,30 @@ impl Caller {
     }
 }
 
+impl Caller {
+    /// The formats of each of the DUT's STREAM_INPUTs, up to 32 of them.
+    fn input_formats(
+        &mut self,
+        harness: &mut dyn Harness,
+        atdecc: &mut Atdecc,
+    ) -> Result<Vec<Vec<StreamFormat>>, Stop> {
+        const MOST_INPUTS: u16 = 32;
+        let mut inputs = Vec::new();
+        for index in 0..MOST_INPUTS {
+            match self.stream_formats(harness, atdecc, DescriptorType::STREAM_INPUT, index)? {
+                Some(formats) => inputs.push(formats),
+                None => break,
+            }
+        }
+        self.evidence.push(note(
+            harness.now(),
+            format!("{} STREAM_INPUTs read", inputs.len()),
+        ));
+        Ok(inputs)
+    }
+}
+
 fn call_streams_exist(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    /// The most STREAM_INPUTs the test reads.
-    const MOST_INPUTS: u16 = 32;
     finish((|| {
         let mut caller = Caller::find(harness, pics)?;
         let outputs = caller.stated_outputs(harness, 0x0101)?;
@@ -2782,22 +2855,7 @@ fn call_streams_exist(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome,
                 )));
             }
         }
-        let mut inputs = Vec::new();
-        for index in 0..MOST_INPUTS {
-            match caller.stream_formats(
-                harness,
-                &mut atdecc,
-                DescriptorType::STREAM_INPUT,
-                index,
-            )? {
-                Some(formats) => inputs.push(formats),
-                None => break,
-            }
-        }
-        caller.evidence.push(note(
-            harness.now(),
-            format!("{} STREAM_INPUTs read", inputs.len()),
-        ));
+        let inputs = caller.input_formats(harness, &mut atdecc)?;
         if !inputs
             .iter()
             .any(|formats| formats.iter().any(is_call_sound))

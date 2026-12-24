@@ -3,7 +3,7 @@
 //!
 //! Each reads the DUT's stream outputs, if it is a talker, and its stream
 //! inputs, if it is a listener, through its ATDECC entity, and checks the
-//! AAF formats they list: the packing and rate of the samples, the SR
+//! AAF formats they list: the bit depths and rate of the samples, the SR
 //! classes, which follow from the samples a frame carries, the stream
 //! sizes in each class, and that every frame fits one Ethernet frame.
 //! The checks themselves are functions over what was read, so they are
@@ -13,7 +13,8 @@
 //! Three tests take the DUT's talker's streams as their listener, through
 //! MSRP: that its frames fit one Ethernet frame, that its audio takes the
 //! stream's channels from the lowest up, and that it sends no Class B
-//! stream at Class A's frame rate.
+//! stream at Class A's frame rate. The units, clusters and mappings behind
+//! the streams are in [`crate::media_model`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,8 +23,8 @@ use atdecc::stream_format::StreamFormat;
 use tslan_cert_engine::atdecc::Atdecc;
 use tslan_cert_engine::media::{self, MediaModel, MediaStream};
 use tslan_cert_engine::media_audio::{
-    self, AafFormat, AafReport, BASIC_RATE, EXTENDED_RATES, MOST_AVTPDU, STREAM_SIZES, class_name,
-    rate_name,
+    self, AafFormat, AafReport, BASIC_RATE, BIT_DEPTHS, EXTENDED_RATES, MOST_AVTPDU, STREAM_SIZES,
+    class_name, rate_name,
 };
 use tslan_cert_engine::peer::Control;
 use tslan_cert_engine::playback::{self, APART, OPERATOR_TONE, OutputHeard, TONES, tone_builder};
@@ -45,14 +46,15 @@ pub static TESTS: [TestCase; 14] = [
     TestCase {
         id: "BA-01.1",
         requirement: "BA-01",
-        title: "AAF 24-in-32 at 48 kHz listed",
+        title: "AAF of 24 and 32 bits at 48 kHz",
         purpose: "Reads each audio stream input and output the DUT's roles use and checks that \
-            every one lists an AAF format of 24-bit samples in 32-bit integers at 48 kHz.",
+            every stream size it lists at 48 kHz, in each SR class, is listed both in 24-bit and \
+            in 32-bit samples in 32-bit integers.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: audio_endpoints,
         ports: 1,
-        run: run_24_in_32,
+        run: run_bit_depths,
     },
     TestCase {
         id: "BA-02.1",
@@ -191,9 +193,10 @@ pub static TESTS: [TestCase; 14] = [
     TestCase {
         id: "EA-02.1",
         requirement: "EA-02",
-        title: "AAF 24-in-32 at 96 and 192 kHz",
-        purpose: "Checks that the audio streams of each role the DUT plays list AAF formats of \
-            24-bit samples in 32-bit integers at 96 kHz and at 192 kHz.",
+        title: "Both bit depths at 96 and 192 kHz",
+        purpose: "Checks that the audio streams of each role the DUT plays list an AAF format of \
+            24-bit samples and one of 32-bit samples, both in 32-bit integers, at 96 kHz and at \
+            192 kHz.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: extended_endpoints,
@@ -421,21 +424,29 @@ pub(crate) fn sides<'a>(
     sides
 }
 
-/// The AAF formats `formats` list, by rate and class, such as "48 kHz
-/// Class A: 2, 8 ch; Class B: 2, 8 ch".
+/// The AAF formats `formats` list, by rate, class and bit depth, such as
+/// "48 kHz Class A: 2, 8 ch of 24 and 32 bits; Class B: 2, 8 ch of 24 bits".
 pub fn describe_aaf(formats: &[StreamFormat]) -> String {
-    let mut by_rate: BTreeMap<u32, BTreeMap<String, BTreeSet<(u16, bool)>>> = BTreeMap::new();
+    type Sizes = BTreeMap<(u16, bool), BTreeSet<String>>;
+    let mut by_rate: BTreeMap<u32, BTreeMap<String, Sizes>> = BTreeMap::new();
     for format in formats.iter().filter_map(|format| AafFormat::of(*format)) {
         let class = format.class().map_or_else(
             || format!("{} samples a frame", format.samples_per_frame),
             |class| class_name(class).to_owned(),
         );
+        let packing = if format.sample_format == avb_stream::aaf::sample_format::INT_32 {
+            format.bit_depth.to_string()
+        } else {
+            format!("{} packed", format.bit_depth)
+        };
         by_rate
             .entry(format.rate)
             .or_default()
             .entry(class)
             .or_default()
-            .insert((format.channels, format.up_to));
+            .entry((format.channels, format.up_to))
+            .or_default()
+            .insert(packing);
     }
     if by_rate.is_empty() {
         return "no AAF format".to_owned();
@@ -445,24 +456,34 @@ pub fn describe_aaf(formats: &[StreamFormat]) -> String {
         .map(|(rate, classes)| {
             let classes: Vec<String> = classes
                 .iter()
-                .map(|(class, channels)| {
-                    let channels: Vec<String> = channels
-                        .iter()
-                        .map(|(count, up_to)| {
-                            if *up_to {
-                                format!("up to {count}")
-                            } else {
-                                count.to_string()
-                            }
-                        })
-                        .collect();
-                    format!("{class}: {} ch", channels.join(", "))
-                })
+                .map(|(class, sizes)| format!("{class}: {}", describe_sizes(sizes)))
                 .collect();
             format!("{} {}", rate_name(*rate), classes.join("; "))
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The stream sizes of one class, those of the same bit depths together:
+/// "2, 8 ch of 24 and 32 bits".
+fn describe_sizes(sizes: &BTreeMap<(u16, bool), BTreeSet<String>>) -> String {
+    let mut by_depths: BTreeMap<&BTreeSet<String>, Vec<String>> = BTreeMap::new();
+    for ((count, up_to), depths) in sizes {
+        let size = if *up_to {
+            format!("up to {count}")
+        } else {
+            count.to_string()
+        };
+        by_depths.entry(depths).or_default().push(size);
+    }
+    by_depths
+        .into_iter()
+        .map(|(depths, sizes)| {
+            let depths: Vec<&str> = depths.iter().map(String::as_str).collect();
+            format!("{} ch of {} bits", sizes.join(", "), depths.join(" and "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Checks each side's audio streams with `check`, which gives what it
@@ -502,25 +523,20 @@ fn judge_sides(
     Finding::judged(failures, passed, notes)
 }
 
-/// BA-01: every audio stream lists AAF in 24-in-32 at 48 kHz.
-pub fn check_24_in_32(model: &MediaModel, pics: &Pics) -> Finding {
+/// BA-01: every size and class an audio stream lists at 48 kHz, it lists in
+/// 24-bit and in 32-bit samples in 32-bit integers.
+pub fn check_bit_depths(model: &MediaModel, pics: &Pics) -> Finding {
     judge_sides(
         model,
         pics,
-        "every audio stream lists AAF of 24-bit samples in 32-bit integers at 48 kHz",
+        "every audio stream lists its sizes at 48 kHz in 24-bit and in 32-bit samples",
         |side| {
             side.streams
                 .iter()
-                .filter(|stream| {
-                    !media_audio::aaf_formats(&stream.formats)
-                        .iter()
-                        .any(|format| format.rate == BASIC_RATE && format.is_24_in_32())
-                })
-                .map(|stream| {
-                    format!(
-                        "{} lists no AAF format of 24-bit samples in 32-bit integers at 48 kHz",
-                        stream.label()
-                    )
+                .flat_map(|stream| {
+                    media_audio::bit_depth_problems(&stream.formats, BASIC_RATE)
+                        .into_iter()
+                        .map(|problem| format!("{} {problem}", stream.label()))
                 })
                 .collect()
         },
@@ -669,24 +685,26 @@ pub fn check_frame_size(model: &MediaModel, pics: &Pics) -> Finding {
     )
 }
 
-/// EA-02: 24-in-32 at 96 and 192 kHz.
+/// EA-02: AAF in 24-bit and in 32-bit samples at 96 and 192 kHz.
 pub fn check_extended_rates(model: &MediaModel, pics: &Pics) -> Finding {
     judge_sides(
         model,
         pics,
-        "the audio streams list AAF of 24-bit samples in 32-bit integers at 96 and 192 kHz",
+        "the audio streams list AAF of 24-bit and of 32-bit samples at 96 and 192 kHz",
         |side| {
             let formats = side.formats();
             let aaf = media_audio::aaf_formats(&formats);
             EXTENDED_RATES
                 .into_iter()
-                .filter(|rate| {
+                .flat_map(|rate| BIT_DEPTHS.map(|bit_depth| (rate, bit_depth)))
+                .filter(|(rate, bit_depth)| {
                     !aaf.iter()
-                        .any(|format| format.rate == *rate && format.is_24_in_32())
+                        .any(|format| format.rate == *rate && format.is_at_depth(*bit_depth))
                 })
-                .map(|rate| {
+                .map(|(rate, bit_depth)| {
                     format!(
-                        "its {}s list no AAF format of 24-bit samples in 32-bit integers at {}",
+                        "its {}s list no AAF format of {bit_depth}-bit samples in 32-bit integers \
+                         at {}",
                         side.descriptor,
                         rate_name(rate)
                     )
@@ -823,8 +841,8 @@ fn run_check(
     Ok(check(&model, pics).outcome(harness.now(), evidence))
 }
 
-fn run_24_in_32(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
-    run_check(harness, pics, check_24_in_32)
+fn run_bit_depths(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    run_check(harness, pics, check_bit_depths)
 }
 
 fn run_class_b(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
@@ -1241,7 +1259,11 @@ fn run_playback(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Harne
     };
     let played = outputs.min(layout.channels);
     peer.add_stream(harness.now(), stream, true);
-    let mut evidence = Vec::new();
+    let mapped = crate::media_changes::first_input_mappings(&mut atdecc, harness)?;
+    let mut evidence = vec![Evidence {
+        time: harness.now(),
+        note: mapped,
+    }];
     if let Err(outcome) = crate::srp::bind_first_input(&mut peer, harness, dut, &mut evidence)? {
         peer.finish(harness)?;
         return Ok(outcome);
@@ -1411,7 +1433,7 @@ fn record_outputs(
 mod tests {
     use super::*;
     use atdecc::descriptor::{DescriptorType, StreamFlags};
-    use tslan_cert_engine::media_audio::{aaf_24_in_32, table_formats};
+    use tslan_cert_engine::media_audio::{aaf_24_in_32, at_both_depths, table_formats};
     use tslan_cert_engine::pics::ProfileClaim;
 
     fn stream(input: bool, index: u16, formats: Vec<StreamFormat>) -> MediaStream {
@@ -1451,13 +1473,13 @@ mod tests {
     }
 
     fn basic() -> Vec<StreamFormat> {
-        table_formats(BASIC_RATE)
+        at_both_depths(table_formats(BASIC_RATE))
     }
 
     fn extended() -> Vec<StreamFormat> {
         let mut formats = basic();
         for rate in EXTENDED_RATES {
-            formats.extend(table_formats(rate));
+            formats.extend(at_both_depths(table_formats(rate)));
         }
         formats
     }
@@ -1487,7 +1509,7 @@ mod tests {
     }
 
     const CHECKS: [(&str, Check); 9] = [
-        ("BA-01", check_24_in_32),
+        ("BA-01", check_bit_depths),
         ("BA-02", check_class_b),
         ("BA-03", check_class_a),
         ("BA-04", check_two_and_eight),
@@ -1514,7 +1536,7 @@ mod tests {
         assert_eq!(failing(extended()), Vec::<&str>::new());
         let finding = check_two_and_eight(&model(extended()), &pics(&["audio_extended"]));
         assert!(
-            finding.notes[0].contains("48 kHz Class A: 2, 8, 16, 32 ch"),
+            finding.notes[0].contains("48 kHz Class A: 2, 8, 16, 32 ch of 24 and 32 bits; Class B"),
             "{finding:?}"
         );
         assert_eq!(table_formats(BASIC_RATE).len(), 7);
@@ -1523,10 +1545,24 @@ mod tests {
 
     #[test]
     fn each_broken_set_fails_its_own_check_only() {
-        let cases: [(&str, Vec<StreamFormat>); 9] = [
+        let cases: [(&str, Vec<StreamFormat>); 12] = [
             (
                 "BA-01",
-                repacked(extended(), |format| format.rate == BASIC_RATE),
+                repacked(extended(), |format| {
+                    format.rate == BASIC_RATE && format.is_24_in_32()
+                }),
+            ),
+            (
+                "BA-01",
+                without(extended(), |format| {
+                    format.rate == BASIC_RATE && format.is_32_bit()
+                }),
+            ),
+            (
+                "BA-01",
+                without(extended(), |format| {
+                    format.rate == BASIC_RATE && format.is_32_bit() && format.channels != 2
+                }),
             ),
             (
                 "BA-02",
@@ -1556,12 +1592,21 @@ mod tests {
             ),
             ("BA-06", {
                 let mut formats = extended();
-                formats.push(aaf_24_in_32(BASIC_RATE, SrClass::B, 32));
+                let wide = aaf_24_in_32(BASIC_RATE, SrClass::B, 32);
+                formats.extend(at_both_depths(vec![wide]));
                 formats
             }),
             (
                 "EA-02",
-                repacked(extended(), |format| format.rate != BASIC_RATE),
+                repacked(extended(), |format| {
+                    format.rate != BASIC_RATE && format.is_24_in_32()
+                }),
+            ),
+            (
+                "EA-02",
+                without(extended(), |format| {
+                    format.rate != BASIC_RATE && format.is_32_bit()
+                }),
             ),
             (
                 "EA-03",
@@ -1603,7 +1648,7 @@ mod tests {
     fn a_side_without_audio_streams_is_inconclusive() {
         let mut model = model(basic());
         model.outputs.clear();
-        let finding = check_24_in_32(&model, &pics(&["audio_basic"]));
+        let finding = check_bit_depths(&model, &pics(&["audio_basic"]));
         assert_eq!(finding.verdict, Verdict::Inconclusive);
         assert!(finding.summary.contains("STREAM_OUTPUT"));
     }

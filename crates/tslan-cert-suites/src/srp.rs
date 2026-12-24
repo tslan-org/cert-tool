@@ -30,7 +30,7 @@ use crate::{Observes, Pics, Role, SrClass, TestCase, UntestedRequirement};
 pub const UNTESTED: &[UntestedRequirement] = &[];
 
 /// The stream reservation tests.
-pub static TESTS: [TestCase; 23] = [
+pub static TESTS: [TestCase; 24] = [
     TestCase {
         id: "CORE-07.1",
         requirement: "CORE-07",
@@ -337,6 +337,20 @@ pub static TESTS: [TestCase; 23] = [
         ports: 1,
         run: probes,
     },
+    TestCase {
+        id: "CORE-44.1",
+        requirement: "CORE-44",
+        title: "LeaveTime of 5 s, with immediate Leave",
+        purpose: "Withdraws a Talker Advertise the DUT listens to, or a Listener Ready the DUT \
+            streams to, with a Leave, and checks that the DUT reacts within 600 ms. Declares it \
+            again, then stops declaring it with no Leave and sends a LeaveAll: the DUT must \
+            keep it for 4.5 to 7.5 s. AVB Core §3.1 recommends both, so a miss warns.",
+        observes: Observes::Wire,
+        duration_seconds: 25,
+        applies: stream_devices,
+        ports: 1,
+        run: long_leave_time,
+    },
 ];
 
 // ---------------------------------------------------------------------
@@ -363,7 +377,7 @@ fn domain_endpoints(pics: &Pics) -> Option<&'static str> {
 }
 
 /// A talker that runs MRP, with a stream output.
-fn stream_talkers(pics: &Pics) -> Option<&'static str> {
+pub(crate) fn stream_talkers(pics: &Pics) -> Option<&'static str> {
     if !pics.has_role(Role::Talker) {
         return Some("the DUT is not a talker");
     }
@@ -376,7 +390,7 @@ fn stream_talkers(pics: &Pics) -> Option<&'static str> {
 }
 
 /// A listener that runs MRP, with a stream input.
-fn stream_listeners(pics: &Pics) -> Option<&'static str> {
+pub(crate) fn stream_listeners(pics: &Pics) -> Option<&'static str> {
     if !pics.has_role(Role::Listener) {
         return Some("the DUT is not a listener");
     }
@@ -554,14 +568,14 @@ fn connect_first_output(
 
 /// What the DUT's talker gives a test that has it stream: the stream, and
 /// its first frame's arrival.
-struct DutStream {
+pub(crate) struct DutStream {
     declaration: TalkerDeclaration,
     first_frame: Nanos,
 }
 
 /// Has the DUT stream its first stream output to the tester, or gives the
 /// outcome that says why it cannot.
-fn start_dut_stream(
+pub(crate) fn start_dut_stream(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,
@@ -642,7 +656,7 @@ pub(crate) fn bind_first_input(
 
 /// Binds the DUT's stream input `input` to the tester's stream output 0,
 /// or gives the outcome that says why it cannot.
-fn bind_input(
+pub(crate) fn bind_input(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,
@@ -708,7 +722,7 @@ pub(crate) fn tidy_listener(
 
 /// Undoes the binding of stream input `input` and the tester's
 /// declarations.
-fn tidy_input(
+pub(crate) fn tidy_input(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,
@@ -721,7 +735,7 @@ fn tidy_input(
 /// The stream input a test binds: a voice endpoint's playback input, as
 /// GET_VOICE_CAPABILITIES gives it, and input 0 on any other device or
 /// when the answer gives none.
-fn input_to_bind(atdecc: &mut Atdecc, harness: &mut dyn Harness, pics: &Pics) -> u16 {
+pub(crate) fn input_to_bind(atdecc: &mut Atdecc, harness: &mut dyn Harness, pics: &Pics) -> u16 {
     if !pics.has_role(Role::VoiceEndpoint) {
         return 0;
     }
@@ -752,7 +766,7 @@ fn input_to_bind(atdecc: &mut Atdecc, harness: &mut dyn Harness, pics: &Pics) ->
 }
 
 /// Undoes a CONNECT_TX and the tester's declarations.
-fn tidy_talker(
+pub(crate) fn tidy_talker(
     peer: &mut SrpPeer,
     harness: &mut dyn Harness,
     dut: EntityId,
@@ -1400,6 +1414,242 @@ fn domain_rejoin(
         )));
     }
     Ok(None)
+}
+
+// ---------------------------------------------------------------------
+// CORE-44.1
+
+/// The latest an immediate Leave shows: before the shortest LeaveTime of
+/// IEEE 802.1Q-2022 Table 10-7 has passed.
+const IMMEDIATE_LEAVE: Nanos = 600 * MILLISECOND;
+
+/// The LeaveTime AVB Core §3.1 recommends.
+const SHORTEST_LEAVE: Nanos = 4500 * MILLISECOND;
+const LONGEST_LEAVE: Nanos = 7500 * MILLISECOND;
+
+/// What a Leave or a LeaveAll takes to show on the wire beside the
+/// LeaveTime: JoinTime at each end.
+const LEAVE_SLACK: Nanos = 250 * MILLISECOND;
+
+/// The attribute of a stream that the tester declares to the DUT, whose
+/// end the DUT shows by what it then does.
+#[derive(Clone, Copy)]
+enum Declared {
+    /// The tester's Talker Advertise: the DUT withdraws its Listener.
+    Talker(u64),
+    /// The tester's Listener Ready: the DUT stops the stream.
+    Listener(u64),
+}
+
+impl Declared {
+    fn stream_id(self) -> u64 {
+        match self {
+            Self::Talker(stream_id) | Self::Listener(stream_id) => stream_id,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Talker(_) => "Talker Advertise",
+            Self::Listener(_) => "Listener Ready",
+        }
+    }
+
+    /// Runs the peer until the DUT shows that it took the attribute off,
+    /// or `limit`: when it did, from `from` on.
+    fn taken_off(
+        self,
+        peer: &mut SrpPeer,
+        harness: &mut dyn Harness,
+        from: Nanos,
+        limit: Nanos,
+    ) -> Result<Option<Nanos>, HarnessError> {
+        let stream_id = self.stream_id();
+        match self {
+            Self::Talker(_) => {
+                let key = stream_id.to_be_bytes();
+                let mut left = None;
+                peer.run_until(harness, limit, &mut |event| match event {
+                    SrpEvent::Mrpdu(record)
+                        if record.time >= from && record.leaves(attribute::LISTENER, &key) =>
+                    {
+                        left = Some(record.time);
+                        Control::Stop
+                    }
+                    _ => Control::Continue,
+                })?;
+                Ok(left)
+            }
+            Self::Listener(_) => {
+                let (last, quiet) =
+                    peer.wait_for_stream_end(harness, limit, stream_id, 300 * MILLISECOND)?;
+                Ok(quiet.then_some(last.unwrap_or(from).max(from)))
+            }
+        }
+    }
+}
+
+fn long_leave_time(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let mut atdecc = Atdecc::new(harness);
+    let dut = match dut_entity(&mut atdecc, harness) {
+        Ok(dut) => dut,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut evidence = Vec::new();
+    let mut peer = neighbor(harness, pics);
+    if stream_listeners(pics).is_none() {
+        let vlan = class_domain(SrClass::A).vlan_id;
+        let stream = tester_stream(&peer, &mut atdecc, harness, pics, 0, vlan);
+        let stream_id = stream.stream_id();
+        peer.add_stream(harness.now(), stream, true);
+        let outcome = match bind_first_input(&mut peer, harness, dut, &mut evidence)? {
+            Ok(()) => both_leaves(&mut peer, harness, Declared::Talker(stream_id), evidence)?,
+            Err(outcome) => outcome,
+        };
+        tidy_listener(&mut peer, harness, dut)?;
+        return Ok(outcome);
+    }
+    let outcome = match start_dut_stream(&mut peer, harness, dut, &mut evidence)? {
+        Ok(stream) => {
+            let declared = Declared::Listener(stream.declaration.stream_id);
+            both_leaves(&mut peer, harness, declared, evidence)?
+        }
+        Err(outcome) => outcome,
+    };
+    tidy_talker(&mut peer, harness, dut)?;
+    Ok(outcome)
+}
+
+/// Withdraws the attribute with a Leave, and then with none, and judges
+/// how long the DUT keeps it each time.
+fn both_leaves(
+    peer: &mut SrpPeer,
+    harness: &mut dyn Harness,
+    declared: Declared,
+    mut evidence: Vec<Evidence>,
+) -> Result<Outcome, HarnessError> {
+    let stream_id = declared.stream_id();
+    let name = declared.name();
+    if let Declared::Talker(_) = declared
+        && let Err(outcome) = wait_listener_ready(peer, harness, stream_id, &mut evidence)?
+    {
+        return Ok(outcome);
+    }
+    let attribute_type = match declared {
+        Declared::Talker(_) => {
+            peer.withdraw_talker(harness.now(), stream_id);
+            attribute::TALKER_ADVERTISE
+        }
+        Declared::Listener(_) => {
+            peer.withdraw_listener(harness.now(), stream_id);
+            attribute::LISTENER
+        }
+    };
+    let key = stream_id.to_be_bytes();
+    let deadline = harness.now() + SECOND;
+    let Some(left) = run_until_tester_leave(peer, harness, attribute_type, &key, deadline)? else {
+        return Ok(Outcome::inconclusive(
+            format!("tslan-cert's Leave of its {name} did not go out"),
+            evidence,
+        ));
+    };
+    evidence.push(note(left, format!("the tester's Leave of its {name}")));
+    let off = declared.taken_off(peer, harness, left, left + 8 * SECOND)?;
+    let immediate = off.is_some_and(|off| off - left < IMMEDIATE_LEAVE);
+    evidence.push(match off {
+        Some(off) => note(
+            off,
+            format!(
+                "the DUT took it off {:.0} ms after the Leave",
+                milliseconds(off - left)
+            ),
+        ),
+        None => note(harness.now(), "the DUT kept it for 8 s after the Leave"),
+    });
+    if !immediate {
+        return Ok(Outcome::new(
+            Verdict::Warn,
+            format!(
+                "did not take a withdrawn {name} off within {} ms of its Leave, as the immediate \
+                 Leave that AVB Core recommends would",
+                IMMEDIATE_LEAVE / MILLISECOND
+            ),
+            evidence,
+        ));
+    }
+
+    // The tester's own registration of the DUT's Listener ends first.
+    peer.run_for(harness, 1500 * MILLISECOND)?;
+    let now = harness.now();
+    let again = match declared {
+        Declared::Talker(_) => {
+            peer.advertise_stream(now, stream_id);
+            wait_listener_ready(peer, harness, stream_id, &mut evidence)?
+        }
+        Declared::Listener(_) => {
+            peer.declare_listener(now, stream_id, ListenerState::Ready);
+            match peer.wait_for_stream(harness, now + 5 * SECOND, stream_id)? {
+                Some(_) => Ok(()),
+                None => Err(Outcome::inconclusive(
+                    "the DUT did not stream again within 5 s of Listener Ready",
+                    evidence.clone(),
+                )),
+            }
+        }
+    };
+    if let Err(outcome) = again {
+        return Ok(outcome);
+    }
+    peer.run_for(harness, SECOND)?;
+    match declared {
+        Declared::Talker(_) => peer.drop_talker(harness.now(), stream_id),
+        Declared::Listener(_) => peer.drop_listener(harness.now(), stream_id),
+    }
+    let asked = peer.send_leave_all(harness, Application::Msrp)?;
+    evidence.push(note(
+        asked,
+        format!("a LeaveAll, after which the tester does not declare its {name} again"),
+    ));
+    let limit = asked + LONGEST_LEAVE + SECOND;
+    let off = declared.taken_off(peer, harness, asked, limit)?;
+    let kept = off.map(|off| off - asked);
+    evidence.push(match off {
+        Some(off) => note(
+            off,
+            format!(
+                "the DUT took it off {:.2} s after the LeaveAll",
+                milliseconds(off - asked) / 1000.0
+            ),
+        ),
+        None => note(limit, "the DUT has not taken it off"),
+    });
+    evidence.push(note(
+        harness.now(),
+        "unchecked: bridges, whose LeaveTime AVB Core §1.3 leaves open",
+    ));
+    let recommended = SHORTEST_LEAVE - LEAVE_SLACK..=LONGEST_LEAVE + LEAVE_SLACK;
+    Ok(match kept {
+        Some(kept) if recommended.contains(&kept) => Outcome::pass(
+            format!(
+                "took a withdrawn {name} off at once, and kept one that was not declared again \
+                 for {:.1} s",
+                milliseconds(kept) / 1000.0
+            ),
+            evidence,
+        ),
+        kept => Outcome::new(
+            Verdict::Warn,
+            format!(
+                "kept a {name} that was not declared again after a LeaveAll for {}, not the 4.5 \
+                 to 7.5 s that AVB Core recommends",
+                kept.map_or_else(
+                    || "over 8 s".to_owned(),
+                    |kept| format!("{:.2} s", milliseconds(kept) / 1000.0)
+                )
+            ),
+            evidence,
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------
