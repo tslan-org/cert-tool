@@ -597,6 +597,7 @@ impl FaultyDut {
         let mut model = EntityModel::default();
         self.add_robotics_descriptors(&mut model);
         self.add_voice_descriptors(&mut model);
+        self.add_extended_video_descriptors(&mut model);
         self.add_media_descriptors(&mut model);
         self.add_video_descriptors(&mut model);
         self.add_audio_descriptors(&mut model);

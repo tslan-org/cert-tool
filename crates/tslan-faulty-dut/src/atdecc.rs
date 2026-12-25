@@ -76,6 +76,9 @@ impl FaultyDut {
             command_type if self.answers_voice_aem(command_type, payload) => {
                 self.voice_aem_response(command_type, payload)
             }
+            command if self.answers_extended_video(command, payload) => {
+                self.extended_video_aem_response(command, payload)
+            }
             _ if self.robotics_answers(command_type) => {
                 self.restart_robotics(now);
                 (AemStatus::SUCCESS, payload.to_vec())
@@ -219,8 +222,12 @@ impl FaultyDut {
             bytes.truncate(length);
             self.emit_atdecc(frame.source, bytes, out);
         }
-        if changed && !self.voice_mutes(command.command_type) {
+        if changed
+            && !self.voice_mutes(command.command_type)
+            && !self.transfer_mutes(command.command_type)
+        {
             self.notify(command.command_type, &payload, Some(controller), out);
         }
+        self.tell_transfers(out);
     }
 }

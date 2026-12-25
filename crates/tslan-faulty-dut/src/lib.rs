@@ -36,6 +36,8 @@ mod calling;
 mod core_faults;
 mod domain1;
 mod entity;
+mod extended_h264;
+mod extended_raw;
 mod gptp;
 mod gptp_domain0;
 mod listener;
@@ -52,6 +54,7 @@ mod streams;
 mod talker;
 mod tscf;
 mod tscf_srp;
+mod video_extended;
 mod voice;
 mod wireless;
 
@@ -59,6 +62,8 @@ pub use crate::bridge::{BridgeFault, FaultyBridge};
 pub use crate::calling::{CallFault, person_answered_pics};
 pub use crate::core_faults::CoreFault;
 pub use crate::domain1::Domain1Fault;
+pub use crate::extended_h264::ExtendedH264Fault;
+pub use crate::extended_raw::ExtendedRawFault;
 pub use crate::gptp::GptpFault;
 pub use crate::lite::LiteFault;
 pub use crate::media::{MediaFault, video_listener, video_listener_at, video_talker};
@@ -68,6 +73,7 @@ pub use crate::robotics::RoboticsFault;
 pub use crate::srp::{SrpFault, advertises_when_probed, many_outputs, stream_endpoint};
 pub use crate::streams::{AafPayload, PayloadBuilder, StreamPayload, TalkerFrame};
 pub use crate::tscf::TscfFault;
+pub use crate::video_extended::{extended_video_listener, extended_video_talker};
 pub use crate::voice::VoiceFault;
 pub use crate::wireless::WirelessFault;
 
@@ -95,6 +101,8 @@ pub enum Fault {
     Lite(LiteFault),
     Core(CoreFault),
     Video(VideoFault),
+    ExtendedRaw(ExtendedRawFault),
+    ExtendedH264(ExtendedH264Fault),
 }
 
 /// What a protocol module's faults say about themselves.
@@ -144,6 +152,13 @@ impl Fault {
         all.extend(LiteFault::ALL.iter().copied().map(Self::Lite));
         all.extend(CoreFault::ALL.iter().copied().map(Self::Core));
         all.extend(VideoFault::ALL.iter().copied().map(Self::Video));
+        all.extend(ExtendedRawFault::ALL.iter().copied().map(Self::ExtendedRaw));
+        all.extend(
+            ExtendedH264Fault::ALL
+                .iter()
+                .copied()
+                .map(Self::ExtendedH264),
+        );
         all
     }
 
@@ -164,6 +179,8 @@ impl Fault {
             Self::Lite(fault) => fault,
             Self::Core(fault) => fault,
             Self::Video(fault) => fault,
+            Self::ExtendedRaw(fault) => fault,
+            Self::ExtendedH264(fault) => fault,
         }
     }
 
@@ -239,6 +256,7 @@ pub fn sample_pics() -> Vec<Pics> {
     samples.extend(srp::sample_pics());
     samples.extend(wireless::sample_pics());
     samples.extend(media::sample_pics());
+    samples.extend(video_extended::sample_pics());
     samples.extend(voice::sample_pics());
     samples.extend(calling::sample_pics());
     samples.extend(bridge::sample_pics());
@@ -296,6 +314,7 @@ pub struct FaultyDut {
     domain1: domain1::Domain1,
     srp: srp::SrpState,
     media_model: media_audio_entity::MediaModelState,
+    extended_video: video_extended::ExtendedControls,
     voice: Option<voice::VoiceUnit>,
     assistant: Option<voice::Assistant>,
     calling: Option<calling::CallSide>,
@@ -324,6 +343,8 @@ impl FaultyDut {
         let mac = MacAddress([0x02, 0x00, 0x5e, 0x10, 0x00, 0x01]);
         let robotics = robotics::RoboticsNode::for_pics(pics, fault, mac);
         let streaming = entity::with_a_stream(pics, robotics.describes_streams());
+        let voice = voice::VoiceUnit::for_pics(pics, fault);
+        let voice_controls = voice.as_ref().map_or(0, voice::VoiceUnit::control_count);
         let mut dut = Self {
             pics: pics.clone(),
             fault,
@@ -339,7 +360,8 @@ impl FaultyDut {
             domain1: domain1::Domain1::new(pics, mac, domain1::fault(fault), software_time),
             srp: srp::SrpState::new(&streaming, fault),
             media_model: media_audio_entity::MediaModelState::default(),
-            voice: voice::VoiceUnit::for_pics(pics, fault),
+            extended_video: video_extended::ExtendedControls::for_pics(pics, voice_controls),
+            voice,
             assistant: voice::Assistant::for_pics(pics, fault),
             calling: calling::CallSide::for_pics(pics, fault),
             lite: lite::LiteEndpoint::new(pics, mac, lite::fault(fault)),
@@ -348,6 +370,7 @@ impl FaultyDut {
         };
         dut.start_media_model();
         dut.set_video_transit_times();
+        dut.list_h264_levels();
         dut.number_entity_model();
         dut
     }

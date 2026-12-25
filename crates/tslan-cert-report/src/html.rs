@@ -290,7 +290,7 @@ fn coverage(page: &mut String, report: &RunReport, pics: &Pics, knowledge: &Know
             "<table class=\"coverage\">\n<thead><tr><th>Requirement</th><th>Verdict</th><th>Text</th><th>Covered by</th></tr></thead>\n<tbody>\n",
         );
         for (requirement, covered) in &coverage.rows {
-            let verdict = knowledge.requirement_verdict(&requirement.id, &report.results);
+            let verdict = knowledge.requirement_verdict(&requirement.id, &report.results, pics);
             let by = match covered {
                 Covered::Tests(tests) => tests
                     .iter()
@@ -309,6 +309,9 @@ fn coverage(page: &mut String, report: &RunReport, pics: &Pics, knowledge: &Know
                     .collect::<Vec<_>>()
                     .join("<br>"),
                 Covered::Declared(reason) | Covered::NotTestable(reason) => escape(reason),
+                Covered::Profile(key) => {
+                    format!("every requirement of <code>{}</code>", escape(key))
+                }
                 Covered::Captures(checks)
                     if checks.iter().any(|check| {
                         report.results.iter().any(|result| result.test == *check)

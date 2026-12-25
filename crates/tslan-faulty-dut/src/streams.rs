@@ -61,6 +61,9 @@ pub trait StreamPayload {
     fn fall_back(&mut self) -> bool {
         false
     }
+    /// Raw video goes on in the transfer function `event`, from its next
+    /// frame.
+    fn set_transfer_function(&mut self, _event: u8) {}
     /// The AVTPDU of one frame, from its subtype on.
     fn pdu(&mut self, frame: &TalkerFrame) -> Vec<u8>;
 }

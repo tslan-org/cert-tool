@@ -261,8 +261,11 @@ ID, for each profile version, to:
 - one or more tests;
 - DECLARED, where only the vendor can say (for example, "stores its
   bindings" when the DUT has no means to restart it remotely and no
-  operator is present); or
-- NOT TESTABLE, with the reason, where the tool cannot check it.
+  operator is present);
+- NOT TESTABLE, with the reason, where the tool cannot check it; or
+- another profile, where the requirement is that profile's whole set,
+  such as EV-01 (Basic Video). `verify` then needs the PICS to claim
+  that profile too.
 
 `tslan-cert coverage` prints the table, so the coverage of each profile
 version is public.
@@ -358,6 +361,7 @@ captures checkable, and certification rests on that.
 | AVB Wireless 1.0 | AP, station | an AX210, as station to test an AP, as AP to test a station | Mode A and Mode B time; individually addressed Announce and Signaling; unicast translation; the BSSID carrier; ACMP copies; admission by frame budget; Class A only when allowed; UP and PCP; GET_WIRELESS_STATUS | FTM support varies by chip and firmware; airtime and regulatory domain vary by bench |
 | Basic Audio 1.0, Extended Audio 1.0 | talker, listener | 1 port | AAF, 24-bit and 32-bit samples in 32 bits, at 48, 96 and 192 kHz; Class B always, Class A where required; 2 and 8 channels in each class, and every smaller size; samples per frame; one AVTPDU per Ethernet frame; channels from the lowest; no Class B stream at Class A's rate; AUDIO_UNITs, one-channel MBLA clusters and stated latency; mappings changed, refused and kept across a restart; formats refused while a stream runs | How well a listener plays audio, past the channel each output plays (BA-07.2): GET_COUNTERS, or the media probe |
 | Basic Video 1.0 | talker, listener | 1 port | MJPEG offered and accepted; RFC 2435 fragmentation, the M bit, `tv` in the last AVTPDU; H.264 packet types, `ptv` and `h264_timestamp`; the reservation limit for the link rate, a smaller one at 720p, and the fallback to it; pacing across the frame period, and each frame sent by its deadline; the formats, picture sizes and frame rates listed for the link rate; the frame rate in VIDEO_CLUSTER; raw video's packets, header fields, reservation and presentation times, sent and accepted; H.264 offered beside MJPEG, with square pixels; VIDEO_UNITs, clusters, maps and stated latency; formats, sizes and rates set; audio paired with video by unit index and sent together | Whether a listener shows the picture: its counters, or the operator |
+| Extended Video 1.0 | talker, listener | 1 port of 1 Gb/s or faster | raw video in 4:4:4 and at 10 bits: its packing, header fields and colour space, in Class A; the formats listed and taken for the link rate; streams over 75% of the link refused; `evt`, HLG and PQ, and the transfer function CONTROL; H.264 in the Main and High profiles: the level, the reservation and bit rate, B pictures, and its CONTROL. EV-01 and EV-02 are covered by the tests of Basic Video and Extended Audio | Raw video above 1080p at 30 frames a second in 4:4:4 does not fit the tester's port, so larger formats are checked in the descriptors. Whether a listener applies HLG or PQ, and decodes each level, shows only on its display. JPEG XS has no stream format yet |
 | Voice Assistant 1.0 | voice endpoint, assistant | 1 port | the voice unit; capture channel kinds; the protocol's commands within 240 ms and its status codes; unsolicited responses and events; gates that keep bindings and close within 5 ms; CONTROL descriptors, named, and settings kept across a restart; the voice activity byte's placement, its bits, and zero in silence; reserved fields; the state SET_VOICE_STATE returns; events numbered and stamped on PTP time, within 10 ms; an assistant dropping a repeated event; with the operator, the endpoint's own sound ducked and stopped, and its indicator | Whether voice activity is detected correctly needs speech at the microphone: the probe or a speaker, later |
 | AV Calling 1.0 | call endpoint, call entity | 1 port | the whole call protocol, with the tester as the other side: probing, ringing, retries, timers, ring limits, no sound or pictures before an answer, unbinding at the end, formats and classes, a call in Class A, reading the other side's `path_latency` before playing; VENDOR_UNIQUE_SUPPORTED | "Starts the call application" needs it closed, an operator step. Lip sync shows only at the DUT's speaker and display |
 | Robotics 1.0 | bridge, controller, safety supervisor, actuator | 1 to 3 ports; Tier 2 needs TAS and preemption | Domain 1 relay and endpoint rules; PCP and queue mapping; CBS idle slopes and the 75% budget; PSFP policing; CRC-32C, epochs and counters; the safety state machine, driven by faults and read from `JointStateArray`; heartbeat rate and contents; the ATDECC entity | Actuators are tested with their motors disconnected or in a fixture; the tester never sends torque to a moving robot |
@@ -480,7 +484,7 @@ go.
 Each milestone ships as a release usable on its own: after the first, a
 vendor can already check gPTP.
 
-Where it stands on 2026-12-09: every requirement of the ten profiles has
+Where it stands on 2026-12-24: every requirement of the 11 profiles has
 a test, a capture check, or an UNTESTED entry that says why the network
 cannot show it (DECLARED or NOT TESTABLE). Each test is checked against
 the simulated device, where each of its faults must fail it and pass

@@ -17,7 +17,9 @@ use std::collections::BTreeSet;
 use atdecc::stream_format::{Cvf, FormatKind, StreamFormat};
 use avb_stream::cvf::{self, Codec};
 
+use crate::h264::Hrd;
 use crate::media_audio::{Problem, timestamp_difference};
+use crate::video_extended::{HIGH, MAIN};
 use crate::{MILLISECOND, Nanos};
 
 /// The most octets an AVTPDU may have (IEEE 1722-2016, 4.4.4.10).
@@ -52,9 +54,11 @@ pub const RESTART_TYPES: u8 = 64;
 /// NAL unit types (H.264, Table 7-1; RFC 6184, 5.2).
 pub mod nal {
     pub const SLICE: u8 = 1;
+    pub const PARTITION_A: u8 = 2;
     pub const IDR: u8 = 5;
     pub const SPS: u8 = 7;
     pub const PPS: u8 = 8;
+    pub const FILLER: u8 = 12;
     pub const STAP_A: u8 = 24;
     pub const STAP_B: u8 = 25;
     pub const MTAP16: u8 = 26;
@@ -212,6 +216,13 @@ pub struct VideoReport {
     /// IDR pictures without both parameter sets before them in their
     /// access unit (BV-08).
     pub idr_without_parameter_sets: Vec<Problem>,
+    /// The slice_type of each H.264 slice, each once.
+    pub slice_types: BTreeSet<u8>,
+    /// H.264 pictures with a B slice.
+    pub b_pictures: usize,
+    /// The octets of H.264 NAL units that each AVTPDU carries, with when
+    /// it arrived.
+    pub nal_octets: Vec<(Nanos, usize)>,
     pub sequence_gaps: u32,
 }
 
@@ -232,25 +243,25 @@ impl VideoReport {
             .collect()
     }
 
-    /// The median time between frames, by their presentation times, or
-    /// for H.264 without them by their 90 kHz timestamps.
+    /// Whether it carries H.264 in the Main or High profile.
+    pub fn is_main_or_high(&self) -> bool {
+        self.sps.iter().any(Sps::is_main_or_high)
+    }
+
+    /// The median time between frames in the order of display, by their
+    /// presentation times, or for H.264 without them by their 90 kHz
+    /// timestamps.
     pub fn frame_period(&self) -> Option<Nanos> {
-        let mut steps: Vec<i64> = self
-            .presentations()
-            .windows(2)
-            .map(|pair| timestamp_difference(pair[1], pair[0]))
-            .filter(|step| *step > 0)
-            .collect();
+        let mut steps = display_steps(&self.presentations());
         if steps.is_empty() {
             let ticks: Vec<u32> = self
                 .frames
                 .iter()
                 .filter_map(|frame| frame.h264_timestamp)
                 .collect();
-            steps = ticks
-                .windows(2)
-                .map(|pair| timestamp_difference(pair[1], pair[0]) * 1_000_000_000 / H264_CLOCK)
-                .filter(|step| *step > 0)
+            steps = display_steps(&ticks)
+                .into_iter()
+                .map(|step| step * 1_000_000_000 / H264_CLOCK)
                 .collect();
         }
         steps.sort_unstable();
@@ -275,6 +286,25 @@ impl VideoReport {
             )
             .max()
     }
+}
+
+/// The times between frames in the order of display, from their timestamps
+/// in the order they came.
+fn display_steps(timestamps: &[u32]) -> Vec<i64> {
+    // Each is placed by its distance from the one before it, as a stream
+    // may last longer than its timestamps take to wrap.
+    let mut at = 0;
+    let mut places: Vec<i64> = vec![0; timestamps.len().min(1)];
+    for pair in timestamps.windows(2) {
+        at += timestamp_difference(pair[1], pair[0]);
+        places.push(at);
+    }
+    places.sort_unstable();
+    places
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|step| *step > 0)
+        .collect()
 }
 
 /// An RFC 2435 main header, and what follows it in the first fragment.
@@ -571,6 +601,35 @@ fn completed_nals(payload: &[u8], fragment: &mut Option<Vec<u8>>) -> Vec<Vec<u8>
     }
 }
 
+/// The octets of NAL units an RFC 6184 packet carries.
+fn carried_octets(payload: &[u8]) -> usize {
+    let Some(kind) = payload.first().map(|header| header & 0x1f) else {
+        return 0;
+    };
+    match (kind, payload.get(1)) {
+        (1..=23, _) => payload.len(),
+        // The first fragment stands for the NAL unit's own header too.
+        (nal::FU_A, Some(fragment)) => payload.len() - 2 + usize::from(fragment & 0x80 != 0),
+        (nal::STAP_A, _) => completed_nals(payload, &mut None)
+            .iter()
+            .map(Vec::len)
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// The slice_type of a slice NAL unit (H.264, 7.3.3).
+fn slice_type(unit: &[u8]) -> Option<u8> {
+    // first_mb_in_slice and slice_type take 9 octets at most.
+    let start = unescape(unit.get(1..unit.len().min(16))?);
+    let mut bits = Bits::new(&start);
+    bits.ue()?; // first_mb_in_slice
+    u8::try_from(bits.ue()?).ok().filter(|kind| *kind <= 9)
+}
+
+/// slice_type of a B slice, and of one in a picture of B slices alone.
+const B_SLICES: [u8; 2] = [1, 6];
+
 fn check_h264(units: &[&CvfUnit], report: &mut VideoReport) {
     let mut frame = Gathering::default();
     let mut fragment: Option<Vec<u8>> = None;
@@ -580,6 +639,7 @@ fn check_h264(units: &[&CvfUnit], report: &mut VideoReport) {
     let mut has_sps = false;
     let mut has_pps = false;
     let mut idr_checked = false;
+    let mut has_b_slice = false;
     // The first access unit may have started before the capture did, its
     // parameter sets with it, so its IDR picture is not judged.
     let mut whole = false;
@@ -606,6 +666,9 @@ fn check_h264(units: &[&CvfUnit], report: &mut VideoReport) {
             frame.h264_timestamp = unit.h264_timestamp;
         }
         frame.take(unit);
+        report
+            .nal_octets
+            .push((unit.time, carried_octets(unit.payload)));
         match (received.ends_nal, unit.timestamp) {
             (true, None) => push(
                 &mut report.timestamps,
@@ -627,6 +690,14 @@ fn check_h264(units: &[&CvfUnit], report: &mut VideoReport) {
         }
         for unit_nal in completed_nals(unit.payload, &mut fragment) {
             let nal_type = unit_nal.first().map_or(0, |header| header & 0x1f);
+            if matches!(nal_type, nal::SLICE | nal::PARTITION_A | nal::IDR)
+                && let Some(kind) = slice_type(&unit_nal)
+            {
+                report.slice_types.insert(kind);
+                if B_SLICES.contains(&kind) && !std::mem::replace(&mut has_b_slice, true) {
+                    report.b_pictures += 1;
+                }
+            }
             match nal_type {
                 nal::SPS => {
                     has_sps = true;
@@ -681,6 +752,7 @@ fn check_h264(units: &[&CvfUnit], report: &mut VideoReport) {
             has_sps = false;
             has_pps = false;
             idr_checked = false;
+            has_b_slice = false;
             whole = true;
         }
     }
@@ -711,6 +783,92 @@ pub struct Sps {
     /// The VUI's sample aspect ratio, width to height, where it gives one
     /// (H.264, Table E-1): `(0, 0)` for a reserved aspect_ratio_idc.
     pub sample_aspect: Option<(u16, u16)>,
+    /// The frame's width and height in macroblocks, before cropping.
+    pub macroblocks: (u32, u32),
+    /// What the VUI says after its colour.
+    pub rest: VuiRest,
+}
+
+/// The parts of the VUI after its colour (H.264, E.1.1), each where it
+/// gives one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VuiRest {
+    /// num_units_in_tick and time_scale.
+    pub timing: Option<(u32, u32)>,
+    /// The rates and buffers of every NAL unit, and of slices alone.
+    pub nal_hrd: Option<Hrd>,
+    pub vcl_hrd: Option<Hrd>,
+    /// Pictures that may come before one shown earlier.
+    pub max_num_reorder_frames: Option<u32>,
+}
+
+impl VuiRest {
+    /// Reads them from where the colour ends, up to where the VUI is cut
+    /// short.
+    fn read(bits: &mut Bits) -> Self {
+        let mut rest = Self::default();
+        let _ = rest.fill(bits);
+        rest
+    }
+
+    fn fill(&mut self, bits: &mut Bits) -> Option<()> {
+        if bits.bit()? {
+            bits.ue()?; // chroma_sample_loc_type_top_field
+            bits.ue()?; // chroma_sample_loc_type_bottom_field
+        }
+        if bits.bit()? {
+            self.timing = Some((bits.bits(32)?, bits.bits(32)?));
+            bits.bit()?; // fixed_frame_rate_flag
+        }
+        if bits.bit()? {
+            self.nal_hrd = Some(read_hrd(bits)?);
+        }
+        if bits.bit()? {
+            self.vcl_hrd = Some(read_hrd(bits)?);
+        }
+        if self.nal_hrd.is_some() || self.vcl_hrd.is_some() {
+            bits.bit()?; // low_delay_hrd_flag
+        }
+        bits.bit()?; // pic_struct_present_flag
+        if bits.bit()? {
+            bits.bit()?; // motion_vectors_over_pic_boundaries_flag
+            bits.ue()?; // max_bytes_per_pic_denom
+            bits.ue()?; // max_bits_per_mb_denom
+            bits.ue()?; // log2_max_mv_length_horizontal
+            bits.ue()?; // log2_max_mv_length_vertical
+            self.max_num_reorder_frames = Some(bits.ue()?);
+        }
+        Some(())
+    }
+
+    /// The frames a second its timing gives, two ticks to a frame.
+    pub fn frame_rate(&self) -> Option<f64> {
+        let (units, scale) = self.timing?;
+        (units != 0).then(|| f64::from(scale) / (2.0 * f64::from(units)))
+    }
+}
+
+/// Reads hrd_parameters (H.264, E.1.2).
+fn read_hrd(bits: &mut Bits) -> Option<Hrd> {
+    const MOST_SCHEDULES: u32 = 32;
+    let schedules = bits.ue()?.checked_add(1)?;
+    if schedules > MOST_SCHEDULES {
+        return None;
+    }
+    let (rate_scale, buffer_scale) = (bits.bits(4)?, bits.bits(4)?);
+    let mut hrd = Hrd {
+        bit_rate: 0,
+        buffer: 0,
+    };
+    for _ in 0..schedules {
+        let rate = (u64::from(bits.ue()?) + 1) << (6 + rate_scale);
+        let buffer = (u64::from(bits.ue()?) + 1) << (4 + buffer_scale);
+        bits.bit()?; // cbr_flag
+        hrd.bit_rate = hrd.bit_rate.max(rate);
+        hrd.buffer = hrd.buffer.max(buffer);
+    }
+    bits.skip(20)?; // the lengths of the delay fields and of time_offset
+    Some(hrd)
 }
 
 /// The sample aspect ratios of aspect_ratio_idc 1 to 16 (H.264, Table
@@ -746,6 +904,12 @@ impl Sps {
         let set0 = self.constraints & 0x80 != 0;
         let set1 = self.constraints & 0x40 != 0;
         (self.profile_idc == 66 && set1) || (set0 && set1)
+    }
+
+    /// Main or High (H.264, A.2.2 and A.2.4), and not Constrained Baseline
+    /// too.
+    pub fn is_main_or_high(&self) -> bool {
+        matches!(self.profile_idc, MAIN | HIGH) && !self.is_constrained_baseline()
     }
 
     /// Level 4.0 or lower, 1b included.
@@ -798,6 +962,8 @@ impl Sps {
             full_range: None,
             colour: None,
             sample_aspect: None,
+            macroblocks: (0, 0),
+            rest: VuiRest::default(),
         };
         if matches!(
             profile_idc,
@@ -855,8 +1021,13 @@ impl Sps {
             crop_x = unit_x * (left + right);
             crop_y = unit_y * (top + bottom);
         }
-        sps.width = (width_in_mbs * 16).saturating_sub(crop_x);
-        sps.height = (field_factor * height_in_map_units * 16).saturating_sub(crop_y);
+        sps.macroblocks = (
+            width_in_mbs,
+            height_in_map_units.saturating_mul(field_factor),
+        );
+        let pixels = |macroblocks: u32| macroblocks.saturating_mul(16);
+        sps.width = pixels(sps.macroblocks.0).saturating_sub(crop_x);
+        sps.height = pixels(sps.macroblocks.1).saturating_sub(crop_y);
         if bits.bit()? {
             // vui_parameters
             if bits.bit()? {
@@ -886,6 +1057,7 @@ impl Sps {
                     sps.colour = Some((bits.byte()?, bits.byte()?, bits.byte()?));
                 }
             }
+            sps.rest = VuiRest::read(&mut bits);
         }
         Some(sps)
     }
@@ -1196,6 +1368,14 @@ pub struct SpsShape {
     /// The sample aspect ratio given in the VUI, width to height; none
     /// without.
     pub sample_aspect: Option<(u16, u16)>,
+    /// The frames a second its timing gives; none without.
+    pub frame_rate: Option<u32>,
+    /// The NAL HRD's rate, a multiple of 64 bits a second, and buffer, a
+    /// multiple of 16 bits; none without.
+    pub hrd: Option<Hrd>,
+    /// max_num_reorder_frames; none without, for pictures in the order of
+    /// display.
+    pub reorder_frames: Option<u32>,
 }
 
 impl SpsShape {
@@ -1210,6 +1390,9 @@ impl SpsShape {
             full_range: false,
             progressive: true,
             sample_aspect: None,
+            frame_rate: None,
+            hrd: None,
+            reorder_frames: None,
         }
     }
 }
@@ -1236,8 +1419,13 @@ pub fn sps_nal(shape: &SpsShape) -> Vec<u8> {
         bits.bit(false);
     }
     bits.ue(0); // log2_max_frame_num_minus4
-    bits.ue(2); // pic_order_cnt_type
-    bits.ue(1); // max_num_ref_frames
+    if shape.reorder_frames.is_some() {
+        bits.ue(0); // pic_order_cnt_type
+        bits.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+    } else {
+        bits.ue(2); // pic_order_cnt_type
+    }
+    bits.ue(1 + shape.reorder_frames.unwrap_or(0)); // max_num_ref_frames
     bits.bit(false);
     let (width, height) = (u32::from(shape.size.0), u32::from(shape.size.1));
     let field_factor = if shape.progressive { 1 } else { 2 };
@@ -1261,8 +1449,13 @@ pub fn sps_nal(shape: &SpsShape) -> Vec<u8> {
         bits.ue(crop_bottom);
     }
     let signal = shape.colour || shape.full_range;
-    bits.bit(signal || shape.sample_aspect.is_some()); // vui_parameters_present_flag
-    if signal || shape.sample_aspect.is_some() {
+    let vui = signal
+        || shape.sample_aspect.is_some()
+        || shape.frame_rate.is_some()
+        || shape.hrd.is_some()
+        || shape.reorder_frames.is_some();
+    bits.bit(vui); // vui_parameters_present_flag
+    if vui {
         bits.bit(shape.sample_aspect.is_some()); // aspect_ratio_info_present_flag
         if let Some((width, height)) = shape.sample_aspect {
             match SAMPLE_ASPECTS
@@ -1290,11 +1483,38 @@ pub fn sps_nal(shape: &SpsShape) -> Vec<u8> {
             }
         }
         bits.bit(false); // chroma_loc_info_present_flag
-        bits.bit(false); // timing_info_present_flag
-        bits.bit(false); // nal_hrd_parameters_present_flag
+        bits.bit(shape.frame_rate.is_some()); // timing_info_present_flag
+        if let Some(rate) = shape.frame_rate {
+            bits.bits(1, 32); // num_units_in_tick
+            bits.bits(2 * rate, 32); // time_scale
+            bits.bit(true); // fixed_frame_rate_flag
+        }
+        bits.bit(shape.hrd.is_some()); // nal_hrd_parameters_present_flag
+        if let Some(hrd) = shape.hrd {
+            let less_one =
+                |value: u64| u32::try_from(value.saturating_sub(1)).unwrap_or(u32::MAX - 1);
+            bits.ue(0); // cpb_cnt_minus1
+            bits.bits(0, 8); // bit_rate_scale and cpb_size_scale
+            bits.ue(less_one(hrd.bit_rate >> 6));
+            bits.ue(less_one(hrd.buffer >> 4));
+            bits.bit(false); // cbr_flag
+            bits.bits(0, 20); // the lengths of the delay fields
+        }
         bits.bit(false); // vcl_hrd_parameters_present_flag
+        if shape.hrd.is_some() {
+            bits.bit(false); // low_delay_hrd_flag
+        }
         bits.bit(false); // pic_struct_present_flag
-        bits.bit(false); // bitstream_restriction_flag
+        bits.bit(shape.reorder_frames.is_some()); // bitstream_restriction_flag
+        if let Some(frames) = shape.reorder_frames {
+            bits.bit(true); // motion_vectors_over_pic_boundaries_flag
+            bits.ue(0); // max_bytes_per_pic_denom
+            bits.ue(0); // max_bits_per_mb_denom
+            bits.ue(11); // log2_max_mv_length_horizontal
+            bits.ue(11); // log2_max_mv_length_vertical
+            bits.ue(frames);
+            bits.ue(1 + frames); // max_dec_frame_buffering
+        }
     }
     let mut unit = vec![0x67];
     unit.extend(bits.finish());
@@ -1309,8 +1529,34 @@ pub fn pps_nal() -> Vec<u8> {
 /// A slice NAL unit of `octets` made-up octets that begins its picture:
 /// an IDR slice, or a non-IDR one.
 pub fn slice_nal(idr: bool, octets: usize, seed: u8) -> Vec<u8> {
-    let mut unit = vec![if idr { 0x65 } else { 0x41 }, 0x88];
-    unit.extend((0..octets.saturating_sub(2)).map(|place| {
+    let picture = if idr { Picture::Idr } else { Picture::P };
+    picture_slice(picture, 0, octets, seed)
+}
+
+/// A kind of made-up H.264 picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    Idr,
+    P,
+    /// A B picture, which none refers to.
+    B,
+}
+
+/// The same for a slice of `picture` that begins at macroblock `first`.
+pub fn picture_slice(picture: Picture, first: u32, octets: usize, seed: u8) -> Vec<u8> {
+    let (header, slice_type) = match picture {
+        Picture::Idr => (0x65, 7),
+        Picture::P => (0x41, 5),
+        Picture::B => (0x01, 6),
+    };
+    let mut bits = BitWriter::default();
+    bits.ue(first);
+    bits.ue(slice_type);
+    bits.ue(0); // pic_parameter_set_id
+    let mut unit = vec![header];
+    unit.extend(bits.finish());
+    let rest = octets.saturating_sub(unit.len());
+    unit.extend((0..rest).map(|place| {
         // Never two zeros in a row, so no start code appears inside.
         (place as u8).wrapping_mul(7).wrapping_add(seed) | 1
     }));
@@ -1402,6 +1648,26 @@ pub struct VideoPlan {
     /// Interlaced MJPEG: each frame's type-specific field alternates
     /// between 1 and 2, as RFC 2435 has the two fields.
     pub fields: bool,
+    /// The slices of each H.264 picture, which share its octets.
+    pub slices: u32,
+    /// Every other H.264 picture is a B picture, sent after the P picture
+    /// that is shown after it, and each frame is due a period later.
+    pub b_pictures: bool,
+}
+
+/// The place in the order of display of the frame sent as `frame`, with an
+/// IDR picture every `idr_every`, and whether it is a B picture.
+fn reordered(frame: usize, idr_every: usize) -> (usize, bool) {
+    let within = frame % idr_every;
+    if within == 0 {
+        (frame, false)
+    } else if within.is_multiple_of(2) {
+        (frame - 1, true)
+    } else if within + 1 < idr_every {
+        (frame + 1, false)
+    } else {
+        (frame, false)
+    }
 }
 
 impl VideoPlan {
@@ -1419,6 +1685,8 @@ impl VideoPlan {
             offset: 0,
             room: MOST_AVTPDU - HEADER - 4,
             fields: false,
+            slices: 1,
+            b_pictures: false,
         }
     }
 
@@ -1460,7 +1728,15 @@ pub fn video_stream(plan: &VideoPlan) -> Vec<(Nanos, Vec<u8>)> {
 /// time it is sent after the frame starts, which is `start` in gPTP time.
 /// Their sequence numbers count from 0, for the sender to set.
 pub fn video_frame(plan: &VideoPlan, frame: usize, start: Nanos) -> Vec<(Nanos, Vec<u8>)> {
-    let due = (start + plan.period + plan.transit) as u32;
+    let (place, is_b) = match plan.content {
+        VideoContent::H264 { idr_every, .. } if plan.b_pictures => {
+            reordered(frame, idr_every.max(1))
+        }
+        _ => (frame, false),
+    };
+    let held = Nanos::from(plan.b_pictures) * plan.period;
+    let shown = start + (place as Nanos - frame as Nanos) * plan.period;
+    let due = (shown + plan.period + held + plan.transit) as u32;
     let seed = frame as u8;
     let (codec, payloads, ticks) = match plan.content {
         VideoContent::Mjpeg(packing) => {
@@ -1489,8 +1765,19 @@ pub fn video_frame(plan: &VideoPlan, frame: usize, start: Nanos) -> Vec<(Nanos, 
                 units.push(pps_nal());
             }
             let octets = if idr { idr_octets } else { picture_octets };
-            units.push(slice_nal(idr, octets, seed));
-            let elapsed = frame as Nanos * plan.period;
+            let picture = match (idr, is_b) {
+                (true, _) => Picture::Idr,
+                (false, true) => Picture::B,
+                (false, false) => Picture::P,
+            };
+            let slices = plan.slices.max(1);
+            let macroblocks =
+                u32::from(shape.size.0).div_ceil(16) * u32::from(shape.size.1).div_ceil(16);
+            units.extend((0..slices).map(|slice| {
+                let first = slice * (macroblocks / slices);
+                picture_slice(picture, first, octets / slices as usize, seed)
+            }));
+            let elapsed = place as Nanos * plan.period;
             let ticks = (elapsed * Nanos::from(H264_CLOCK) / 1_000_000_000) as u32;
             (
                 Codec::H264,
@@ -1814,7 +2101,7 @@ mod tests {
             colour: false,
             full_range: true,
             progressive: false,
-            sample_aspect: None,
+            ..SpsShape::new()
         };
         let sps = Sps::parse(&sps_nal(&high)).unwrap();
         assert!(!sps.is_constrained_baseline());
@@ -1847,6 +2134,11 @@ mod tests {
         assert_eq!((sps.profile_idc, sps.level_idc), (66, 31));
         assert_eq!(sps.size(), (1280, 720));
         assert!(sps.square_pixels());
+        assert_eq!(sps.macroblocks, (80, 45));
+        assert_eq!(sps.rest.timing, Some((1, 60)));
+        assert_eq!(sps.rest.frame_rate(), Some(30.0));
+        assert_eq!(sps.rest.nal_hrd, None);
+        assert_eq!(sps.rest.max_num_reorder_frames, Some(0));
         assert!(Sps::parse(&[0x68, 1, 2]).is_none());
     }
 
@@ -1870,6 +2162,105 @@ mod tests {
         let extended = read(Some((5, 7)), false);
         assert_eq!(extended.sample_aspect, Some((5, 7)));
         assert_eq!(extended.colour, None);
+    }
+
+    #[test]
+    fn the_rest_of_the_vui_reads_back() {
+        let hrd = Hrd {
+            bit_rate: 60_000_000,
+            buffer: 30_000_000,
+        };
+        let shape = SpsShape {
+            profile_idc: HIGH,
+            constraints: 0,
+            level_idc: 60,
+            size: (7680, 4320),
+            frame_rate: Some(30),
+            hrd: Some(hrd),
+            reorder_frames: Some(1),
+            ..SpsShape::new()
+        };
+        let whole = sps_nal(&shape);
+        let sps = Sps::parse(&whole).unwrap();
+        assert!(sps.is_main_or_high());
+        assert_eq!(sps.size(), (7680, 4320));
+        assert_eq!(sps.macroblocks, (480, 270));
+        assert_eq!(sps.colour, Some((1, 1, 1)));
+        assert_eq!(sps.rest.frame_rate(), Some(30.0));
+        assert_eq!(sps.rest.nal_hrd, Some(hrd));
+        assert_eq!(sps.rest.vcl_hrd, None);
+        assert_eq!(sps.rest.max_num_reorder_frames, Some(1));
+        // Cut off in its HRD parameters, it keeps what came before.
+        let cut = Sps::parse(&whole[..whole.len() - 9]).unwrap();
+        assert_eq!(cut.colour, Some((1, 1, 1)));
+        assert_eq!(cut.rest.max_num_reorder_frames, None);
+        let coded = Sps::parse(&sps_nal(&SpsShape {
+            size: SIZE_1080P,
+            ..SpsShape::new()
+        }));
+        assert_eq!(coded.unwrap().macroblocks, (120, 68));
+    }
+
+    #[test]
+    fn main_and_high_are_told_from_constrained_baseline() {
+        let read = |profile_idc, constraints| {
+            let shape = SpsShape {
+                profile_idc,
+                constraints,
+                ..SpsShape::new()
+            };
+            Sps::parse(&sps_nal(&shape)).unwrap().is_main_or_high()
+        };
+        assert!(read(HIGH, 0) && read(MAIN, 0) && read(MAIN, 0x40));
+        assert!(!read(66, 0xc0) && !read(MAIN, 0xc0) && !read(88, 0));
+    }
+
+    #[test]
+    fn b_pictures_are_seen_and_leave_the_frame_period_alone() {
+        let plan = VideoPlan {
+            slices: 3,
+            b_pictures: true,
+            // The presentation times wrap within it.
+            offset: 4_200_000_000,
+            ..VideoPlan::h264(STREAM)
+        };
+        let report = check_video(&borrowed(&video_stream(&plan)));
+        assert_eq!(report.frames.len(), 30);
+        assert_eq!(report.slice_types, [5, 6, 7].into());
+        assert_eq!(report.b_pictures, 14);
+        assert_eq!(report.frame_period(), Some(FASTEST_PERIOD));
+        assert!(report.timestamps.is_empty() && report.fragmentation.is_empty());
+        let mut untimed = report.clone();
+        for frame in &mut untimed.frames {
+            frame.presentation = None;
+        }
+        assert_eq!(untimed.frame_period(), Some(FASTEST_PERIOD));
+        let in_order = check_video(&borrowed(&video_stream(&VideoPlan::h264(STREAM))));
+        assert_eq!(in_order.slice_types, [5, 7].into());
+        assert_eq!(in_order.b_pictures, 0);
+    }
+
+    #[test]
+    fn a_long_stream_keeps_its_frame_period() {
+        let stream = h264_stream(&SpsShape::new(), H264Packing::SingleAndFuA, 300, 30, true);
+        let report = check_video(&borrowed(&stream));
+        assert_eq!(report.frame_period(), Some(FASTEST_PERIOD));
+    }
+
+    #[test]
+    fn the_octets_of_nal_units_are_counted() {
+        for packing in [H264Packing::SingleAndFuA, H264Packing::StapA] {
+            let report = check_video(&borrowed(&h264_stream(
+                &SpsShape::new(),
+                packing,
+                2,
+                30,
+                true,
+            )));
+            let counted: usize = report.nal_octets.iter().map(|(_, octets)| octets).sum();
+            let sets = sps_nal(&SpsShape::new()).len() + pps_nal().len();
+            assert_eq!(counted, 6000 + 1500 + sets, "{packing:?}");
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ use tslan_cert_engine::{
 use crate::audio::{CAPTURE, Finding, STREAM_WAIT};
 use crate::video::{Outputs, Reservation, check_pacing, combine, received, received_note};
 use crate::video::{describe_video, video_talkers};
+use crate::video_extended::main_or_high_outputs;
 use crate::video_formats::check_listed_pictures;
 use crate::video_model::{VideoModel, frames_per_second, read_video};
 use crate::{Observes, Pics, TestCase};
@@ -129,10 +130,18 @@ pub static TESTS: [TestCase; 9] = [
         "Joins the DUT's raw video streams as their listener, through MSRP, takes 4 frames, and \
          checks the raw video header of each AVTPDU against the stream's current format: size, \
          depth, sampling, frame rate, pull-down and colorspace, ap set, f, i and evt clear, ef at \
-         the end of each frame, line_number from 1 and i_seq_num from 0.",
+         the end of each frame, line_number from 1 and i_seq_num from 0. On a DUT that claims the \
+         Extended Video Profile, EV-12.1 checks evt, depth, sampling and colorspace.",
         4,
         video_talkers,
-        |harness, pics| run_raw(harness, pics, Lead::Neighbor, check_fields),
+        |harness, pics| {
+            let check = if pics.claims("video_extended") {
+                check_fields_but_samples
+            } else {
+                check_fields
+            };
+            run_raw(harness, pics, Lead::Neighbor, check)
+        },
     ),
     wire(
         "BV-51.1",
@@ -200,11 +209,18 @@ pub(crate) enum Lead {
 }
 
 /// A stream as it is about to be taken.
-struct Joined {
-    declaration: TalkerDeclaration,
+pub(crate) struct Joined {
+    pub(crate) declaration: TalkerDeclaration,
     /// The domain 0 time less the tester's clock, when the tester leads.
     clock_offset: Option<Nanos>,
     transit: Nanos,
+}
+
+/// Why no stream was taken.
+pub(crate) struct Untaken {
+    pub(crate) reason: String,
+    /// The DUT did not advertise the stream, or did not send it.
+    pub(crate) withheld: bool,
 }
 
 /// What the tester took of a raw stream.
@@ -279,19 +295,44 @@ fn take_stream(
     duration: Nanos,
     fold: &mut dyn FnMut(&Joined, Nanos, &[u8]),
 ) -> Result<Result<Joined, String>, HarnessError> {
+    let domains = [Domain::CLASS_A, Domain::CLASS_B];
+    let taken = take_stream_in(atdecc, harness, output, &domains, lead, duration, fold)?;
+    Ok(taken.map_err(|untaken| untaken.reason))
+}
+
+/// [`take_stream`] with the tester in the SR class Domains `domains` only.
+pub(crate) fn take_stream_in(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+    output: &MediaStream,
+    domains: &[Domain],
+    lead: Lead,
+    duration: Nanos,
+    fold: &mut dyn FnMut(&Joined, Nanos, &[u8]),
+) -> Result<Result<Joined, Untaken>, HarnessError> {
+    let unread = |reason: String| {
+        Ok(Err(Untaken {
+            reason,
+            withheld: false,
+        }))
+    };
+    let withheld = |reason: String| {
+        Err(Untaken {
+            reason,
+            withheld: true,
+        })
+    };
     let label = output.label();
     let info = atdecc.stream_info(harness, 0, DescriptorType::STREAM_OUTPUT, output.index);
     let stream_id = match info {
         Ok(info) => info.stream_id.0,
         Err(error) => {
-            return Ok(Err(format!(
-                "the stream ID of {label} cannot be read: {error}"
-            )));
+            return unread(format!("the stream ID of {label} cannot be read: {error}"));
         }
     };
     let dut = match atdecc.entity(harness, 0) {
         Ok(entity) => entity.id,
-        Err(error) => return Ok(Err(format!("the DUT's entity cannot be read: {error}"))),
+        Err(error) => return unread(format!("the DUT's entity cannot be read: {error}")),
     };
     let reported_transit = atdecc
         .max_transit_time(harness, 0, output.index)
@@ -299,15 +340,16 @@ fn take_stream(
         .map(Nanos::from);
     let mut peer = SrpPeer::new(harness, 0);
     let start = harness.now();
-    peer.declare_domain(start, Domain::CLASS_A);
-    peer.declare_domain(start, Domain::CLASS_B);
+    for domain in domains {
+        peer.declare_domain(start, *domain);
+    }
     let mut clock_offset = None;
     if lead == Lead::Grandmaster {
         peer = peer.with_domain0_grandmaster(harness);
         peer.run_for(harness, GRANDMASTER_SETTLE)?;
         if let Err(reason) = follows_tester(&mut peer, atdecc, harness) {
             peer.finish(harness)?;
-            return Ok(Err(reason));
+            return unread(reason);
         }
         let now = harness.now();
         clock_offset = Some(peer.domain0_time(now) - now);
@@ -343,17 +385,17 @@ fn take_stream(
     peer.finish(harness)?;
     Ok(match (joined, first) {
         (Some(joined), Some(_)) => Ok(joined),
-        (Some(_), None) => Err(format!(
+        (Some(_), None) => withheld(format!(
             "the DUT did not send the stream of {label} on Listener Ready"
         )),
-        (None, _) => Err(format!(
+        (None, _) => withheld(format!(
             "the DUT did not advertise the stream of {label} within 10 s"
         )),
     })
 }
 
 /// The class a Talker Advertise's priority gives.
-fn class_of(declaration: &TalkerDeclaration) -> Option<SrClass> {
+pub(crate) fn class_of(declaration: &TalkerDeclaration) -> Option<SrClass> {
     [SrClass::A, SrClass::B]
         .into_iter()
         .find(|class| class_domain(*class).priority == declaration.priority)
@@ -581,12 +623,26 @@ fn check_split(taken: &RawTaken) -> Finding {
     )
 }
 
+/// The header fields that say what the samples are, which EV-12 judges on
+/// an Extended Video talker.
+pub(crate) const SAMPLE_FIELDS: [&str; 4] = ["evt", "pixel_depth", "pixel_format", "colorspace"];
+
 /// BV-50: the header fields.
 fn check_fields(taken: &RawTaken) -> Finding {
-    let finding = raw_finding(
-        taken,
-        &taken.check.fields,
+    check_fields_of(taken, |_| true)
+}
+
+/// BV-50 on an Extended Video talker.
+fn check_fields_but_samples(taken: &RawTaken) -> Finding {
+    check_fields_of(taken, |field| !SAMPLE_FIELDS.contains(&field))
+}
+
+fn check_fields_of(taken: &RawTaken, pick: fn(&str) -> bool) -> Finding {
+    let problems = taken.check.fields.problems_of(pick);
+    let finding = Finding::judged(
+        problems.into_iter().map(|problem| problem.note).collect(),
         "every raw video header field agrees with the stream's format",
+        vec![raw_note(taken)],
     );
     if finding.verdict == Verdict::Pass
         && let Some(partial) = whole_frame(taken)
@@ -1081,7 +1137,7 @@ fn wait_narrow(
     }
 }
 
-fn run_fallback(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn run_fallback(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     let (mut atdecc, model, mut evidence) = match read_video(harness) {
         Ok(read) => read,
         Err(outcome) => return Ok(outcome),
@@ -1095,9 +1151,19 @@ fn run_fallback(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harn
             ));
         }
     };
+    let configuration = model.streams.configuration;
+    let replaced = match main_or_high_outputs(&mut atdecc, harness, pics, configuration) {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            return Ok(Outcome::inconclusive(
+                format!("the DUT's H.264 controls cannot be read: {error}"),
+                evidence,
+            ));
+        }
+    };
     let mut compressed: Vec<(&MediaStream, u64)> = Vec::new();
     for output in &model.streams.outputs {
-        if !Outputs::Video.takes(output) {
+        if !Outputs::Video.takes(output) || replaced.contains(&output.index) {
             continue;
         }
         match atdecc.stream_info(harness, 0, DescriptorType::STREAM_OUTPUT, output.index) {

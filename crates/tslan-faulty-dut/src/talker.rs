@@ -53,6 +53,9 @@ impl FaultyDut {
         if now < output.withdrawn_until {
             return false;
         }
+        if self.raw_beyond_link(output.payload.format(), output.class) {
+            return false;
+        }
         match self.pics.streams.advertise {
             Advertise::Always => true,
             Advertise::WhenProbed => now < output.advertise_until,

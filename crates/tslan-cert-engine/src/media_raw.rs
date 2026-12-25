@@ -11,6 +11,8 @@ use atdecc::stream_format::StreamFormat;
 
 use crate::media_audio::{Problem, timestamp_difference};
 use crate::media_video::size_name;
+use crate::raw_samples::{self, BitOrder};
+use crate::srp::class_intervals;
 use crate::{MICROSECOND, Nanos, SECOND, SrClass};
 
 /// The RVF AVTP subtype.
@@ -29,6 +31,27 @@ pub const MOST_PAYLOAD: usize = 1468;
 /// presentation time may be, and how much after.
 pub const MOST_EARLY: Nanos = 250 * MICROSECOND;
 pub const MOST_LATE: Nanos = 20 * MICROSECOND;
+
+/// Ethernet's octets around each AVTPDU, with a VLAN tag, the preamble and
+/// the gap.
+const OVERHEAD: usize = 42;
+
+/// The bits a second that streams may reserve on a link of `link_mbps`:
+/// 75 % of it.
+pub fn most_reserved(link_mbps: u32) -> u64 {
+    u64::from(link_mbps) * 750_000
+}
+
+/// The bits a second that a TSpec of `max_frame_size` and
+/// `max_interval_frames` reserves in `class`.
+pub fn reserved_bits_per_second(
+    max_frame_size: u16,
+    max_interval_frames: u16,
+    class: SrClass,
+) -> u64 {
+    let frame = u64::from(max_frame_size) + OVERHEAD as u64;
+    frame * 8 * u64::from(max_interval_frames) * u64::from(class_intervals(class))
+}
 
 /// `pixel_depth` codes (IEEE 1722-2016, Table 40).
 pub mod depth {
@@ -77,6 +100,10 @@ pub const FRAME_RATES: [(u8, u32); 20] = [
     (0x34, 240),
     (0x35, 300),
 ];
+
+/// The frame rates of the raw video that every talker and listener share,
+/// without the pull-down (Basic Video, §2).
+pub const SHARED_RATES: [u32; 3] = [24, 25, 30];
 
 /// The `frame_rate` code for `frames_per_second`.
 pub fn rate_code(frames_per_second: u32) -> Option<u8> {
@@ -162,6 +189,14 @@ impl RawFormat {
             .map(|(_, rate)| *rate)
     }
 
+    /// Whether it has one of the [`SHARED_RATES`], without the pull-down.
+    pub fn has_shared_rate(&self) -> bool {
+        !self.pulled_down
+            && self
+                .nominal_rate()
+                .is_some_and(|rate| SHARED_RATES.contains(&rate))
+    }
+
     /// The time `frames` of its frames take.
     pub fn frames_time(&self, frames: usize) -> Option<Nanos> {
         let rate = Nanos::from(self.nominal_rate()?);
@@ -205,12 +240,10 @@ impl RawFormat {
         Some(self.line_octets()?.div_ceil(MOST_PAYLOAD).max(1))
     }
 
-    /// The octets of video, with padding, in each AVTPDU: whole pixel
-    /// groups, as evenly as they divide.
+    /// The octets of video, with padding, in each AVTPDU: a line's, as
+    /// evenly as they divide, so an AVTPDU may end within a pixel.
     pub fn payload_octets(&self) -> Option<usize> {
-        let (_, group) = self.pixel_group()?;
-        let groups = self.line_octets()? / group;
-        Some(groups.div_ceil(self.avtpdus_per_line()?) * group)
+        Some(self.line_octets()?.div_ceil(self.avtpdus_per_line()?))
     }
 
     /// The size of each AVTPDU.
@@ -236,7 +269,6 @@ impl RawFormat {
     /// The bits a second it takes on the wire, with Ethernet's overhead of
     /// 42 octets a frame.
     pub fn wire_bits_per_second(&self) -> Option<u64> {
-        const OVERHEAD: usize = 42;
         let frame = (self.avtpdu_octets()? + OVERHEAD) as u64 * 8;
         Some(frame * self.avtpdus_per_frame()? as u64 * u64::from(self.nominal_rate()?))
     }
@@ -245,7 +277,20 @@ impl RawFormat {
     /// that streams may reserve.
     pub fn fits(&self, link_mbps: u32) -> bool {
         self.wire_bits_per_second()
-            .is_some_and(|bits| bits <= u64::from(link_mbps) * 750_000)
+            .is_some_and(|bits| bits <= most_reserved(link_mbps))
+    }
+
+    /// Whether its reservation in `class` takes 75 % of a link of
+    /// `link_mbps` or less. A reservation is in whole frames an interval,
+    /// so it can be too wide where the stream itself [`fits`](Self::fits).
+    pub fn reserves_within(&self, class: SrClass, link_mbps: u32) -> bool {
+        let octets = self.avtpdu_octets().map(u16::try_from);
+        match (octets, self.max_interval_frames(class)) {
+            (Some(Ok(octets)), Some(frames)) => {
+                reserved_bits_per_second(octets, frames, class) <= most_reserved(link_mbps)
+            }
+            _ => false,
+        }
     }
 
     /// Its name, such as `raw 320 × 240 at 30 frames per second`.
@@ -407,8 +452,14 @@ impl Findings {
 
     /// Each kind of problem at its first AVTPDU, with how many had it.
     pub fn problems(&self) -> Vec<Problem> {
+        self.problems_of(|_| true)
+    }
+
+    /// The same for the kinds `pick` takes, each by its header field.
+    pub fn problems_of(&self, pick: impl Fn(&str) -> bool) -> Vec<Problem> {
         self.0
             .iter()
+            .filter(|(_, _, kind)| pick(kind))
             .map(|(first, count, _)| Problem {
                 time: first.time,
                 note: match count {
@@ -692,6 +743,12 @@ pub struct RawTweaks {
     /// The number of a frame's first line.
     pub first_line: u16,
     pub num_lines: u8,
+    /// `evt`, which is 0 for standard dynamic range.
+    pub event: u8,
+    /// Samples of 10 bits with their least significant bit first.
+    pub low_bits_first: bool,
+    /// `pixel_depth`, where it is not the format's.
+    pub header_depth: Option<u8>,
 }
 
 impl Default for RawTweaks {
@@ -699,13 +756,17 @@ impl Default for RawTweaks {
         Self {
             first_line: 1,
             num_lines: 0,
+            event: 0,
+            low_bits_first: false,
+            header_depth: None,
         }
     }
 }
 
 /// AVTPDU `index` of a frame in `format`: eight grey bars, from dark to
-/// light, in 8-bit 4:2:2, and plain grey in the others. `timestamp` goes in each line's first AVTPDU.
-/// `None` for a format whose packing the profiles do not give.
+/// light, in 8-bit 4:2:2, and a ramp from dark to light in the others.
+/// `timestamp` goes in each line's first AVTPDU. `None` for a format whose
+/// packing the profiles do not give.
 pub fn raw_avtpdu(
     format: &RawFormat,
     stream_id: u64,
@@ -720,9 +781,8 @@ pub fn raw_avtpdu(
     let part = index % per_line;
     let last = index + 1 == format.avtpdus_per_frame()?;
 
-    let mut avtpdu = vec![0x80; HEADER + payload];
+    let mut avtpdu = vec![0; HEADER + payload];
     let (header, video) = avtpdu.split_at_mut(HEADER);
-    header.fill(0);
     header[0] = SUBTYPE;
     header[1] = 0x80 | u8::from(part == 0);
     header[2] = sequence;
@@ -734,22 +794,21 @@ pub fn raw_avtpdu(
     header[18..20].copy_from_slice(&format.height.to_be_bytes());
     let stream_data_length = u16::try_from(RAW_HEADER + payload).ok()?;
     header[20..22].copy_from_slice(&stream_data_length.to_be_bytes());
-    header[22] = 0x80 | u8::from(last) << 4;
+    header[22] = 0x80 | u8::from(last) << 4 | (tweaks.event & 0x0f);
     header[23] = u8::from(format.pulled_down) << 7 | u8::from(format.interlaced) << 6;
-    header[25] = format.pixel_depth << 4 | (format.pixel_format & 0x0f);
+    let pixel_depth = tweaks.header_depth.unwrap_or(format.pixel_depth);
+    header[25] = pixel_depth << 4 | (format.pixel_format & 0x0f);
     header[26] = format.frame_rate;
     header[27] = format.color_space << 4 | (tweaks.num_lines & 0x0f);
     header[29] = u8::try_from(part).ok()?;
     let line_number = tweaks.first_line + u16::try_from(line).ok()?;
     header[30..32].copy_from_slice(&line_number.to_be_bytes());
-    if format.pixel_group() == Some((2, 4)) {
-        let first_pixel = part * payload / 2;
-        let bar_width = usize::from(format.width).div_ceil(8);
-        for (pixel, sample) in video.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let bar = ((first_pixel + pixel) / bar_width).min(7);
-            sample[1] = 0x20 + 0x18 * bar as u8;
-        }
-    }
+    let order = if tweaks.low_bits_first {
+        BitOrder::Low
+    } else {
+        BitOrder::High
+    };
+    raw_samples::fill(format, order, part * payload, video);
     Some(avtpdu)
 }
 
@@ -842,7 +901,54 @@ mod tests {
         let format = basic((2048, 1080), 30);
         assert_eq!(format.line_octets(), Some(4096));
         assert_eq!(format.avtpdus_per_line(), Some(3));
-        assert_eq!(format.payload_octets(), Some(1368));
+        assert_eq!(format.payload_octets(), Some(1366));
+    }
+
+    #[test]
+    fn the_extended_formats_split_as_the_profile_says() {
+        let in_422 = (sampling::YUV422, depth::BITS_8);
+        let in_444 = (sampling::YUV444, depth::BITS_8);
+        let deep_422 = (sampling::YUV422, depth::BITS_10);
+        let deep_444 = (sampling::YUV444, depth::BITS_10);
+        for (width, (pixel_format, pixel_depth), per_line, payload) in [
+            (1280, in_444, 3, 1280),
+            (1280, deep_422, 3, 1067),
+            (1280, deep_444, 4, 1200),
+            (1920, in_444, 4, 1440),
+            (1920, deep_422, 4, 1200),
+            (1920, deep_444, 5, 1440),
+            (3840, in_422, 6, 1280),
+            (3840, in_444, 8, 1440),
+            (3840, deep_422, 7, 1372),
+            (3840, deep_444, 10, 1440),
+            (7680, in_422, 11, 1397),
+            (7680, in_444, 16, 1440),
+            (7680, deep_422, 14, 1372),
+            (7680, deep_444, 20, 1440),
+        ] {
+            let format = RawFormat {
+                pixel_format,
+                pixel_depth,
+                ..basic((width, width / 16 * 9), 30)
+            };
+            let found = (format.avtpdus_per_line(), format.payload_octets());
+            assert_eq!(found, (Some(per_line), Some(payload)), "{}", format.name());
+        }
+    }
+
+    #[test]
+    fn a_reservation_is_rounded_up_to_whole_frames() {
+        let format = RawFormat {
+            pixel_format: sampling::YUV444,
+            ..basic(SIZE_720P, 30)
+        };
+        assert!(format.fits(1_000));
+        assert!(!format.reserves_within(SrClass::A, 1_000));
+        assert!(format.reserves_within(SrClass::B, 1_000));
+        assert_eq!(
+            reserved_bits_per_second(1312, 9, SrClass::A) / 10_000_000,
+            77
+        );
     }
 
     #[test]

@@ -1,0 +1,57 @@
+# An Extended Video talker on a 2.5 Gb/s link, without sound: MJPEG of
+# type 1 at 720p from its first stream output and at 1080p from its third,
+# H.264 in the Constrained Baseline profile from its second and in the High
+# profile, at 4320p and level 6, from its fourth, all Class B, and raw 720p
+# from its fifth in Class A, which also sends raw video at 240p and 1080p,
+# and in HLG. The simulated DUT's Extended Video talker sample, for trying
+# the tests on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/video-extended-talker.toml scripts/try-on-veth.sh -- EV-08.1 EV-31.1
+#
+# 0x030200800001a05a is CVF MJPEG, progressive, type 1, 1280 × 720 (160
+# and 90 blocks of 8), and 0x030200800001f087 the same at 1920 × 1080;
+# 0x0302010000000000 is CVF H.264; 0x07081315050002d0 is RVF, 1280 × 720 at
+# 30 frames a second in 8-bit 4:2:2 and BT.709.
+profiles = [
+    { key = "avb_core", version = "1.0-draft" },
+    { key = "video_basic", version = "1.0-draft" },
+    { key = "video_extended", version = "1.0-draft" },
+]
+roles = ["talker"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "extended video talker"
+
+[video]
+mjpeg_sizes = ["720p", "1080p"]
+raw_sizes = ["240p", "720p", "1080p"]
+h264_sizes = ["720p", "1080p", "4320p"]
+h264 = true
+mjpeg_restart_markers = true
+frame_rate = 30
+link_rate_mbps = 2500
+
+[video_extended]
+hdr = ["hlg"]
+h264_main_high = true
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001a05a"
+
+[[streams.outputs]]
+class = "b"
+format = "0x0302010000000000"
+
+[[streams.outputs]]
+class = "b"
+format = "0x030200800001f087"
+
+[[streams.outputs]]
+class = "b"
+format = "0x0302010000000000"
+
+[[streams.outputs]]
+class = "a"
+format = "0x07081315050002d0"

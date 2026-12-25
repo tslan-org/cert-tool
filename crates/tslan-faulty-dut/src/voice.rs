@@ -669,6 +669,11 @@ impl VoiceUnit {
             .map_or(0.0, |(_, gain)| *gain)
     }
 
+    /// How many CONTROLs it has.
+    pub(crate) fn control_count(&self) -> u16 {
+        u16::try_from(self.controls.len()).unwrap_or(u16::MAX)
+    }
+
     /// The control a command's payload names, if it names one of the
     /// voice endpoint's.
     fn control_index(&self, payload: &[u8]) -> Option<u16> {

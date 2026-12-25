@@ -3,7 +3,8 @@
 //! coverage from it, and `verify` checks a bundle against it.
 
 use tslan_cert_catalog::{Profile, Requirement};
-use tslan_cert_suites::{TestCase, Untested, UntestedRequirement};
+use tslan_cert_engine::pics::Pics;
+use tslan_cert_suites::{IncludedProfile, TestCase, Untested, UntestedRequirement};
 
 use crate::TestResult;
 
@@ -14,6 +15,7 @@ pub struct Knowledge {
     pub profiles: Vec<Profile>,
     pub tests: Vec<&'static TestCase>,
     pub untested: Vec<&'static UntestedRequirement>,
+    pub included: Vec<&'static IncludedProfile>,
 }
 
 /// How a requirement is covered.
@@ -24,6 +26,8 @@ pub enum Covered {
     /// By these checks, by ID, on a capture of the air that
     /// `tslan-cert analyze-wireless` reads, rather than a run.
     Captures(Vec<&'static str>),
+    /// By every requirement of the profile with this key.
+    Profile(&'static str),
     /// Taken from the PICS, for the reason given.
     Declared(&'static str),
     /// The tool cannot check it, for the reason given.
@@ -34,10 +38,11 @@ pub enum Covered {
 
 impl Covered {
     /// How a report shows a requirement without tests: `CAPTURE`,
-    /// `DECLARED`, `NOT TESTABLE` or `NO TEST`; `None` for one with tests.
+    /// `DECLARED`, `NOT TESTABLE` or `NO TEST`; `None` for one with tests
+    /// or covered by another profile.
     pub fn label(&self) -> Option<&'static str> {
         match self {
-            Self::Tests(_) => None,
+            Self::Tests(_) | Self::Profile(_) => None,
             Self::Captures(_) => Some("CAPTURE"),
             Self::Declared(_) => Some("DECLARED"),
             Self::NotTestable(_) => Some("NOT TESTABLE"),
@@ -49,7 +54,7 @@ impl Covered {
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             Self::Declared(reason) | Self::NotTestable(reason) => Some(reason),
-            Self::Tests(_) | Self::Captures(_) | Self::NotYet => None,
+            Self::Tests(_) | Self::Captures(_) | Self::Profile(_) | Self::NotYet => None,
         }
     }
 }
@@ -61,6 +66,8 @@ pub struct ProfileCoverage<'a> {
     pub tested: usize,
     /// Covered by checks on a capture of the air.
     pub captured: usize,
+    /// Covered by another profile's requirements.
+    pub included: usize,
     pub declared: usize,
     pub not_testable: usize,
     pub not_yet: usize,
@@ -74,9 +81,14 @@ impl ProfileCoverage<'_> {
         } else {
             String::new()
         };
+        let included = if self.included > 0 {
+            format!(", {} by another profile", self.included)
+        } else {
+            String::new()
+        };
         format!(
-            "{} of {} requirements covered: {} tested{captured}, {} declared, {} not testable; {} with no test yet",
-            self.tested + self.captured + self.declared + self.not_testable,
+            "{} of {} requirements covered: {} tested{captured}{included}, {} declared, {} not testable; {} with no test yet",
+            self.tested + self.captured + self.included + self.declared + self.not_testable,
             self.rows.len(),
             self.tested,
             self.declared,
@@ -95,6 +107,7 @@ impl Knowledge {
                 .map_err(|error| format!("an embedded profile does not read: {error}"))?,
             tests: tslan_cert_suites::all(),
             untested: tslan_cert_suites::untested(),
+            included: tslan_cert_suites::included(),
         })
     }
 
@@ -134,6 +147,28 @@ impl Knowledge {
             .map(|entry| entry.how)
     }
 
+    /// The whole profile that a requirement asks for, if it is one.
+    pub fn included_by(&self, requirement: &str) -> Option<&'static IncludedProfile> {
+        self.included
+            .iter()
+            .copied()
+            .find(|entry| entry.requirement == requirement)
+    }
+
+    /// The requirements of the profiles `pics` claims that are whole
+    /// profiles it does not claim.
+    pub fn unclaimed(&self, pics: &Pics) -> Vec<&'static IncludedProfile> {
+        self.included
+            .iter()
+            .copied()
+            .filter(|entry| (entry.when)(pics).is_none() && !pics.claims(entry.profile))
+            .filter(|entry| {
+                self.requirement(entry.requirement)
+                    .is_some_and(|(profile, _)| pics.claims(&profile.key))
+            })
+            .collect()
+    }
+
     /// How a requirement is covered.
     pub fn covered(&self, requirement: &str) -> Covered {
         let tests = self.tests_of(requirement);
@@ -143,6 +178,9 @@ impl Knowledge {
         let captures = tslan_cert_suites::wireless::capture_checks(requirement);
         if !captures.is_empty() {
             return Covered::Captures(captures);
+        }
+        if let Some(entry) = self.included_by(requirement) {
+            return Covered::Profile(entry.profile);
         }
         match self.untested_of(requirement) {
             Some(Untested::Declared(reason)) => Covered::Declared(reason),
@@ -155,9 +193,16 @@ impl Knowledge {
     /// them, a test without a result counting as `NO RESULT`, worse than
     /// all but FAIL; NOT APPLICABLE only when every test is. One checked
     /// on a capture of the air takes its checks' results the same way
-    /// once the results hold any, and is `CAPTURE` before. A requirement
+    /// once the results hold any, and is `CAPTURE` before. One that is
+    /// another profile takes the worst verdict of that profile's tests,
+    /// and is NOT APPLICABLE when `pics` rules it out. A requirement
     /// without tests is `DECLARED`, `NOT TESTABLE` or `NO TEST`.
-    pub fn requirement_verdict(&self, requirement: &str, results: &[TestResult]) -> String {
+    pub fn requirement_verdict(
+        &self,
+        requirement: &str,
+        results: &[TestResult],
+        pics: &Pics,
+    ) -> String {
         let verdicts_of = |tests: &[&str]| -> Vec<Option<String>> {
             tests
                 .iter()
@@ -179,6 +224,22 @@ impl Knowledge {
                     "CAPTURE".to_owned()
                 }
             }
+            Covered::Profile(key) => {
+                let ruled_out = self
+                    .included_by(requirement)
+                    .is_some_and(|entry| (entry.when)(pics).is_some());
+                if ruled_out {
+                    return "NOT APPLICABLE".to_owned();
+                }
+                let tests: Vec<&str> = self
+                    .profile(key)
+                    .into_iter()
+                    .flat_map(|profile| &profile.requirements)
+                    .flat_map(|included| self.tests_of(&included.id))
+                    .map(|case| case.id)
+                    .collect();
+                worst_of(&verdicts_of(&tests)).to_owned()
+            }
             other => other.label().unwrap_or("NO TEST").to_owned(),
         }
     }
@@ -190,6 +251,7 @@ impl Knowledge {
             rows: Vec::new(),
             tested: 0,
             captured: 0,
+            included: 0,
             declared: 0,
             not_testable: 0,
             not_yet: 0,
@@ -199,6 +261,7 @@ impl Knowledge {
             match covered {
                 Covered::Tests(_) => coverage.tested += 1,
                 Covered::Captures(_) => coverage.captured += 1,
+                Covered::Profile(_) => coverage.included += 1,
                 Covered::Declared(_) => coverage.declared += 1,
                 Covered::NotTestable(_) => coverage.not_testable += 1,
                 Covered::NotYet => coverage.not_yet += 1,
@@ -269,5 +332,38 @@ mod tests {
                 entry.requirement
             );
         }
+        for entry in &knowledge.included {
+            assert!(knowledge.requirement(entry.requirement).is_some());
+            assert!(knowledge.profile(entry.profile).is_some());
+        }
+    }
+
+    #[test]
+    fn a_claim_without_the_basic_profile_is_noticed() {
+        let knowledge = Knowledge::builtin().unwrap();
+        let mut pics = Pics::endpoint();
+        assert!(knowledge.unclaimed(&pics).is_empty());
+        let mut claim = |key: &str| {
+            pics.profiles.push(tslan_cert_engine::pics::ProfileClaim {
+                key: key.to_owned(),
+                version: "1.0-draft".to_owned(),
+            });
+            knowledge.unclaimed(&pics).len()
+        };
+        assert_eq!(claim("video_extended"), 1);
+        assert_eq!(claim("video_basic"), 0);
+    }
+
+    #[test]
+    fn a_requirement_that_is_a_profile_takes_its_worst_verdict() {
+        let knowledge = Knowledge::builtin().unwrap();
+        let pics = Pics::endpoint();
+        let verdict =
+            |id, results: &[TestResult]| knowledge.requirement_verdict(id, results, &pics);
+        assert_eq!(knowledge.covered("EV-01"), Covered::Profile("video_basic"));
+        assert_eq!(verdict("EV-01", &[]), "NO RESULT");
+        assert_eq!(verdict("EV-02", &[]), "NOT APPLICABLE");
+        let extended = knowledge.profile("video_extended").unwrap();
+        assert_eq!(knowledge.coverage(extended).included, 2);
     }
 }

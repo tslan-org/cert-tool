@@ -12,11 +12,13 @@ use tslan_cert_engine::Nanos;
 use tslan_cert_engine::media_model::{
     Direction, StreamPort, VideoCluster, VideoClusterFormat, VideoFormat,
 };
-use tslan_cert_engine::media_raw::{RawFormat, color};
+use tslan_cert_engine::media_raw::RawFormat;
 use tslan_cert_engine::media_video::{SIZE_720P, SIZE_1080P, mjpeg_format};
 
 use crate::FaultyDut;
 use crate::entity::{EntityModel, descriptor, put_u16, put_u32, target};
+use crate::extended_h264;
+use crate::extended_raw;
 use crate::media::{MediaFault, fault};
 use crate::media_audio_entity::{MediaModelFault, VideoChoice, model_fault};
 use crate::media_raw::{self, raw_cluster_size};
@@ -37,10 +39,6 @@ const DISPLAY_LATENCY: u32 = 20_000_000;
 /// How long its talker has a raw line before the line's first AVTPDU goes,
 /// in nanoseconds.
 const RAW_LATENCY: u32 = 1_000_000;
-
-/// Colour spaces of a VIDEO_CLUSTER (IEEE 1722.1-2021, Table 7-139).
-const YUV422_PACKED: u16 = 5;
-const RGB_PACKED: u16 = 7;
 
 /// A run of descriptors of one type: how many, and the first one's index.
 #[derive(Debug, Clone, Copy, Default)]
@@ -190,7 +188,7 @@ impl FaultyDut {
         };
         current
             .is_video()
-            .then(|| (current, self.media_formats(descriptor_type, current)))
+            .then(|| (current, self.media_formats(descriptor_type, index, current)))
     }
 
     /// Its video streams of one type, in the order of their stream ports.
@@ -255,7 +253,11 @@ impl FaultyDut {
         } else {
             VideoChoice::default()
         };
+        let high = talks && self.sends_high(index);
         let mut sizes = self.cluster_sizes(format, formats);
+        if talks && format == VideoClusterFormat::H264 {
+            sizes.retain(|size| (*size == extended_h264::HIGH_SIZE) == high);
+        }
         let mjpeg = mjpeg_format(current).filter(|_| format == VideoClusterFormat::MJPEG);
         let is_raw = format == VideoClusterFormat::RVF;
         let raw = RawFormat::of(current).filter(|_| is_raw);
@@ -275,7 +277,11 @@ impl FaultyDut {
         if !sizes.contains(&size) {
             sizes.push(size);
         }
-        let (mut rate, mut rates) = self.cluster_rates(talks, format, current, formats);
+        let (mut rate, mut rates) = if high {
+            (extended_h264::HIGH_RATE, vec![extended_h264::HIGH_RATE])
+        } else {
+            self.cluster_rates(talks, format, current, formats)
+        };
         let slowest = rates.first().copied().unwrap_or(rate).max(1);
         if !is_raw {
             if let Some(chosen) = choice.rate {
@@ -289,6 +295,9 @@ impl FaultyDut {
         }
         let latency = match (talks, raw) {
             (true, Some(_)) => RAW_LATENCY,
+            (true, None) if high => {
+                extended_h264::periods_held(self.fault) * 1_000_000_000u32.div_ceil(slowest)
+            }
             (true, None) => 1_000_000_000u32.div_ceil(slowest),
             (false, _) => DISPLAY_LATENCY + self.whole_picture_latency(rate, size.1),
         };
@@ -308,11 +317,10 @@ impl FaultyDut {
             } else {
                 SQUARE
             },
-            color_space: match formats.iter().find_map(|listed| RawFormat::of(*listed)) {
-                _ if !is_raw => 0,
-                Some(raw) if raw.color_space == color::SRGB => RGB_PACKED,
-                _ => YUV422_PACKED,
-            },
+            color_space: raw
+                .or_else(|| formats.iter().find_map(|listed| RawFormat::of(*listed)))
+                .filter(|_| is_raw)
+                .map_or(0, |raw| extended_raw::cluster_color_space(raw, self.fault)),
             path_latency: if states_none { 0 } else { latency },
         }
     }

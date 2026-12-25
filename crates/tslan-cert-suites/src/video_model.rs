@@ -5,7 +5,7 @@
 use atdecc::descriptor::SamplingRate;
 use atdecc::stream_format::StreamFormat;
 use tslan_cert_engine::atdecc::{Atdecc, AtdeccError};
-use tslan_cert_engine::entity_model;
+use tslan_cert_engine::entity_model::{self, EntityModel};
 use tslan_cert_engine::link_rate::link_rate_mbps;
 use tslan_cert_engine::media::{self, MediaModel, MediaStream};
 use tslan_cert_engine::media_model::{
@@ -107,7 +107,10 @@ pub(crate) fn all_formats(streams: &[MediaStream]) -> Vec<StreamFormat> {
     formats
 }
 
-fn read(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Result<VideoModel, AtdeccError> {
+fn read(
+    atdecc: &mut Atdecc,
+    harness: &mut dyn Harness,
+) -> Result<(VideoModel, EntityModel), AtdeccError> {
     let model = entity_model::read_model(atdecc, harness, 0)?;
     let configuration = model
         .entity()
@@ -124,7 +127,7 @@ fn read(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Result<VideoModel, At
             }
         }
     }
-    Ok(VideoModel::of(configuration, media))
+    Ok((VideoModel::of(configuration, media), model))
 }
 
 /// Reads the DUT's streams and their clusters through its ATDECC entity,
@@ -132,9 +135,17 @@ fn read(atdecc: &mut Atdecc, harness: &mut dyn Harness) -> Result<VideoModel, At
 pub(crate) fn read_video(
     harness: &mut dyn Harness,
 ) -> Result<(Atdecc, VideoModel, Vec<Evidence>), Outcome> {
+    let (atdecc, model, _, evidence) = read_video_and_entity(harness)?;
+    Ok((atdecc, model, evidence))
+}
+
+/// [`read_video`] with every descriptor, for a test that needs others too.
+pub(crate) fn read_video_and_entity(
+    harness: &mut dyn Harness,
+) -> Result<(Atdecc, VideoModel, EntityModel, Vec<Evidence>), Outcome> {
     let mut atdecc = Atdecc::new(harness);
     match read(&mut atdecc, harness) {
-        Ok(model) => {
+        Ok((model, entity)) => {
             let evidence = vec![Evidence {
                 time: harness.now(),
                 note: format!(
@@ -145,7 +156,7 @@ pub(crate) fn read_video(
                     model.media.video_clusters.len()
                 ),
             }];
-            Ok((atdecc, model, evidence))
+            Ok((atdecc, model, entity, evidence))
         }
         Err(error) => Err(Outcome::inconclusive(
             format!("the DUT's entity model cannot be read: {error}"),

@@ -4,6 +4,7 @@
 //!
 //! A link rate between two rows takes the lower row.
 
+use crate::h264::LEVELS;
 use crate::media_video::{SIZE_720P, SIZE_1080P};
 
 /// The smallest and the largest picture sizes of the Basic Video Profile.
@@ -137,47 +138,22 @@ impl LinkRow {
 /// The highest `level_idc` a Basic Video stream may have.
 pub const HIGHEST_LEVEL: u8 = 51;
 
-/// H.264's Table A-1: `level_idc`, the most macroblocks a second and the
-/// most in a frame.
-const LEVELS: [(u8, u32, u32); 16] = [
-    (10, 1_485, 99),
-    (11, 3_000, 396),
-    (12, 6_000, 396),
-    (13, 11_880, 396),
-    (20, 11_880, 396),
-    (21, 19_800, 792),
-    (22, 20_250, 1_620),
-    (30, 40_500, 1_620),
-    (31, 108_000, 3_600),
-    (32, 216_000, 5_120),
-    (40, 245_760, 8_192),
-    (41, 245_760, 8_192),
-    (42, 522_240, 8_704),
-    (50, 589_824, 22_080),
-    (51, 983_040, 36_864),
-    (52, 2_073_600, 36_864),
-];
-
 /// The `level_idc` of the lowest level that carries pictures of `size` at
-/// `frame_rate`, `None` when none does.
+/// `frame_rate`, `None` when none does. Those over 5.1 are for the
+/// Extended Video Profile alone.
 pub fn lowest_level(size: (u32, u32), frame_rate: u32) -> Option<u8> {
-    let (width, height) = (size.0.div_ceil(16), size.1.div_ceil(16));
-    let frame = width.checked_mul(height)?;
-    let second = frame.checked_mul(frame_rate)?;
+    let macroblocks = (size.0.div_ceil(16), size.1.div_ceil(16));
     LEVELS
         .iter()
-        .find(|(_, most_a_second, most_a_frame)| {
-            let longest_side = 8 * most_a_frame;
-            second <= *most_a_second
-                && frame <= *most_a_frame
-                && width * width <= longest_side
-                && height * height <= longest_side
-        })
-        .map(|(level, _, _)| *level)
+        .find(|level| level.takes_frame(macroblocks) && level.takes_rate(macroblocks, frame_rate))
+        .map(|level| level.level_idc)
 }
 
 /// A `level_idc` as the standard writes it, such as `4.2`.
 pub fn level_name(level_idc: u8) -> String {
+    if level_idc == 9 {
+        return "1b".to_owned();
+    }
     format!("{}.{}", level_idc / 10, level_idc % 10)
 }
 
@@ -212,7 +188,10 @@ mod tests {
         ] {
             assert_eq!(lowest_level(size, rate), Some(level), "{size:?} {rate}");
         }
-        assert_eq!(lowest_level((7680, 4320), 30), None);
+        assert_eq!(lowest_level((3840, 2160), 60), Some(52));
+        assert_eq!(lowest_level((7680, 4320), 30), Some(60));
+        assert_eq!(lowest_level((7680, 4320), 120), Some(62));
+        assert_eq!(lowest_level((7680, 4320), 240), None);
     }
 
     #[test]

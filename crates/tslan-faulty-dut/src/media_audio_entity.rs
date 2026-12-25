@@ -23,6 +23,7 @@ use tslan_cert_engine::pics::{Pics, Role, SrClass};
 use tslan_cert_engine::{Nanos, Verdict};
 
 use crate::entity::{EntityModel, descriptor, put_u16, put_u32, put_u64, target};
+use crate::extended_h264;
 use crate::media::{self, media_profiles, tone_payload};
 use crate::media_entity::{Run, stream_port};
 use crate::{Fault, FaultKind, FaultyDut};
@@ -592,9 +593,9 @@ impl FaultyDut {
         }
         let smallest = streams
             .iter()
-            .flat_map(|(_, format)| {
+            .flat_map(|(index, format)| {
                 if media_profiles(&self.pics) {
-                    self.media_formats(DescriptorType::STREAM_OUTPUT, *format)
+                    self.media_formats(DescriptorType::STREAM_OUTPUT, *index, *format)
                 } else {
                     vec![*format]
                 }
@@ -997,7 +998,7 @@ impl FaultyDut {
         };
         let delivered = port.and_then(|port| port.stream_format(&self.pics.audio));
         let listed = self
-            .media_formats(descriptor_type, current)
+            .media_formats(descriptor_type, index, current)
             .contains(&asked)
             || delivered == Some(asked);
         let keeps_mapped = asked.is_video()
@@ -1006,9 +1007,12 @@ impl FaultyDut {
                 .iter()
                 .filter(|mapping| mapping.stream_index == index)
                 .all(|mapping| mapping.stream_channel < channels_of(asked));
+        let beyond_link = direction == Direction::Output
+            && port.is_some_and(|port| self.raw_beyond_link(asked, port.sr_class()));
         let status = if in_use && broken != Some(MediaModelFault::FormatSetWhileStreaming) {
             AemStatus::STREAM_IS_RUNNING
         } else if !listed
+            || beyond_link
             || (!keeps_mapped && broken != Some(MediaModelFault::FormatDropsMappedChannel))
         {
             AemStatus::BAD_ARGUMENTS
@@ -1040,7 +1044,9 @@ impl FaultyDut {
             return;
         };
         let format = format.unwrap_or(current);
-        let payload = if format.is_video() {
+        let payload = if self.sends_high(index) {
+            Some(Box::new(extended_h264::high_payload(format, self.fault)) as Box<_>)
+        } else if format.is_video() {
             let choice = self.media_model.video_choice(index);
             media::video_payload(&self.pics, format, choice, self.fault)
         } else {
@@ -1056,6 +1062,7 @@ impl FaultyDut {
             && let Some(output) = self.srp.outputs.get_mut(usize::from(index))
         {
             output.payload = payload;
+            self.apply_transfer(index);
             self.update_srp(now);
         }
     }

@@ -41,13 +41,13 @@ pub const OPERATOR_TESTS: &[&str] = &["BV-21.1", "BV-56.1"];
 const LISTENER_WAIT: Nanos = 10 * SECOND;
 
 /// How long the DUT's counters have to take in what was sent.
-const COUNTERS_SETTLE: Nanos = 100 * MILLISECOND;
+pub(crate) const COUNTERS_SETTLE: Nanos = 100 * MILLISECOND;
 
 /// Whole frames sent in each raw format.
-const FRAMES_EACH: usize = 3;
+pub(crate) const FRAMES_EACH: usize = 3;
 
 /// Octets of a CVF AVTPDU before its H.264 payload.
-const H264_HEADER: usize = 28;
+pub(crate) const H264_HEADER: usize = 28;
 
 const H264_CLOCK: u64 = 90_000;
 
@@ -141,9 +141,9 @@ fn fast_h264_listeners(pics: &Pics) -> Option<&'static str> {
 }
 
 /// The tester's side of a stream to one of the DUT's stream inputs.
-struct Session {
-    atdecc: Atdecc,
-    peer: SrpPeer,
+pub(crate) struct Session {
+    pub(crate) atdecc: Atdecc,
+    pub(crate) peer: SrpPeer,
     dut: EntityId,
     evidence: Vec<Evidence>,
 }
@@ -151,7 +151,7 @@ struct Session {
 impl Session {
     /// Starts one, the tester leading domain 0 when `lead` says so, or
     /// gives the outcome when the DUT does not follow.
-    fn open(
+    pub(crate) fn open(
         mut atdecc: Atdecc,
         harness: &mut dyn Harness,
         lead: bool,
@@ -186,7 +186,7 @@ impl Session {
         }))
     }
 
-    fn note(&mut self, harness: &dyn Harness, note: impl Into<String>) {
+    pub(crate) fn note(&mut self, harness: &dyn Harness, note: impl Into<String>) {
         self.evidence.push(Evidence {
             time: harness.now(),
             note: note.into(),
@@ -195,12 +195,13 @@ impl Session {
 
     /// Advertises `stream` and binds the DUT's stream input `input` to it:
     /// why the DUT refused, or the Listener state it declares, Ready where
-    /// it comes in time.
-    fn bind(
+    /// it comes within `wait`.
+    pub(crate) fn bind(
         &mut self,
         harness: &mut dyn Harness,
         input: u16,
         stream: TesterStream,
+        wait: Nanos,
     ) -> Result<Result<Option<ListenerState>, String>, HarnessError> {
         let (unique_id, stream_id) = (stream.unique_id, stream.stream_id());
         self.peer.add_stream(harness.now(), stream, true);
@@ -217,7 +218,7 @@ impl Session {
             }
             None => return Ok(Err("the DUT did not answer CONNECT_RX".to_owned())),
         }
-        let deadline = harness.now() + LISTENER_WAIT;
+        let deadline = harness.now() + wait;
         let ready = [ListenerState::Ready, ListenerState::ReadyFailed];
         let state = self
             .peer
@@ -228,7 +229,7 @@ impl Session {
     }
 
     /// Undoes a binding and stops its stream.
-    fn unbind(
+    pub(crate) fn unbind(
         &mut self,
         harness: &mut dyn Harness,
         input: u16,
@@ -242,7 +243,7 @@ impl Session {
     }
 
     /// Sends a stream for `time`, and gives how many AVTPDUs went.
-    fn send(
+    pub(crate) fn send(
         &mut self,
         harness: &mut dyn Harness,
         stream_id: u64,
@@ -259,7 +260,7 @@ impl Session {
 
     /// The counters of stream input `input`, `None` for each it does not
     /// keep.
-    fn counters(
+    pub(crate) fn counters(
         &mut self,
         harness: &mut dyn Harness,
         input: u16,
@@ -276,7 +277,7 @@ impl Session {
             }))
     }
 
-    fn set_format(
+    pub(crate) fn set_format(
         &mut self,
         harness: &mut dyn Harness,
         input: u16,
@@ -289,7 +290,7 @@ impl Session {
 
     /// Sets an input back to its format before the test, noting where the
     /// DUT refuses.
-    fn restore(&mut self, harness: &mut dyn Harness, input: &MediaStream) {
+    pub(crate) fn restore(&mut self, harness: &mut dyn Harness, input: &MediaStream) {
         if let Err(error) = self.set_format(harness, input.index, input.current_format) {
             self.note(
                 harness,
@@ -299,7 +300,7 @@ impl Session {
     }
 
     /// Withdraws what the tester declares, and gives the outcome.
-    fn close(
+    pub(crate) fn close(
         mut self,
         harness: &mut dyn Harness,
         finding: Finding,
@@ -311,19 +312,27 @@ impl Session {
 
 /// What the tests read of a STREAM_INPUT's counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct InputCounters {
-    frames_rx: Option<u32>,
+pub(crate) struct InputCounters {
+    pub(crate) frames_rx: Option<u32>,
     media_locked: Option<u32>,
-    unsupported_format: Option<u32>,
+    pub(crate) unsupported_format: Option<u32>,
 }
 
 /// How far a counter went up, where both readings have it.
-fn counted(before: Option<u32>, after: Option<u32>) -> Option<u32> {
+pub(crate) fn counted(before: Option<u32>, after: Option<u32>) -> Option<u32> {
     Some(after?.wrapping_sub(before?))
 }
 
 /// Builds the AVTPDUs of raw video in `format`, frame after frame.
 fn raw_builder(format: RawFormat) -> tslan_cert_engine::srp::PayloadBuilder {
+    raw_builder_with(format, 0)
+}
+
+/// [`raw_builder`] with `event` in each AVTPDU's `evt`.
+pub(crate) fn raw_builder_with(
+    format: RawFormat,
+    event: u8,
+) -> tslan_cert_engine::srp::PayloadBuilder {
     let in_frame = format.avtpdus_per_frame().unwrap_or(1).max(1);
     let mut place = 0;
     Box::new(move |context: &FrameContext| {
@@ -333,7 +342,10 @@ fn raw_builder(format: RawFormat) -> tslan_cert_engine::srp::PayloadBuilder {
             context.sequence,
             place,
             context.timestamp,
-            RawTweaks::default(),
+            RawTweaks {
+                event,
+                ..RawTweaks::default()
+            },
         );
         place = (place + 1) % in_frame;
         avtpdu.unwrap_or_default()
@@ -347,7 +359,7 @@ fn raw_interval(format: &RawFormat) -> Nanos {
 }
 
 /// A Class B stream of raw video in `format`.
-fn raw_stream(mac: MacAddress, unique_id: u16, format: RawFormat) -> TesterStream {
+pub(crate) fn raw_stream(mac: MacAddress, unique_id: u16, format: RawFormat) -> TesterStream {
     let octets = format
         .avtpdu_octets()
         .and_then(|octets| u16::try_from(octets).ok())
@@ -369,7 +381,7 @@ fn raw_stream(mac: MacAddress, unique_id: u16, format: RawFormat) -> TesterStrea
 }
 
 /// The raw formats `stream` lists.
-fn raw_listed(stream: &MediaStream) -> Vec<RawFormat> {
+pub(crate) fn raw_listed(stream: &MediaStream) -> Vec<RawFormat> {
     stream
         .formats
         .iter()
@@ -379,7 +391,7 @@ fn raw_listed(stream: &MediaStream) -> Vec<RawFormat> {
 
 /// BV-54: what went wrong with raw video in `format` sent to `input`, or
 /// `None`. An `Err` leaves it unjudged.
-fn receive_raw(
+pub(crate) fn receive_raw(
     session: &mut Session,
     harness: &mut dyn Harness,
     input: &MediaStream,
@@ -395,7 +407,7 @@ fn receive_raw(
     }
     let stream = raw_stream(session.peer.mac(), unique_id, format);
     let stream_id = stream.stream_id();
-    let state = session.bind(harness, input.index, stream)?;
+    let state = session.bind(harness, input.index, stream, LISTENER_WAIT)?;
     let result = match state {
         Err(reason) => Err(reason),
         Ok(Some(ListenerState::Ready | ListenerState::ReadyFailed)) => {
@@ -641,7 +653,7 @@ fn send_unlisted_then_own(
     declared.max_frame_size = declared.max_frame_size.max(wide.max_frame_size);
     declared.max_interval_frames = declared.max_interval_frames.max(wide.max_interval_frames);
     let stream_id = stream.stream_id();
-    let state = session.bind(harness, input.index, stream)?;
+    let state = session.bind(harness, input.index, stream, LISTENER_WAIT)?;
     let ready = matches!(
         state,
         Ok(Some(ListenerState::Ready | ListenerState::ReadyFailed))
@@ -786,7 +798,7 @@ fn run_widest_reservation(harness: &mut dyn Harness, pics: &Pics) -> Result<Outc
         );
         stream.declaration.max_interval_frames = frames;
         let stream_id = stream.stream_id();
-        let state = session.bind(harness, input.index, stream)?;
+        let state = session.bind(harness, input.index, stream, LISTENER_WAIT)?;
         session.note(
             harness,
             format!(
@@ -1055,7 +1067,7 @@ fn show_clip(
 ) -> Result<Result<bool, String>, HarnessError> {
     let stream = clip.stream(session.peer.mac(), unique_id, format);
     let stream_id = stream.stream_id();
-    let answer = match session.bind(harness, input, stream)? {
+    let answer = match session.bind(harness, input, stream, LISTENER_WAIT)? {
         Err(reason) => Err(reason),
         Ok(Some(ListenerState::Ready | ListenerState::ReadyFailed)) => {
             session.note(harness, format!("sends {}, over and over", clip.name()));

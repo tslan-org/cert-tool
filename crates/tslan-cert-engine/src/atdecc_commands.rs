@@ -344,6 +344,42 @@ impl Atdecc {
         )
     }
 
+    /// GET_CONTROL: the current values of CONTROL `index`, as its value
+    /// type lays them out.
+    pub fn control(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        index: u16,
+    ) -> Result<Vec<u8>, AtdeccError> {
+        const NAME: &str = "GET_CONTROL";
+        let payload = self.read(
+            harness,
+            port,
+            NAME,
+            AemCommandType::GET_CONTROL,
+            &target(DescriptorType::CONTROL, index),
+        )?;
+        payload
+            .get(4..)
+            .map(<[u8]>::to_vec)
+            .ok_or(AtdeccError::Malformed(NAME))
+    }
+
+    /// SET_CONTROL: `values` as CONTROL `index`'s value type lays them
+    /// out.
+    pub fn set_control(
+        &mut self,
+        harness: &mut dyn Harness,
+        port: PortIndex,
+        index: u16,
+        values: &[u8],
+    ) -> Result<AemAnswer, AtdeccError> {
+        let mut payload = target(DescriptorType::CONTROL, index).to_vec();
+        payload.extend_from_slice(values);
+        self.exchange_payload(harness, port, AemCommandType::SET_CONTROL, &payload)
+    }
+
     /// GET_CONFIGURATION: the current configuration.
     pub fn configuration(
         &mut self,

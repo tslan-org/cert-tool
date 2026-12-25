@@ -1,0 +1,51 @@
+# An Extended Video listener on a 2.5 Gb/s link, which presents whole
+# pictures: H.264 up to 2160p, also in the Main and High profiles, MJPEG
+# and raw video up to 1080p, raw video also in HLG. The simulated DUT's
+# Extended Video listener sample, for trying the tests on a virtual link:
+#
+#   DUT=sim PICS=scripts/pics/video-extended-listener.toml scripts/try-on-veth.sh -- EV-17.1 EV-31.1
+#
+# Its first stream input takes AAF (48 kHz, 2 channels, Class B) that
+# accompanies no video, as AVB Core's listener tests send AAF to the first
+# input. The second takes MJPEG of type 0 at 720p (0x030200800000a05a), the
+# third H.264 (0x0302010000000000), and the fourth, in Class A, raw 720p at
+# 30 frames a second (0x07081315050002d0).
+profiles = [
+    { key = "avb_core", version = "1.0-draft" },
+    { key = "video_basic", version = "1.0-draft" },
+    { key = "video_extended", version = "1.0-draft" },
+]
+roles = ["listener"]
+sr_classes = ["a", "b"]
+
+[device]
+name = "extended video listener"
+
+[video]
+mjpeg_sizes = ["240p", "720p", "1080p"]
+raw_sizes = ["240p", "720p", "1080p"]
+h264_sizes = ["720p", "1080p", "2160p"]
+h264 = true
+association_id = "0x02005e0000000001"
+whole_pictures = true
+link_rate_mbps = 2500
+
+[video_extended]
+hdr = ["hlg"]
+h264_main_high = true
+
+[[streams.inputs]]
+class = "b"
+format = "0x020502180080c000"
+
+[[streams.inputs]]
+class = "b"
+format = "0x030200800000a05a"
+
+[[streams.inputs]]
+class = "b"
+format = "0x0302010000000000"
+
+[[streams.inputs]]
+class = "a"
+format = "0x07081315050002d0"

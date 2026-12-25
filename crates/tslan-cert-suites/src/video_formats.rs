@@ -6,7 +6,7 @@
 use atdecc::descriptor::SamplingRate;
 use tslan_cert_engine::media::MediaStream;
 use tslan_cert_engine::media_model::{Direction, VideoCluster, VideoClusterFormat};
-use tslan_cert_engine::media_raw::{AllowedPictures, FRAME_RATES, RawFormat};
+use tslan_cert_engine::media_raw::{AllowedPictures, RawFormat, SHARED_RATES};
 use tslan_cert_engine::media_video::{MjpegFormat, SIZE_720P, SIZE_1080P, mjpeg_format, size_name};
 use tslan_cert_engine::video_limits::{LinkRow, NAMED_SIZES, SIZE_240P, SIZE_2160P, pixels};
 use tslan_cert_engine::{Harness, HarnessError, Nanos, Outcome, SECOND, Verdict};
@@ -20,10 +20,10 @@ use crate::{Observes, Pics, Role, TestCase};
 
 /// The color_space of 8-bit 4:2:2 raw video (IEEE 1722.1-2021, Table
 /// 7-139).
-const YUV422_PACKED: u16 = 5;
+pub(crate) const YUV422_PACKED: u16 = 5;
 
-/// The highest frame rate a listener takes raw video at, and a talker
-/// must offer each required size at or below.
+/// The frame rate a talker must offer each required compressed size at or
+/// below.
 const BASE_RATE: u32 = 30;
 
 const fn listed(
@@ -48,7 +48,7 @@ const fn listed(
 }
 
 /// The tests here.
-pub static TESTS: [TestCase; 12] = [
+pub static TESTS: [TestCase; 11] = [
     listed(
         "BV-07.2",
         "BV-07",
@@ -69,21 +69,13 @@ pub static TESTS: [TestCase; 12] = [
         |harness, pics| run_check(harness, pics, check_frame_rate),
     ),
     listed(
-        "BV-38.1",
-        "BV-38",
-        "Raw rates accepted without gaps",
-        "Checks that at each picture size the DUT's video stream inputs list in raw video, they list \
-         every frame rate of IEEE 1722 up to the highest they list there.",
-        video_listeners,
-        |harness, pics| run_check(harness, pics, check_rate_gaps),
-    ),
-    listed(
         "BV-43.1",
         "BV-43",
         "Raw formats and their VIDEO_CLUSTERs",
         "Checks that each raw format the DUT's streams list is an RVF stream format, that they lead \
          to a VIDEO_CLUSTER of format RVF, and that a stream now in raw video has the cluster's \
-         current size, frame rate and, for 8-bit 4:2:2, color space YUV422_PACKED.",
+         current size, frame rate and, for 8-bit 4:2:2, color space YUV422_PACKED. EV-32.1 checks \
+         the color space of a talker that claims the Extended Video Profile.",
         video_endpoints,
         |harness, pics| run_check(harness, pics, check_raw_clusters),
     ),
@@ -99,9 +91,9 @@ pub static TESTS: [TestCase; 12] = [
     listed(
         "BV-45.1",
         "BV-45",
-        "Raw 240p offered at up to 30 fps",
-        "Checks that the DUT's video stream outputs list raw video at 320 × 240 at 30 frames a \
-         second or fewer, whatever its sampling.",
+        "Raw 240p offered at 24, 25 or 30 fps",
+        "Checks that the DUT's video stream outputs list raw video at 320 × 240 at 24, 25 or \
+         30 frames a second without the pull-down, whatever its sampling.",
         video_talkers,
         |harness, pics| run_check(harness, pics, check_raw_240p),
     ),
@@ -130,7 +122,8 @@ pub static TESTS: [TestCase; 12] = [
         "Raw sizes and rates accepted",
         "Checks that the DUT's video stream inputs list progressive 8-bit 4:2:2 BT.709 raw video at \
          every picture size the profile asks for at its link rate, 240p at 100 Mb/s, up to 720p at \
-         1 Gb/s and up to 1080p from 2.5 Gb/s, at every frame rate of IEEE 1722 up to 30.",
+         1 Gb/s and up to 1080p from 2.5 Gb/s, at 24, 25 and 30 frames a second without the \
+         pull-down.",
         video_listeners,
         |harness, pics| run_row_check(harness, pics, check_raw_accepted),
     ),
@@ -441,60 +434,12 @@ pub fn check_frame_rate(model: &VideoModel, pics: &Pics) -> Finding {
     Finding::judged(failures, passed, notes)
 }
 
-/// BV-38: at each raw size, every slower rate than one listed.
-pub fn check_rate_gaps(model: &VideoModel, _pics: &Pics) -> Finding {
-    let inputs = &model.streams.inputs;
-    if let Some(finding) = no_video(inputs, INPUT) {
-        return finding;
-    }
-    let listed = raw_formats(inputs);
-    if listed.is_empty() {
-        return Finding::inconclusive(
-            "its STREAM_INPUTs list no raw video, whose rates this test checks",
-        );
-    }
-    let mut failures = Vec::new();
-    let mut judged: Vec<RawFormat> = Vec::new();
-    for format in &listed {
-        // The same picture at any nominal rate.
-        let at_rate = |code: u8| RawFormat {
-            pulled_down: false,
-            frame_rate: code,
-            ..*format
-        };
-        if judged.contains(&at_rate(0)) {
-            continue;
-        }
-        judged.push(at_rate(0));
-        let lists = |code: u8| listed.contains(&at_rate(code));
-        let Some((_, highest)) = FRAME_RATES.iter().rev().find(|(code, _)| lists(*code)) else {
-            continue;
-        };
-        let missing: Vec<String> = FRAME_RATES
-            .iter()
-            .filter(|(code, rate)| rate < highest && !lists(*code))
-            .map(|(_, rate)| rate.to_string())
-            .collect();
-        if !missing.is_empty() {
-            failures.push(format!(
-                "raw {} is listed at {highest} fps, but not at {}",
-                size_name(format.size()),
-                missing.join(", ")
-            ));
-        }
-    }
-    Finding::judged(
-        failures,
-        "each raw picture size is listed at every frame rate up to its highest",
-        vec![describe_raw(&listed)],
-    )
-}
-
 /// What is wrong with the cluster of a stream now in raw video.
 fn raw_cluster_failures(
     stream: &MediaStream,
     format: &RawFormat,
     cluster: Option<&VideoCluster>,
+    judges_color: bool,
 ) -> Vec<String> {
     let label = stream.label();
     let Some(cluster) = cluster else {
@@ -529,7 +474,7 @@ fn raw_cluster_failures(
             ));
         }
     }
-    if format.is_basic() && cluster.current.color_space != YUV422_PACKED {
+    if judges_color && format.is_basic() && cluster.current.color_space != YUV422_PACKED {
         failures.push(format!(
             "VIDEO_CLUSTER {} has color space {}, not YUV422_PACKED ({YUV422_PACKED})",
             cluster.index, cluster.current.color_space
@@ -560,6 +505,8 @@ pub fn check_raw_clusters(model: &VideoModel, pics: &Pics) -> Finding {
                     .any(|format| RawFormat::of(*format).is_some())
             })
             .collect();
+        // EV-32 judges an Extended Video talker's.
+        let judges_color = role == Role::Listener || !pics.claims("video_extended");
         raw_streams += raw.len();
         for stream in &raw {
             for format in &stream.formats {
@@ -576,7 +523,8 @@ pub fn check_raw_clusters(model: &VideoModel, pics: &Pics) -> Finding {
             }
             if let Some(format) = RawFormat::of(stream.current_format) {
                 notes.push(format!("{} is in {}", stream.label(), format.name()));
-                failures.extend(raw_cluster_failures(stream, &format, model.cluster(stream)));
+                let cluster = model.cluster(stream);
+                failures.extend(raw_cluster_failures(stream, &format, cluster, judges_color));
             }
         }
         let clusters = model.clusters(direction, VideoClusterFormat::RVF);
@@ -622,24 +570,28 @@ pub fn check_basic_raw(model: &VideoModel, _pics: &Pics) -> Finding {
     )
 }
 
-/// BV-45: raw 240p offered at 30 frames a second or fewer.
+/// BV-45: raw 240p offered at one of the shared rates.
 pub fn check_raw_240p(model: &VideoModel, _pics: &Pics) -> Finding {
     let outputs = &model.streams.outputs;
     if let Some(finding) = no_video(outputs, OUTPUT) {
         return finding;
     }
     let listed = raw_formats(outputs);
-    let offered = listed.iter().any(|format| {
-        format.size() == SIZE_240P && format.nominal_rate().is_some_and(|rate| rate <= BASE_RATE)
-    });
+    let offered = listed
+        .iter()
+        .any(|format| format.size() == SIZE_240P && format.has_shared_rate());
     let failures = if offered {
         Vec::new()
     } else {
-        vec!["its STREAM_OUTPUTs list no raw video at 320 × 240 at 30 fps or fewer".to_owned()]
+        vec![
+            "its STREAM_OUTPUTs list no raw video at 320 × 240 at 24, 25 or 30 fps without the \
+             pull-down"
+                .to_owned(),
+        ]
     };
     Finding::judged(
         failures,
-        "the video stream outputs list raw 320 × 240 at 30 fps or fewer",
+        "the video stream outputs list raw 320 × 240 at 24, 25 or 30 fps",
         vec![describe_raw(&listed)],
     )
 }
@@ -758,19 +710,16 @@ pub fn check_listed_pictures(model: &VideoModel) -> Finding {
     )
 }
 
-/// The rates a listener takes a raw size at.
+/// The shared rates that `listed` has no raw `size` at.
 fn missing_rates(listed: &[RawFormat], size: (u16, u16)) -> Vec<String> {
-    FRAME_RATES
-        .iter()
-        .filter(|(_, rate)| *rate <= BASE_RATE)
-        .filter(|(_, rate)| {
-            RawFormat::basic(size, *rate).is_none_or(|wanted| !listed.contains(&wanted))
-        })
-        .map(|(_, rate)| rate.to_string())
+    SHARED_RATES
+        .into_iter()
+        .filter(|rate| RawFormat::basic(size, *rate).is_none_or(|wanted| !listed.contains(&wanted)))
+        .map(|rate| rate.to_string())
         .collect()
 }
 
-/// BV-54: raw video at each size of the link's row, at every rate to 30.
+/// BV-54: raw video at each size of the link's row, at each shared rate.
 pub fn check_raw_accepted(model: &VideoModel, _pics: &Pics, row: LinkRow) -> Finding {
     let inputs = &model.streams.inputs;
     if let Some(finding) = no_video(inputs, INPUT) {
@@ -792,7 +741,7 @@ pub fn check_raw_accepted(model: &VideoModel, _pics: &Pics, row: LinkRow) -> Fin
     Finding::judged(
         failures,
         format!(
-            "raw video is accepted at each size a {} link asks for, at every rate up to 30 fps",
+            "raw video is accepted at each size a {} link asks for, at 24, 25 and 30 fps",
             row.name()
         ),
         vec![describe_raw(&listed)],
@@ -1004,41 +953,19 @@ mod tests {
         }
     }
 
-    /// Every rate of IEEE 1722 up to `highest` at `size`.
-    fn every_rate(size: (u16, u16), highest: u32) -> Vec<RawFormat> {
-        FRAME_RATES
-            .iter()
-            .filter(|(_, rate)| *rate <= highest)
-            .map(|(_, rate)| raw(size, *rate))
-            .collect()
-    }
-
-    #[test]
-    fn a_listeners_raw_rates_have_no_gaps() {
-        let pics = Pics::endpoint();
-        let mut formats = every_rate(SIZE_720P, 60);
-        assert_eq!(
-            check_rate_gaps(&listener(&formats), &pics).verdict,
-            Verdict::Pass
-        );
-        formats.retain(|format| format.nominal_rate() != Some(50));
-        let finding = check_rate_gaps(&listener(&formats), &pics);
-        assert_eq!(finding.verdict, Verdict::Fail);
-        assert_eq!(
-            finding.summary,
-            "raw 720p is listed at 60 fps, but not at 50"
-        );
+    fn shared_rates(size: (u16, u16)) -> Vec<RawFormat> {
+        SHARED_RATES.map(|rate| raw(size, rate)).to_vec()
     }
 
     #[test]
     fn a_listeners_raw_sizes_follow_the_link() {
         let pics = Pics::endpoint();
-        let mut formats = every_rate(SIZE_240P, 30);
+        let mut formats = shared_rates(SIZE_240P);
         let verdict =
             |formats: &[RawFormat], row| check_raw_accepted(&listener(formats), &pics, row).verdict;
         assert_eq!(verdict(&formats, LinkRow::Mbps100), Verdict::Pass);
         assert_eq!(verdict(&formats, LinkRow::Gbps1), Verdict::Fail);
-        formats.extend(every_rate(SIZE_720P, 30));
+        formats.extend(shared_rates(SIZE_720P));
         assert_eq!(verdict(&formats, LinkRow::Gbps1), Verdict::Pass);
         assert_eq!(verdict(&formats, LinkRow::Gbps2_5), Verdict::Fail);
         assert_eq!(verdict(&formats[1..], LinkRow::Mbps100), Verdict::Fail);
@@ -1068,8 +995,14 @@ mod tests {
             check_raw_240p(&talker(&[in_420]), &pics).verdict,
             Verdict::Pass
         );
-        let fast = talker(&[raw(SIZE_240P, 60)]);
-        assert_eq!(check_raw_240p(&fast, &pics).verdict, Verdict::Fail);
+        let pulled_down = RawFormat {
+            pulled_down: true,
+            ..basic
+        };
+        for other in [raw(SIZE_240P, 60), raw(SIZE_240P, 15), pulled_down] {
+            let finding = check_raw_240p(&talker(&[other]), &pics);
+            assert_eq!(finding.verdict, Verdict::Fail, "{}", other.name());
+        }
         let gap = talker(&[raw(SIZE_1080P, 30), basic]);
         assert_eq!(check_smaller_sizes(&gap, &pics).verdict, Verdict::Fail);
     }

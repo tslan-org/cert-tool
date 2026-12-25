@@ -404,6 +404,8 @@ pub struct Pics {
     pub wireless: WirelessPics,
     /// The video items of Basic Video.
     pub video: VideoPics,
+    /// The items of Extended Video, as the `[video_extended]` table.
+    pub video_extended: VideoExtendedPics,
     pub voice: VoicePics,
     pub calling: CallingPics,
     /// Its items as a bridge.
@@ -412,7 +414,7 @@ pub struct Pics {
     pub lite: LitePics,
 }
 
-/// A picture size of the Basic Video Profile.
+/// A picture size of the Basic or the Extended Video Profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PictureSize {
     /// 320 × 240.
@@ -427,6 +429,9 @@ pub enum PictureSize {
     /// 3840 × 2160.
     #[serde(rename = "2160p")]
     Uhd2160,
+    /// 7680 × 4320.
+    #[serde(rename = "4320p")]
+    Uhd4320,
 }
 
 impl PictureSize {
@@ -437,6 +442,7 @@ impl PictureSize {
             Self::Hd720 => (1280, 720),
             Self::Hd1080 => (1920, 1080),
             Self::Uhd2160 => (3840, 2160),
+            Self::Uhd4320 => (7680, 4320),
         }
     }
 
@@ -447,6 +453,7 @@ impl PictureSize {
             Self::Hd720 => "720p",
             Self::Hd1080 => "1080p",
             Self::Uhd2160 => "2160p",
+            Self::Uhd4320 => "4320p",
         }
     }
 }
@@ -505,6 +512,35 @@ impl VideoPics {
     /// The association ID, if one is given and reads.
     pub fn association(&self) -> Option<u64> {
         parse_hex(&self.association_id)
+    }
+}
+
+/// The items of Extended Video.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VideoExtendedPics {
+    /// The transfer functions beyond standard dynamic range that it sends
+    /// or accepts raw video in.
+    pub hdr: BTreeSet<HdrTransfer>,
+    /// It offers or accepts H.264 in the Main or High profile.
+    pub h264_main_high: bool,
+}
+
+/// A transfer function with a high dynamic range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HdrTransfer {
+    Hlg,
+    Pq,
+}
+
+impl HdrTransfer {
+    /// Its value in `evt` and in the transfer function control.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Hlg => 1,
+            Self::Pq => 2,
+        }
     }
 }
 

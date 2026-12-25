@@ -231,6 +231,7 @@ fn coverage(only: Option<&str>) -> Result<ExitCode, String> {
         for (requirement, covered) in &coverage.rows {
             let status = match covered {
                 Covered::Tests(tests) => tests.join(", "),
+                Covered::Profile(key) => format!("BY {key}"),
                 Covered::Declared(reason) => format!("DECLARED: {reason}"),
                 Covered::NotTestable(reason) => format!("NOT TESTABLE: {reason}"),
                 Covered::Captures(checks) => format!("CAPTURE: {}", checks.join(", ")),
@@ -608,6 +609,13 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
     }
     if options.certify {
         certifiable(pics, &knowledge)?;
+    }
+    for missing in knowledge.unclaimed(pics) {
+        say!(
+            "warning: {} is the whole of {}, which the PICS does not claim",
+            missing.requirement,
+            missing.profile
+        );
     }
     let mut cases = select(options.names)?;
     if options.quick {

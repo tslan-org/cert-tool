@@ -17,6 +17,10 @@ use crate::{Harness, PortIndex};
 /// The most stream inputs or outputs of one kind the tester reads.
 const MOST_STREAMS: u16 = 64;
 
+/// The most formats a STREAM_INPUT or STREAM_OUTPUT descriptor holds (IEEE
+/// 1722.1-2021, 7.2.6).
+pub const MOST_STREAM_FORMATS: usize = 46;
+
 /// A stream input or output, as its descriptor describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaStream {

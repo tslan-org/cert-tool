@@ -8,7 +8,7 @@
 use atdecc::StreamFormat;
 use tslan_cert_engine::media_model::VideoClusterFormat;
 use tslan_cert_engine::media_raw::{
-    FRAME_RATES, RawFormat, RawHeader, RawTweaks, color, raw_avtpdu, sampling,
+    RawFormat, RawHeader, RawTweaks, SHARED_RATES, color, depth, raw_avtpdu, sampling,
 };
 use tslan_cert_engine::media_video::{
     CLASS_B_TRANSIT, SIZE_720P, SIZE_1080P, h264_stream_format, is_h264, mjpeg_stream_format,
@@ -17,6 +17,7 @@ use tslan_cert_engine::pics::{Pics, PictureSize, SrClass, StreamPortPics};
 use tslan_cert_engine::video_limits::{LinkRow, SIZE_240P};
 use tslan_cert_engine::{MILLISECOND, Nanos, SECOND, Verdict};
 
+use crate::extended_raw::{self, ExtendedRawFault};
 use crate::media::{port, video_listener, video_listener_at, video_talker, video_talker_with};
 use crate::streams::{StreamPayload, TalkerFrame};
 use crate::{Fault, FaultKind, FaultyDut};
@@ -38,10 +39,8 @@ pub enum VideoFault {
     RefusesWideReservation,
     /// BV-27: a raw picture size in the PICS that no input lists.
     RawSizeUnlisted,
-    /// BV-35: 30 frames a second from an output that says 15.
+    /// BV-35: 30 frames a second from an output that says 24.
     MoreFramesThanRate,
-    /// BV-38: raw 720p at 60 and up to 30 frames a second, not at 48 or 50.
-    RawRateGap,
     /// BV-39: a listener that stops once it sees raw video it does not
     /// list.
     StopsAfterUnlisted,
@@ -85,7 +84,7 @@ pub enum VideoFault {
 
 impl VideoFault {
     /// Every one of them.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 25] = [
         Self::OnlySixtyOffered,
         Self::LevelAboveNeed,
         Self::H264At240pOnly,
@@ -93,7 +92,6 @@ impl VideoFault {
         Self::RefusesWideReservation,
         Self::RawSizeUnlisted,
         Self::MoreFramesThanRate,
-        Self::RawRateGap,
         Self::StopsAfterUnlisted,
         Self::LateVideo,
         Self::ClusterSizeMismatch,
@@ -146,12 +144,7 @@ impl VideoFault {
             Self::MoreFramesThanRate => (
                 "more-frames-than-rate",
                 "BV-35",
-                "sends 30 frames a second and says 15",
-            ),
-            Self::RawRateGap => (
-                "raw-rate-gap",
-                "BV-38",
-                "lists raw 720p at 60 frames a second, and not at 48 or 50",
+                "sends 30 frames a second and says 24",
             ),
             Self::StopsAfterUnlisted => (
                 "stops-after-unlisted-video",
@@ -271,8 +264,8 @@ impl FaultKind for VideoFault {
             }
             Self::MoreFramesThanRate => {
                 let mut pics = compressed();
-                pics.video.frame_rate = 15;
-                in_raw(pics, SrClass::A, raw(SIZE_240P, 15))
+                pics.video.frame_rate = 24;
+                in_raw(pics, SrClass::A, raw(SIZE_240P, 24))
             }
             Self::Wide720pInterval => video_talker_with(vec![h264_stream_format(), mjpeg_720p]),
             Self::H264At240pOnly => {
@@ -322,7 +315,6 @@ impl FaultKind for VideoFault {
                 pics
             }
             Self::RefusesWideReservation
-            | Self::RawRateGap
             | Self::StopsAfterUnlisted
             | Self::DecoderStopsAt4
             | Self::ShortWholePictureLatency => video_listener(),
@@ -410,18 +402,11 @@ pub(crate) fn raw_output_formats(
 
 /// The raw formats a stream input lists.
 pub(crate) fn raw_input_formats(pics: &Pics, fault: Option<VideoFault>) -> Vec<StreamFormat> {
-    const TOP_RATE: u32 = 30;
     sizes(&pics.video.raw_sizes)
         .filter(|size| fault != Some(VideoFault::RawSizeUnlisted) || *size == SIZE_240P)
         .flat_map(|size| {
-            FRAME_RATES
-                .iter()
-                .map(|(_, rate)| *rate)
-                .filter(move |rate| {
-                    let past_the_gap =
-                        fault == Some(VideoFault::RawRateGap) && size == SIZE_720P && *rate == 60;
-                    *rate <= TOP_RATE || past_the_gap
-                })
+            SHARED_RATES
+                .into_iter()
                 .map(move |rate| raw(size, rate).stream_format())
         })
         .collect()
@@ -431,6 +416,10 @@ pub(crate) fn raw_input_formats(pics: &Pics, fault: Option<VideoFault>) -> Vec<S
 pub(crate) struct RawPayload {
     format: RawFormat,
     fault: Option<VideoFault>,
+    extended_fault: Option<ExtendedRawFault>,
+    /// The transfer function of the next frame, and of this one.
+    next_event: u8,
+    event: u8,
     /// AVTPDUs in a frame, and sent of the frame so far.
     in_frame: usize,
     place: usize,
@@ -438,12 +427,15 @@ pub(crate) struct RawPayload {
 
 impl RawPayload {
     /// `None` when `format` is not raw video it can pack.
-    pub(crate) fn new(format: StreamFormat, fault: Option<VideoFault>) -> Option<Self> {
+    pub(crate) fn new(format: StreamFormat, dut_fault: Option<Fault>) -> Option<Self> {
         let format = RawFormat::of(format)?;
         format.nominal_rate()?;
         Some(Self {
             format,
-            fault,
+            fault: fault(dut_fault),
+            extended_fault: extended_raw::fault(dut_fault),
+            next_event: 0,
+            event: 0,
             in_frame: format.avtpdus_per_frame()?,
             place: 0,
         })
@@ -485,7 +477,16 @@ impl StreamPayload for RawPayload {
         self.place = 0;
     }
 
+    fn set_transfer_function(&mut self, event: u8) {
+        self.next_event = event;
+    }
+
     fn pdu(&mut self, frame: &TalkerFrame) -> Vec<u8> {
+        if self.place == 0 {
+            self.event = self.next_event;
+        }
+        let in_ten_bits = self.format.pixel_depth == depth::BITS_10;
+        let says_8 = self.extended_fault == Some(ExtendedRawFault::TenBitHeaderSays8);
         let mut presentation = Nanos::from(frame.presentation);
         if self.fault == Some(VideoFault::ShortPresentation) {
             presentation += 2 * MILLISECOND - frame.transit;
@@ -493,6 +494,9 @@ impl StreamPayload for RawPayload {
         let tweaks = RawTweaks {
             first_line: u16::from(self.fault != Some(VideoFault::LinesFromZero)),
             num_lines: u8::from(self.fault == Some(VideoFault::NumLinesSet)),
+            event: self.event,
+            low_bits_first: self.extended_fault == Some(ExtendedRawFault::TenBitLsbFirst),
+            header_depth: (in_ten_bits && says_8).then_some(depth::BITS_8),
         };
         let avtpdu = raw_avtpdu(
             &self.format,

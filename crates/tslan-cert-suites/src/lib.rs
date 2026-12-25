@@ -20,12 +20,15 @@ pub mod wireless;
 pub mod audio;
 pub mod bridge;
 pub mod calling;
+pub mod extended_h264;
+pub mod extended_raw;
 mod media_changes;
 pub mod media_model;
 pub mod raw_video;
 pub mod tscf;
 pub mod tscf_srp;
 pub mod video;
+pub mod video_extended;
 pub mod video_formats;
 pub mod video_listeners;
 pub mod video_model;
@@ -168,6 +171,17 @@ pub struct UntestedRequirement {
     pub how: Untested,
 }
 
+/// A requirement that is another profile's whole set of requirements.
+#[derive(Debug, Clone, Copy)]
+pub struct IncludedProfile {
+    /// Its ID, such as `EV-01`.
+    pub requirement: &'static str,
+    /// The other profile's key, such as `video_basic`.
+    pub profile: &'static str,
+    /// Whether the requirement applies to the DUT.
+    pub when: Applies,
+}
+
 /// A test's outcome, with the time it started.
 pub struct TestRun {
     pub started: Nanos,
@@ -215,8 +229,8 @@ pub fn run(case: &TestCase, harness: &mut dyn Harness, pics: &Pics) -> TestRun {
 }
 
 /// The requirement prefixes, in the order the catalog lists the profiles.
-const PROFILE_ORDER: [&str; 10] = [
-    "CORE", "BA", "EA", "BV", "LITE", "WL", "VA", "CALL", "ROBO", "TSCF",
+const PROFILE_ORDER: [&str; 11] = [
+    "CORE", "BA", "EA", "BV", "EV", "LITE", "WL", "VA", "CALL", "ROBO", "TSCF",
 ];
 
 /// Where a test goes in `all`: by profile, then requirement, then test,
@@ -254,6 +268,8 @@ pub fn all() -> Vec<&'static TestCase> {
     all.extend(video_formats::TESTS.iter());
     all.extend(raw_video::TESTS.iter());
     all.extend(video_listeners::TESTS.iter());
+    all.extend(extended_raw::TESTS.iter());
+    all.extend(extended_h264::TESTS.iter());
     all.extend(voice::TESTS.iter());
     all.extend(calling::TESTS.iter());
     all.extend(bridge::TESTS.iter());
@@ -297,6 +313,7 @@ pub fn untested() -> Vec<&'static UntestedRequirement> {
     untested.extend(wireless::UNTESTED.iter());
     untested.extend(audio::UNTESTED.iter());
     untested.extend(video::UNTESTED.iter());
+    untested.extend(video_extended::UNTESTED.iter());
     untested.extend(voice::UNTESTED.iter());
     untested.extend(calling::UNTESTED.iter());
     untested.extend(bridge::UNTESTED.iter());
@@ -310,6 +327,12 @@ pub fn untested_requirement(id: &str) -> Option<Untested> {
         .into_iter()
         .find(|entry| entry.requirement == id)
         .map(|entry| entry.how)
+}
+
+/// Every requirement that is another profile's whole set. A profile's
+/// module adds its `INCLUDED` here.
+pub fn included() -> Vec<&'static IncludedProfile> {
+    video_extended::INCLUDED.iter().collect()
 }
 
 /// The test with this ID.

@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 
 use atdecc::descriptor::StreamFlags;
 use atdecc::stream_format::StreamFormat;
-use tslan_cert_engine::media::{MediaModel, MediaStream};
+use tslan_cert_engine::media::{MOST_STREAM_FORMATS, MediaModel, MediaStream};
 use tslan_cert_engine::media_audio::Problem;
 use tslan_cert_engine::media_raw::{FRAME_RATES, RawFormat};
 use tslan_cert_engine::media_video::{
@@ -34,6 +34,7 @@ use tslan_cert_engine::{Harness, HarnessError, MILLISECOND, Nanos, Outcome, SECO
 
 use crate::audio::{CAPTURE, Capture, Check, Finding, Side, capture_output, read_streams, sides};
 use crate::raw_video::{self, Lead, RawTaken, take_raw};
+use crate::video_extended::PROFILE;
 use crate::video_model::{frames_per_second, link_row, read_video};
 use crate::{Observes, Pics, Role, TestCase, Untested, UntestedRequirement};
 
@@ -81,6 +82,14 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
         requirement: "BV-26",
         how: Untested::Declared("the picture size a listener handles is not on the wire"),
+    },
+    UntestedRequirement {
+        requirement: "BV-38",
+        how: Untested::Declared(
+            "a listener's VIDEO_CLUSTER need not list the lower frame rates, and only the \
+             pictures it presents show that it takes them; BV-55.1 checks that it lists the \
+             rate the link asks for",
+        ),
     },
     UntestedRequirement {
         requirement: "BV-57",
@@ -190,7 +199,8 @@ pub static TESTS: [TestCase; 20] = [
         purpose: "Joins the stream of each of the DUT's H.264 stream outputs as its listener, through \
             MSRP, takes 1 s of it, and checks that each sequence parameter set says \
             Constrained Baseline in 4:2:0 with 8 bits, at level 5.1 or lower and no higher than \
-            its picture size and frame rate need.",
+            its picture size and frame rate need. In a DUT that claims Extended Video, EV-27.1 \
+            judges a stream in the Main or High profile instead.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: h264_talkers,
@@ -271,7 +281,9 @@ pub static TESTS: [TestCase; 20] = [
         purpose: "Joins the stream of each of the DUT's video stream outputs as its listener, through \
             MSRP, takes 1 s of it, and checks that its Talker Advertise reserves AVTPDUs of at \
             most 1500 octets, and in a Class B interval at most 1 of them at 100 Mb/s, 4 at \
-            1 Gb/s and 8 from 2.5 Gb/s, or 1 at 720p or smaller at up to 30 frames a second.",
+            1 Gb/s and 8 from 2.5 Gb/s, or 1 at 720p or smaller at up to 30 frames a second. In a \
+            DUT that claims Extended Video, EV-29.1 judges H.264 in the Main or High profile \
+            instead.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
@@ -285,7 +297,8 @@ pub static TESTS: [TestCase; 20] = [
         purpose: "Joins the stream of each of the DUT's MJPEG and H.264 stream outputs as its \
             listener, through MSRP, takes 1 s of it, and checks that no 8 Class B intervals carry more \
             AVTPDUs than its Talker Advertise reserves, give or take two, and that no frame \
-            holds more than its reservation carries in a frame period.",
+            holds more than its reservation carries in a frame period. In a DUT that claims \
+            Extended Video, EV-29.1 judges H.264 in the Main or High profile instead.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
@@ -337,7 +350,9 @@ pub static TESTS: [TestCase; 20] = [
         title: "Both MJPEG types at each size",
         purpose: "Checks that the DUT's video stream inputs list MJPEG of both type 0 and \
             type 1 at each picture size they list, and each format its PICS says it accepts, \
-            raw video at each of raw_sizes among them.",
+            raw video at each of raw_sizes among them. Several inputs may share the formats out, \
+            as each holds 46 at most (IEEE 1722.1-2021, 7.2.6), so also checks that none lists \
+            more.",
         observes: Observes::WireAndManagement,
         duration_seconds: 2,
         applies: video_listeners,
@@ -379,7 +394,8 @@ pub static TESTS: [TestCase; 20] = [
             through MSRP, takes 1 s of it, and checks that a stream at 720p, by its MJPEG \
             headers or its H.264 sequence parameter set, reserves under 1500 octets a Class B \
             interval. The profile only recommends the smaller reservation, so the full 1500 \
-            octets gives WARN.",
+            octets gives WARN. In a DUT that claims Extended Video, it passes over H.264 in the \
+            Main or High profile.",
         observes: Observes::WireAndManagement,
         duration_seconds: 4,
         applies: video_talkers,
@@ -646,7 +662,8 @@ pub fn check_offered_listed(model: &MediaModel, pics: &Pics) -> Finding {
 }
 
 /// BV-27: a listener lists both MJPEG types at each picture size it
-/// lists, and each format its PICS says it accepts.
+/// lists, and each format its PICS says it accepts, in inputs that each
+/// hold no more formats than a descriptor can.
 pub fn check_accepted_listed(model: &MediaModel, pics: &Pics) -> Finding {
     judge_video(
         model,
@@ -676,6 +693,17 @@ pub fn check_accepted_listed(model: &MediaModel, pics: &Pics) -> Finding {
                 }
             }
             failures.extend(lacks_pics_formats(side, pics, &[&[0], &[1]]));
+            let overfull = side
+                .streams
+                .iter()
+                .filter(|stream| stream.formats.len() > MOST_STREAM_FORMATS);
+            failures.extend(overfull.map(|stream| {
+                format!(
+                    "its {} lists {} formats, over the {MOST_STREAM_FORMATS} a descriptor holds",
+                    stream.label(),
+                    stream.formats.len()
+                )
+            }));
             failures
         },
     )
@@ -761,13 +789,39 @@ pub fn check_tables(report: &VideoReport) -> Finding {
 
 /// The nominal frame rate of frames `period` apart, or the rate itself,
 /// rounded up, where it is near none that IEEE 1722 names.
-fn nominal_rate(period: Nanos) -> u32 {
+pub(crate) fn nominal_rate(period: Nanos) -> u32 {
     let measured = SECOND as f64 / period.max(1) as f64;
     FRAME_RATES
         .iter()
         .map(|(_, rate)| *rate)
         .find(|rate| (measured - f64::from(*rate)).abs() <= f64::from(*rate) / 50.0)
         .unwrap_or_else(|| measured.ceil() as u32)
+}
+
+/// For a DUT that claims Extended Video, the finding of a check whose limit
+/// Extended Video §1.2 replaces in the Main and High profiles, on a stream
+/// in one of them: NOT APPLICABLE, which [`combine`] passes over, or
+/// INCONCLUSIVE where the PICS has no such stream, as EV-27 and EV-29 then
+/// judge none.
+pub(crate) fn replaced_by_extended(report: &VideoReport, pics: &Pics) -> Option<Finding> {
+    if !pics.claims(PROFILE) || !report.is_main_or_high() {
+        return None;
+    }
+    let notes = vec![received_note(report)];
+    Some(if pics.video_extended.h264_main_high {
+        Finding::new(
+            Verdict::NotApplicable,
+            "sends H.264 in the Main or High profile, whose limits are those of Extended Video",
+            notes,
+        )
+    } else {
+        Finding::new(
+            Verdict::Inconclusive,
+            "sends H.264 in the Main or High profile, which the PICS says it does not \
+             (video_extended.h264_main_high)",
+            notes,
+        )
+    })
 }
 
 /// BV-07: Constrained Baseline in 4:2:0 with 8 bits, at no higher a level
@@ -1128,7 +1182,7 @@ pub fn check_wire_format(report: &VideoReport, listed: &[StreamFormat]) -> Findi
 
 /// The largest picture a compressed stream carries: what its MJPEG
 /// headers or its H.264 sequence parameter sets give.
-fn picture_size(report: &VideoReport) -> Option<(u16, u16)> {
+pub(crate) fn picture_size(report: &VideoReport) -> Option<(u16, u16)> {
     let in_h264 = report.sps.iter().filter_map(|sps| {
         let (width, height) = sps.size();
         Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
@@ -1312,15 +1366,15 @@ impl Outputs {
 /// the capture, with the output and its Talker Advertise, the frame rate
 /// its VIDEO_CLUSTER gives, and whether the arrival times are precise
 /// enough to judge bursts.
-struct Taken<'a> {
-    report: &'a VideoReport,
-    capture: &'a Capture,
-    cluster_rate: Option<u32>,
-    precise: bool,
+pub(crate) struct Taken<'a> {
+    pub(crate) report: &'a VideoReport,
+    pub(crate) capture: &'a Capture,
+    pub(crate) cluster_rate: Option<u32>,
+    pub(crate) precise: bool,
 }
 
 /// How a wire test checks the raw stream outputs, if it does.
-type RawWireCheck<'a> = Option<&'a dyn Fn(&RawTaken) -> Finding>;
+pub(crate) type RawWireCheck<'a> = Option<&'a dyn Fn(&RawTaken) -> Finding>;
 
 /// One finding from the findings on several stream outputs, each named by
 /// its output: FAIL if any failed, else INCONCLUSIVE if any was, else
@@ -1365,7 +1419,7 @@ pub(crate) fn combine(findings: Vec<(String, Finding)>) -> Finding {
 /// Takes `duration` of the stream of each of the DUT's stream outputs
 /// that `outputs` names, one after another, and checks each with `check`;
 /// with `raw_check`, those in raw video too.
-fn run_wire(
+pub(crate) fn run_wire(
     harness: &mut dyn Harness,
     outputs: Outputs,
     duration: Nanos,
@@ -1434,9 +1488,10 @@ fn run_tables(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, Harnes
     })
 }
 
-fn run_sps(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn run_sps(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_wire(harness, Outputs::H264, CAPTURE, None, &|taken| {
-        check_sps(taken.report, taken.cluster_rate)
+        replaced_by_extended(taken.report, pics)
+            .unwrap_or_else(|| check_sps(taken.report, taken.cluster_rate))
     })
 }
 
@@ -1480,17 +1535,20 @@ fn run_reservation(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Ha
         Err(outcome) => return Ok(outcome),
     };
     run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
-        check_reservation(taken.report, &taken.capture.declaration, row)
+        replaced_by_extended(taken.report, pics)
+            .unwrap_or_else(|| check_reservation(taken.report, &taken.capture.declaration, row))
     })
 }
 
-fn run_pacing(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn run_pacing(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
-        check_pacing(
-            taken.report,
-            Reservation::of(&taken.capture.declaration),
-            taken.precise,
-        )
+        replaced_by_extended(taken.report, pics).unwrap_or_else(|| {
+            check_pacing(
+                taken.report,
+                Reservation::of(&taken.capture.declaration),
+                taken.precise,
+            )
+        })
     })
 }
 
@@ -1500,9 +1558,10 @@ fn run_square_pixels(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome,
     })
 }
 
-fn run_720p_reservation(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome, HarnessError> {
+fn run_720p_reservation(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
     run_wire(harness, Outputs::Video, CAPTURE, None, &|taken| {
-        check_720p_reservation(taken.report, &taken.capture.declaration)
+        replaced_by_extended(taken.report, pics)
+            .unwrap_or_else(|| check_720p_reservation(taken.report, &taken.capture.declaration))
     })
 }
 
@@ -1714,6 +1773,15 @@ mod tests {
         for (requirement, model, pics) in cases {
             assert_eq!(failing(&model, &pics), vec![requirement], "{requirement}");
         }
+        let with_raw = |count: u16| {
+            let raw = (1..=count).filter_map(|width| RawFormat::basic((2 * width, 2), 30));
+            let formats = good().into_iter();
+            let formats = formats.chain(raw.map(|format| format.stream_format()));
+            failing(&model(good(), formats.collect()), &pics())
+        };
+        let room = (MOST_STREAM_FORMATS - good().len()) as u16;
+        assert!(with_raw(room).is_empty());
+        assert_eq!(with_raw(room + 1), ["BV-27"]);
         let mjpeg_only = model(good()[..4].to_vec(), good());
         assert_eq!(
             check_h264_offered(&mjpeg_only, &without_h264).verdict,
@@ -1979,6 +2047,31 @@ mod tests {
         assert_eq!(check_sps(&sent(52), None).verdict, Verdict::Fail);
         assert_eq!(nominal_rate(33_366_667), 30);
         assert_eq!(nominal_rate(16_666_667), 60);
+    }
+
+    #[test]
+    fn main_and_high_are_passed_over_for_extended_video_alone() {
+        let high = SpsShape {
+            profile_idc: 100,
+            constraints: 0,
+            ..SpsShape::new()
+        };
+        let high = report_of(&video_stream(&h264(high, H264Packing::SingleAndFuA, 30)));
+        let baseline = report_of(&video_stream(&VideoPlan::h264(STREAM)));
+        let basic = pics();
+        let mut extended = pics();
+        extended.profiles.push(ProfileClaim {
+            key: PROFILE.to_owned(),
+            version: "1.0-draft".to_owned(),
+        });
+        let verdict = |report: &VideoReport, pics: &Pics| {
+            replaced_by_extended(report, pics).map(|finding| finding.verdict)
+        };
+        assert_eq!(verdict(&high, &basic), None);
+        assert_eq!(verdict(&high, &extended), Some(Verdict::Inconclusive));
+        extended.video_extended.h264_main_high = true;
+        assert_eq!(verdict(&high, &extended), Some(Verdict::NotApplicable));
+        assert_eq!(verdict(&baseline, &extended), None);
     }
 
     #[test]

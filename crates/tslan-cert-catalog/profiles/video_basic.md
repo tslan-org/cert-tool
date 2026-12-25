@@ -46,7 +46,7 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | BV-37 | States the format, picture size and frame rate in use in its descriptors, whatever means selected them, with the MJPEG and raw video picture size the same in the stream format and the cluster | M | §5 |
 | BV-40 | For MJPEG and H.264, transfers every AVTPDU of a frame to the MAC layer no later than the frame's presentation time minus the stream's maximum transit time, and sends no AVTPDU of a frame that it cannot send complete by then | M | §4 |
 | BV-44 | Offers raw video in RVF with the active picture only, in at least 4:2:2 at 8 bits per sample in BT.709, with the samples in the order Cb, Y0, Cr, Y1 | M | §1.1 |
-| BV-45 | Offers raw video at 240p at 30 frames per second or below, including where it also offers a larger size | M | §2 |
+| BV-45 | Offers raw video at 240p at 24, 25 or 30 frames per second without the pull-down, including where it also offers a larger size | M | §2 |
 | BV-46 | On a port at 1 Gb/s, offers 1080p in a compressed format, and on a port at 2.5 Gb/s or faster offers it at up to 60 frames per second, or offers the largest named picture size and the highest frame rate its source provides | M | §2 |
 | BV-47 | Where it offers a larger picture size in a format, also offers each smaller named size down to 720p in MJPEG and H.264 and to 240p in raw video | M | §2 |
 | BV-48 | Sends no pixel depth, pixel format or colour space that IEEE 1722-2016 defines and neither this profile nor the Extended Video Profile specifies; any that either profile specifies is allowed | M | §1.1 |
@@ -68,10 +68,10 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | BV-24 | Accepts any MJPEG or H.264 stream within the reservation limit of §4 for the link rate of its port | M | §4 |
 | BV-25 | Presents each MJPEG or H.264 frame at its presentation time, and drops any frame that arrives incomplete | M | §4 |
 | BV-26 | Handles each frame at the picture size it was sent in | M | §2 |
-| BV-27 | Lists each format it accepts among the formats of its STREAM_INPUT descriptor, with both MJPEG types at each picture size it accepts, and each raw video picture size and frame rate it accepts | M | §5 |
-| BV-38 | Accepts every frame rate up to the one that §2 requires for the link rate of its port, and every frame rate below one it lists | M | §2, §5 |
+| BV-27 | Lists each format it accepts among the formats of a STREAM_INPUT descriptor, with both MJPEG types at each picture size it accepts, and each raw video picture size and frame rate it accepts | M | §5 |
+| BV-38 | In MJPEG and H.264, accepts every frame rate up to the one that §2 requires for the link rate of its port, and every frame rate below one it lists | M | §2, §5 |
 | BV-39 | Ignores a stream in a format, picture size or frame rate that it does not list, and continues to operate | M | §1 |
-| BV-54 | Accepts raw video in the format of §1.1 at every named picture size and frame rate up to those that §2 requires for the link rate of its port: 240p at 30 frames per second at 100 Mb/s, 720p at 30 at 1 Gb/s, and 1080p at 30 at 2.5 Gb/s or faster | M | §2 |
+| BV-54 | Accepts raw video in the format of §1.1 at 24, 25 and 30 frames per second without the pull-down, at every named picture size up to the one that §2 requires for the link rate of its port: 240p at 100 Mb/s, 720p at 1 Gb/s, and 1080p at 2.5 Gb/s or faster | M | §2 |
 | BV-55 | Accepts, in MJPEG and in every other compressed format it lists, every named picture size and frame rate that the format carries up to those that §2 requires for the link rate of its port: 720p at 30 frames per second at 100 Mb/s, 1080p at 60 at 1 Gb/s, and 2160p at 30 and 1080p at 60 at 2.5 Gb/s or faster | M | §2 |
 | BV-56 | If it accepts H.264, decodes the Constrained Baseline profile up to level 4.2 on a port at 1 Gb/s, and up to level 5.1 on a port at 2.5 Gb/s or faster | M | §1.3 |
 | BV-57 | Presents each line of raw video at its presentation time, or each whole picture at the presentation time of its last line, keeps its line and frame timing through a lost AVTPDU, takes the position of each AVTPDU from `line_number` and `i_seq_num`, and ignores padding | M | §4.1 |

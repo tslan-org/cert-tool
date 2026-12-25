@@ -492,6 +492,7 @@ fn coverage_check(report: &RunReport, pics: Result<&Pics, &str>, knowledge: &Kno
         }
         let mut tested = 0;
         let mut captured = 0;
+        let mut included = 0;
         let mut untested = 0;
         let mut without = Vec::new();
         for requirement in &profile.requirements {
@@ -544,6 +545,18 @@ fn coverage_check(report: &RunReport, pics: Result<&Pics, &str>, knowledge: &Kno
                         }
                     }
                 }
+                Covered::Profile(key) => {
+                    included += 1;
+                    let needed = knowledge
+                        .included_by(&requirement.id)
+                        .is_some_and(|entry| (entry.when)(pics).is_none());
+                    if needed && !pics.claims(key) {
+                        problems.push(format!(
+                            "{} is the whole of {key}, which the PICS does not claim",
+                            requirement.id
+                        ));
+                    }
+                }
                 Covered::Declared(_) | Covered::NotTestable(_) => untested += 1,
                 Covered::NotYet => without.push(requirement.id.as_str()),
             }
@@ -564,8 +577,13 @@ fn coverage_check(report: &RunReport, pics: Result<&Pics, &str>, knowledge: &Kno
         } else {
             String::new()
         };
+        let included = if included > 0 {
+            format!(", {included} by another profile")
+        } else {
+            String::new()
+        };
         counted.push(format!(
-            "{} {}: {} requirements, {tested} tested{captured}, {untested} declared or not testable",
+            "{} {}: {} requirements, {tested} tested{captured}{included}, {untested} declared or not testable",
             claim.key,
             claim.version,
             profile.requirements.len()
@@ -805,7 +823,7 @@ fn requirement_verdicts(
             for requirement in &profile.requirements {
                 verdicts.push(RequirementVerdict {
                     id: requirement.id.clone(),
-                    verdict: knowledge.requirement_verdict(&requirement.id, &report.results),
+                    verdict: knowledge.requirement_verdict(&requirement.id, &report.results, pics),
                 });
             }
         }

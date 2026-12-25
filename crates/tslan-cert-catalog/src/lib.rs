@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(count("audio_basic"), Some(19));
         assert_eq!(count("audio_extended"), Some(4));
         assert_eq!(count("video_basic"), Some(65));
-        assert_eq!(count("video_extended"), Some(22));
+        assert_eq!(count("video_extended"), Some(23));
         assert_eq!(count("avb_lite"), Some(18));
         assert_eq!(count("avb_wireless"), Some(56));
         assert_eq!(count("av_calling"), Some(57));

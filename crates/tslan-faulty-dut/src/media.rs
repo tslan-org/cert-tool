@@ -37,9 +37,12 @@ use tslan_cert_engine::{Nanos, SECOND, Verdict};
 
 use crate::claim;
 use crate::entity::EntityModel;
+use crate::extended_h264;
+use crate::extended_raw;
 use crate::media_audio_entity::{self, VideoChoice, model_fault};
 use crate::media_raw::{self, RawPayload, VideoFault};
 use crate::streams::{PayloadBuilder, StreamPayload, TalkerFrame};
+use crate::video_extended::high_output;
 use crate::{Fault, FaultKind, FaultyDut};
 
 /// A media requirement broken on purpose.
@@ -872,6 +875,9 @@ fn video_output_formats(
     dut_fault: Option<Fault>,
 ) -> Vec<StreamFormat> {
     if let Some(raw) = RawFormat::of(current) {
+        if pics.claims("video_extended") {
+            return extended_raw::output_formats(pics, dut_fault);
+        }
         return media_raw::raw_output_formats(pics, raw, media_raw::fault(dut_fault));
     }
     let fault = fault(dut_fault);
@@ -895,8 +901,8 @@ fn video_output_formats(
     formats
 }
 
-/// The video formats a stream input lists.
-fn video_input_formats(pics: &Pics, dut_fault: Option<Fault>) -> Vec<StreamFormat> {
+/// The video formats stream input `index` lists.
+fn video_input_formats(pics: &Pics, index: u16, dut_fault: Option<Fault>) -> Vec<StreamFormat> {
     let fault = fault(dut_fault);
     let mut formats = Vec::new();
     for size in picture_sizes(pics) {
@@ -910,20 +916,24 @@ fn video_input_formats(pics: &Pics, dut_fault: Option<Fault>) -> Vec<StreamForma
     if pics.video.h264 {
         formats.push(h264_stream_format());
     }
-    formats.extend(media_raw::raw_input_formats(
-        pics,
-        media_raw::fault(dut_fault),
-    ));
+    if pics.claims("video_extended") {
+        let others = formats.len();
+        formats.extend(extended_raw::input_share(pics, index, others, dut_fault));
+    } else {
+        let fault = media_raw::fault(dut_fault);
+        formats.extend(media_raw::raw_input_formats(pics, fault));
+    }
     formats
 }
 
 impl FaultyDut {
-    /// The formats a media DUT's stream input or output lists, the current
+    /// The formats a media DUT's stream input or output `index` lists, the current
     /// one first if the others leave it out, but for the unlisted-size
     /// fault.
     pub(crate) fn media_formats(
         &self,
         descriptor_type: DescriptorType,
+        index: u16,
         current: StreamFormat,
     ) -> Vec<StreamFormat> {
         let mut formats = if !current.is_video() {
@@ -931,7 +941,7 @@ impl FaultyDut {
         } else if descriptor_type == DescriptorType::STREAM_OUTPUT {
             video_output_formats(&self.pics, current, self.fault)
         } else {
-            video_input_formats(&self.pics, self.fault)
+            video_input_formats(&self.pics, index, self.fault)
         };
         let unlisted = fault(self.fault) == Some(MediaFault::UnlistedSize) && current.is_video();
         if !formats.contains(&current) && !unlisted {
@@ -974,7 +984,7 @@ impl FaultyDut {
         };
         let video_class_a =
             current.is_video() && fault(self.fault) == Some(MediaFault::VideoClassA);
-        let formats = self.media_formats(descriptor_type, current);
+        let formats = self.media_formats(descriptor_type, index, current);
         let flags = if !current.is_video() {
             media_audio_entity::audio_flags(&formats, model_fault(self.fault))
         } else if class == SrClass::A && RawFormat::of(current).is_some() {
@@ -1006,13 +1016,16 @@ pub(crate) const PAYLOADS: &[PayloadBuilder] = &[payload];
 fn payload(
     pics: &Pics,
     output: &StreamPortPics,
-    _index: u16,
+    index: u16,
     dut_fault: Option<Fault>,
 ) -> Option<Box<dyn StreamPayload>> {
     if !media_profiles(pics) {
         return None;
     }
     let format = output.stream_format(&pics.audio)?;
+    if high_output(pics) == Some(index) {
+        return Some(Box::new(extended_h264::high_payload(format, dut_fault)));
+    }
     if format.is_video() {
         return video_payload(pics, format, VideoChoice::default(), dut_fault);
     }
@@ -1030,7 +1043,7 @@ pub(crate) fn video_payload(
 ) -> Option<Box<dyn StreamPayload>> {
     let video_fault = media_raw::fault(dut_fault);
     if RawFormat::of(format).is_some() {
-        return RawPayload::new(format, video_fault)
+        return RawPayload::new(format, dut_fault)
             .map(|payload| Box::new(payload) as Box<dyn StreamPayload>);
     }
     let choice = VideoChoice {
@@ -1147,9 +1160,30 @@ pub struct VideoPayload {
     late: bool,
     /// Set `tv` in every AVTPDU.
     tv_everywhere: bool,
+    /// Its reservation goes down to one frame an interval when a listener
+    /// has no bandwidth for more.
+    falls_back: bool,
 }
 
 impl VideoPayload {
+    /// The payload of an output in `format` that sends as `plan` says, in
+    /// AVTPDUs of up to 1500 octets, and keeps to `max_interval_frames`.
+    pub(crate) fn planned(format: StreamFormat, plan: VideoPlan, max_interval_frames: u16) -> Self {
+        Self {
+            format,
+            plan,
+            max_frame_size: u16::try_from(MOST_AVTPDU).unwrap_or(u16::MAX),
+            max_interval_frames,
+            queue: VecDeque::new(),
+            frames: 0,
+            frame_start: 0,
+            starts_frame: false,
+            late: false,
+            tv_everywhere: false,
+            falls_back: false,
+        }
+    }
+
     /// The payload of an output in `format`, with the DUT's fault, or None
     /// if `format` is neither MJPEG nor H.264.
     pub fn new(format: StreamFormat, fault: Option<MediaFault>) -> Option<Self> {
@@ -1228,17 +1262,11 @@ impl VideoPayload {
             max_frame_size = 1600;
         }
         Some(Self {
-            format,
-            plan,
             max_frame_size,
-            max_interval_frames: 1,
-            queue: VecDeque::new(),
-            frames: 0,
-            frame_start: 0,
-            starts_frame: false,
-            late: false,
             tv_everywhere: fault == Some(MediaFault::TvEverywhere)
                 && mjpeg_format(format).is_some(),
+            falls_back: true,
+            ..Self::planned(format, plan, 1)
         })
     }
 
@@ -1341,7 +1369,7 @@ impl StreamPayload for VideoPayload {
     }
 
     fn fall_back(&mut self) -> bool {
-        let falls = self.max_interval_frames > 1;
+        let falls = self.falls_back && self.max_interval_frames > 1;
         if falls {
             self.max_interval_frames = 1;
             self.max_frame_size = self.max_frame_size.min(MOST_AVTPDU as u16);

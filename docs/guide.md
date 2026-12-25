@@ -6,7 +6,7 @@ tslan-cert is early work. Each section says what works today and marks what is s
 
 | | Today | Planned |
 |---|---|---|
-| Tests | Every requirement of the ten profiles has a test, a capture check or a stated reason it cannot be seen from the network | Checking the tests against real devices, profile by profile ([Milestones](plan.md#milestones)) |
+| Tests | Every requirement of the eleven profiles has a test, a capture check or a stated reason it cannot be seen from the network | Checking the tests against real devices, profile by profile ([Milestones](plan.md#milestones)) |
 | Where tests run | Against a built-in simulated device, or on one network port cabled to your device; bridges on several ports through an example program; AVB Wireless air checks from a capture | Several ports in `tslan-cert run` itself |
 | Results | Lines on the terminal, and a bundle: `report.html`, `results.json`, `junit.xml`, the PICS, a capture of each test, for AVB Wireless the capture checks and the capture they read, and a manifest, which `tslan-cert verify` checks | |
 | Certification | Not open yet | Submitted, checked and listed on GitHub |
@@ -184,7 +184,7 @@ To see how each requirement of a profile is covered, by a test or by a stated re
 tslan-cert coverage --profile avb_core
 ```
 
-The tool carries all ten profiles: AVB Core, Basic Audio, Extended Audio, Basic Video, AVB Lite, AVB Wireless, Voice Assistant, AV Calling, Robotics and Robotics TSCF Streams. `tslan-cert coverage` with no profile lists them all.
+The tool carries all eleven profiles: AVB Core, Basic Audio, Extended Audio, Basic Video, Extended Video, AVB Lite, AVB Wireless, Voice Assistant, AV Calling, Robotics and Robotics TSCF Streams. `tslan-cert coverage` with no profile lists them all.
 
 ## 4. Connect the device
 
@@ -454,9 +454,23 @@ audio_streams = [0]               # the indexes of the audio streams that accomp
 
 The indexes count the streams of `[[streams.outputs]]` or `[[streams.inputs]]` from 0, and a PICS that names one it does not list is refused. An audio stream that no entry names is one that accompanies no video. BV-58.1 and BV-66.1 run only with `paired_audio`, and BV-63.1 only with `association_id`.
 
-The picture sizes are `240p`, `720p`, `1080p` and `2160p`.
+The picture sizes are `240p`, `720p`, `1080p` and `2160p`, and `4320p` for a device of the Extended Video Profile.
 
-The profile asks more of a device on a faster link, so tests such as BV-13.1, BV-46.1, BV-54.1 and BV-55.1 depend on the link rate. If `link_rate_mbps` differs from the rate of the tester's port, or the port gives none and the PICS has none, they end INCONCLUSIVE. To certify a device at more than one rate, run the video tests once on a link at each rate.
+The profile asks more of a device on a faster link, so tests such as BV-13.1, BV-46.1, BV-54.1, BV-55.1 and EV-29.1 depend on the link rate. If `link_rate_mbps` differs from the rate of the tester's port, or the port gives none and the PICS has none, they end INCONCLUSIVE. To certify a device at more than one rate, run the video tests once on a link at each rate.
+
+#### Extended Video
+
+```toml
+[video_extended]
+hdr = ["hlg", "pq"]               # the transfer functions beside standard dynamic range that it sends or accepts in raw video
+h264_main_high = true             # it offers or accepts H.264 in the Main or High profile
+```
+
+Leave `hdr` out for a device with neither. EV-23.1, EV-25.1 and EV-25.2 run only with it, and EV-18.1 sends 1 and 2 in `evt` to a device without it. `link_rate_mbps` in the `[video]` table decides which raw formats a listener has to accept, and `source_max_size` and `source_max_frame_rate` what EV-26.1 expects a talker to offer.
+
+EV-27.1, EV-29.1, EV-31.1, EV-37.1 and EV-38.1 run only with `h264_main_high`. The sizes and the frame rate of these streams go in the `[video]` table with the others. A talker that sends Main or High while its PICS leaves `h264_main_high` out gives INCONCLUSIVE in BV-07.1, BV-13.1, BV-14.1 and BV-30.1.
+
+A device that claims Extended Video claims Basic Video too, since EV-01 is all of it, and Extended Audio when `paired_audio` in the `[video]` table pairs sound with its pictures (EV-02). `run` warns when a claim is missing, and `verify` refuses the bundle.
 
 #### Voice (Voice Assistant)
 
@@ -613,7 +627,11 @@ CORE-45.1 to CORE-55.1 test the device as an ATDECC entity: its descriptors, the
 
 The entity model tests read the device's AUDIO_UNITs, VIDEO_UNITs, stream ports, clusters and maps. BA-13.1 and BA-15.1 to BA-19.1, and BV-36.1 and BV-37.1, change stream formats, sampling rates, picture sizes and dynamic mappings, and put each back; if the device does not take one back, the evidence says so. Have no other controller change the device's formats or mappings meanwhile, and let no one else stream to or from it: a stream in use refuses a new format, so these tests would fail. BA-13.1 and BA-16.1 bind the device's first stream input to a silent stream of tslan-cert's. BA-16.1 can ask for a format that lacks a mapped channel only where a stream with dynamic mappings lists 8 and 2 channels, and says so where none does. BV-36.1 is NOT APPLICABLE to a talker that offers one format, one picture size and one frame rate. BV-66.1 joins each video stream together with its audio, so the link needs room for all of them at once. These tests take about 2 minutes, and BA-19.1 up to 1 minute more, or 2 where you restart the device. BA-10, BV-42 and BV-63 are recommendations, so their tests WARN rather than FAIL.
 
-**Raw video.** The talker tests take a few frames of each stream output that sends raw video. If none does, they set the first output that lists raw video to its smallest format with SET_STREAM_FORMAT, and set it back afterwards. BV-54.2 sets a stream input to each raw format it sends, up to 720p at 30 frames per second on a 1 Gb/s link and 1080p on a 2.5 Gb/s one, and sets the input back at the end. BV-40.1, BV-52.1 and the tests that send video to a listener make the tester the grandmaster for about 10 s. A device that keeps another grandmaster gives INCONCLUSIVE. BV-39.1 and BV-54.2 read the listener's FRAMES_RX counter, and end INCONCLUSIVE without it. BV-60.1 makes the talker fall back to a smaller reservation, so restart its stream if you want the larger one again.
+**Raw video.** The talker tests take a few frames of each stream output that sends raw video. If none does, they set the first output that lists raw video to its smallest format with SET_STREAM_FORMAT, and set it back afterwards. A listener with more formats than one stream input holds, 46, may divide them among several; BV-27.1 fails an input that lists more, and the other tests look for a format among all of them. BV-54.2 sets a stream input to each raw format it sends, up to 720p at 30 frames per second on a 1 Gb/s link and 1080p on a 2.5 Gb/s one, and sets the input back at the end. BV-40.1, BV-52.1 and the tests that send video to a listener make the tester the grandmaster for about 10 s. A device that keeps another grandmaster gives INCONCLUSIVE. BV-39.1 and BV-54.2 read the listener's FRAMES_RX counter, and end INCONCLUSIVE without it. BV-60.1 makes the talker fall back to a smaller reservation, so restart its stream if you want the larger one again.
+
+**Raw video (Extended Video).** Connect the device at the fastest rate its port has, since the profile's formats follow the link rate: EV-08.1 does not apply below 1 Gb/s, nor EV-17.1, EV-17.2 and EV-26.1 below 2.5 Gb/s, and EV-05.1 and EV-05.2 end INCONCLUSIVE below 1 Gb/s. The tests set each raw output to the lightest format of each sampling it lists, take 4 frames, and set the first format back at the end, so nothing else may stream from or to the device meanwhile. EV-04.1 judges the order and the packing of samples by their statistics: give the device a moving picture with detail and color, as a flat one ends INCONCLUSIVE. It cannot see Cb exchanged with Cr, or R, G and B with each other. EV-05.1 asks for raw formats that take over 75 % of the link, which the device has to refuse or leave unsent, and EV-05.2 advertises one without sending it. EV-07.1 needs a tester port in Class A alone, so connect the device directly. EV-17.2 and EV-18.1 send 3 frames at a time and need the device's FRAMES_RX counter. EV-23.1 and EV-25.1 change the transfer function with SET_CONTROL and set it back; a talker whose CONTROLs are all read-only gets INCONCLUSIVE in EV-25.1. EV-26.1 checks a recommendation, so a talker that offers less than its source gives gets WARN. For a device that claims Extended Video, BV-43.1 and BV-50.1 leave the color space of a raw cluster and the header fields of its samples to EV-32.1 and EV-12.1.
+
+**H.264 in the Main and High profiles (Extended Video).** EV-27.1, EV-29.1, EV-31.1, EV-37.1 and EV-38.1 join each stream output whose current format is H.264, take 1 s of it, or 2.2 s in EV-29.1, and read the profile and level from its sequence parameter set. Set each output you want tested to H.264 before the run. EV-27.1 checks that the level takes the picture size and the frame rate. EV-29.1 checks the pace, the size of each picture and the bit rate, with every NAL unit counted, that the reservation carries the bit rate the stream states, and that it stays within the limit of the link: 1 AVTPDU in a Class B interval at 100 Mb/s, 4 at 1 Gb/s and 8 from 2.5 Gb/s, or 1 on any link at 720p or smaller at up to 30 frames per second; on software time stamps a burst ends INCONCLUSIVE. EV-38.1 compares `MaxIntervalFrames` with the bit rate that the sequence parameter set states in its HRD parameters. A stream that states none ends INCONCLUSIVE there, unless it reserves more than its level allows. EV-31.1 compares the device's H.264 CONTROL with what the talker sends, and checks that a listener's is read-only, with one option for each profile and the greatest value as its current one. EV-36.1, EV-37.1 and EV-38.1 check recommendations, so a talker that offers neither profile, sends B pictures or reserves more than it needs gets WARN. For a device that claims Extended Video, BV-07.1, BV-13.1, BV-14.1 and BV-30.1 pass over the Main and High streams, whose limits are those of EV-27 and EV-29. Whether a listener decodes and shows these streams (EV-30) is not tested.
 
 **Pictures you confirm.** BV-21.1 and BV-56.1 send H.264 clips of a moving test pattern to the listener, and ask you on the terminal whether its display shows them. Answer `y` or `n` within 60 s. As with BA-07.2, no answer or no terminal gives INCONCLUSIVE. BV-21.1 asks about three clips: 720p at 30 frames per second, and 1080p at 30 and at 15. BV-56.1 asks about one, 1080p at 60 on a 1 Gb/s link or 2160p at 30 from 2.5 Gb/s.
 

@@ -322,6 +322,27 @@ fn a_missing_requirement_fails_coverage() {
 }
 
 #[test]
+fn a_claim_that_needs_another_profile_fails_coverage_without_it() {
+    let knowledge = covered_knowledge();
+    let directory = write_bundle("extended-without-basic", true, &knowledge);
+    rewrite(&directory, "pics.toml", |text| {
+        let mut pics = Pics::from_toml(&text).unwrap();
+        pics.profiles.push(tslan_cert_engine::pics::ProfileClaim {
+            key: "video_extended".to_owned(),
+            version: "1.0-draft".to_owned(),
+        });
+        pics.to_toml().unwrap()
+    });
+    let verification = check(&directory, &knowledge, false);
+    let detail = detail(&verification, "coverage");
+    assert!(
+        detail.contains("EV-01 is the whole of video_basic, which the PICS does not claim"),
+        "{detail}"
+    );
+    assert!(!detail.contains("EV-02 is the whole"), "{detail}");
+}
+
+#[test]
 fn a_requirement_with_no_test_fails_coverage() {
     // The whole of AVB Core, with the requirements that have no test yet.
     let knowledge = Knowledge::builtin().unwrap();
