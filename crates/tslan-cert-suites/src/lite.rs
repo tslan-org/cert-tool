@@ -1674,41 +1674,6 @@ pub fn several_responders(
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timing_takes_good_sends() {
-        let times = [
-            0,
-            200 * MILLISECOND,
-            12 * SECOND,
-            12 * SECOND + 200 * MILLISECOND,
-            24 * SECOND,
-            24 * SECOND + 200 * MILLISECOND,
-        ];
-        assert!(check_timing(&times, 30 * SECOND, "it").is_ok());
-    }
-
-    #[test]
-    fn timing_finds_a_single_send_and_a_late_refresh() {
-        let once = [0, 12 * SECOND, 12 * SECOND + 200 * MILLISECOND];
-        assert!(check_timing(&once, 20 * SECOND, "it").is_err());
-        let late = [0, 200 * MILLISECOND];
-        assert!(check_timing(&late, 20 * SECOND, "it").is_err());
-        let early = [
-            0,
-            200 * MILLISECOND,
-            SECOND,
-            SECOND + 200 * MILLISECOND,
-            5 * SECOND,
-            5 * SECOND + 200 * MILLISECOND,
-        ];
-        assert!(check_timing(&early, 6 * SECOND, "it").is_err());
-    }
-}
-
 /// Makes the DUT fall back to AVB Lite: the link goes down and up, and
 /// the beacon comes with the DUT's first frame on the new link, or a
 /// second after the link came up. When the beacon went.
@@ -2551,4 +2516,39 @@ fn status_and_config(harness: &mut dyn Harness, _pics: &Pics) -> Result<Outcome,
          bit, and takes escalation on and off with SET_LITE_CONFIG",
         evidence,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_takes_good_sends() {
+        let times = [
+            0,
+            200 * MILLISECOND,
+            12 * SECOND,
+            12 * SECOND + 200 * MILLISECOND,
+            24 * SECOND,
+            24 * SECOND + 200 * MILLISECOND,
+        ];
+        assert!(check_timing(&times, 30 * SECOND, "it").is_ok());
+    }
+
+    #[test]
+    fn timing_finds_a_single_send_and_a_late_refresh() {
+        let once = [0, 12 * SECOND, 12 * SECOND + 200 * MILLISECOND];
+        assert!(check_timing(&once, 20 * SECOND, "it").is_err());
+        let late = [0, 200 * MILLISECOND];
+        assert!(check_timing(&late, 20 * SECOND, "it").is_err());
+        let early = [
+            0,
+            200 * MILLISECOND,
+            SECOND,
+            SECOND + 200 * MILLISECOND,
+            5 * SECOND,
+            5 * SECOND + 200 * MILLISECOND,
+        ];
+        assert!(check_timing(&early, 6 * SECOND, "it").is_err());
+    }
 }
