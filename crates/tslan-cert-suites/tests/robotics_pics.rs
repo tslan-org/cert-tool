@@ -20,6 +20,7 @@ const FILES: [(&str, &str, &[&str]); 5] = [
             "ROBO-18.1",
             "ROBO-24.1",
             "ROBO-25.1",
+            "ROBO-29.1",
             "CORE-42.1",
         ],
     ),

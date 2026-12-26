@@ -30,6 +30,7 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | ROBO-21 | When it is a controller, implements the Domain 1 Working Clock as the AVB Core Profile specifies (§2.2, §2.4), with support for `initialLogPdelayReqInterval = -5` and `initialLogSyncInterval` of `-7` and `-6` | M | §2.1, §2.2 |
 | ROBO-22 | Sends `SafetyHeartbeat` as an `ACF_GPC` message with `gpc_msg_id = 8C:1F:64:36:C0:08`, in TSCF with `tv = 1` and `avtp_timestamp = (tx_time_ns + max_transit_time_ns) mod 2^32` when the stream is described through ATDECC | M | §4.1, §4.2 |
 | ROBO-23 | Encodes multi-octet integer fields big-endian and `float32` fields as IEEE 754 binary32, big-endian, sets the reserved bits of `system_flags` and `command_flags` to 0, and ignores the reserved bits of `fault_flags` and `status_flags` | M | §4.3 |
+| ROBO-30 | Does not use the measured fields of a `JointState` slot that has `JOINT_UNREACHABLE` set | M | §4.3.3 |
 | | **Actuator and Zonal Endpoint** | | |
 | ROBO-13 | Synchronizes to the Domain 1 Working Clock as the AVB Core Profile specifies (§2.2, §2.4), with support for `initialLogPdelayReqInterval = -5` and `initialLogSyncInterval` of `-7` and `-6`, a steady-state Pdelay interval of at most 1 s, outlier filtering, and `max_clock_holdover_ns` enforcement | M | §2.1 to §2.3 |
 | ROBO-14 | Decodes `JointCommandArray` at its configured `slot_index`, checking the CRC-32C (covering `data_id`, `gpc_msg_id`, and `t_exec`), the `t_exec` window, a monotonic `cycle_counter` with the §5.2 restart rules, and finite floats | M | §4.3.2, §5.1, §5.2 |
@@ -42,6 +43,7 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | ROBO-26 | Latches each accepted command into its local control loop at the command's `t_exec` | M | §4.1, §5.4 |
 | ROBO-27 | Supports configuring the safety parameters of §5.3 per joint or per group, and uses the §5.3 default for each parameter that is not specified | M | §5.3 |
 | ROBO-28 | If it is dynamically attached or hot-swappable, acquires its stream multicast addresses with MAAP, and does not reuse a persisted MAAP address without first re-acquiring or defending it on link-up | M | §6.1 |
+| ROBO-29 | If it reports a joint that a separate device drives, sets `JOINT_UNREACHABLE` and reports SafeTorqueOff for that joint when it loses contact with the device, until it reaches the device again and the fault is cleared, and sets the flag in no other case | M | §4.3.3 |
 
 ---
 

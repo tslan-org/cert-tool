@@ -75,6 +75,9 @@ pub enum OperatorTask {
         height: u16,
         frames_per_second: u8,
     },
+    /// Disconnect the drive of a zonal endpoint's joint, or connect it
+    /// again, and say when it is done.
+    ConnectDrive { connected: bool },
 }
 
 /// The name of a Voice Assistant indicator state.
@@ -154,6 +157,15 @@ impl OperatorTask {
                  second)?",
                 crate::video_limits::level_name(level_idc)
             ),
+            Self::ConnectDrive { connected: false } => {
+                "disconnect from the DUT the drive of the joint under test, and leave the DUT on; \
+                 is the drive disconnected?"
+                    .to_owned()
+            }
+            Self::ConnectDrive { connected: true } => {
+                "connect the drive to the DUT again and wait until it is ready; is it ready?"
+                    .to_owned()
+            }
         }
     }
 
@@ -165,6 +177,7 @@ impl OperatorTask {
                 | Self::ConfirmLocalSound { .. }
                 | Self::ConfirmIndicator { .. }
                 | Self::ConfirmPicture { .. }
+                | Self::ConnectDrive { .. }
         )
     }
 }

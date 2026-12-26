@@ -692,3 +692,38 @@ fn with_no_operator_the_media_vlan_tests_are_inconclusive() {
         );
     }
 }
+
+/// A simulated zonal endpoint, whose joint a separate device drives.
+fn zonal_endpoint() -> Pics {
+    tslan_faulty_dut::sample_pics()
+        .into_iter()
+        .find(|pics| pics.robotics.separate_drive)
+        .expect("a simulated zonal endpoint")
+}
+
+#[test]
+fn the_operator_disconnects_the_drive_of_a_zonal_endpoint_only() {
+    let mut pics = zonal_endpoint();
+    let id = "ROBO-29.1";
+    assert_eq!(
+        tslan_cert_suites::operator_need(case(id), &pics, 0),
+        Some(OperatorNeed::ConnectDrive)
+    );
+    let (outcome, asked) = run(id, &pics, true);
+    assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.summary);
+    assert_eq!(asked, 2);
+    let (outcome, asked) = run(id, &pics, false);
+    assert_eq!(outcome.verdict, Verdict::Inconclusive);
+    assert_eq!(asked, 1);
+    assert!(
+        outcome.summary.contains("no operator"),
+        "{}",
+        outcome.summary
+    );
+
+    pics.robotics.separate_drive = false;
+    assert_eq!(tslan_cert_suites::operator_need(case(id), &pics, 0), None);
+    let (outcome, asked) = run(id, &pics, false);
+    assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.summary);
+    assert_eq!(asked, 0);
+}

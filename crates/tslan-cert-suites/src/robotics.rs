@@ -29,10 +29,11 @@ use tslan_cert_engine::robotics_peer::{
 };
 use tslan_cert_engine::tscf::{TscfFormat, eui48_text};
 use tslan_cert_engine::{
-    Evidence, Harness, HarnessError, MICROSECOND, MILLISECOND, MacAddress, Nanos, Outcome,
-    Received, SECOND, Verdict,
+    Evidence, Harness, HarnessError, MICROSECOND, MILLISECOND, MacAddress, Nanos, OperatorTask,
+    Outcome, Received, SECOND, Verdict,
 };
 
+use crate::audio::ANSWER_WAIT;
 use crate::entity_model::deregister;
 use crate::{Observes, Pics, TestCase, Untested, UntestedRequirement};
 
@@ -71,9 +72,16 @@ pub const UNTESTED: &[UntestedRequirement] = &[
              defaults",
         ),
     },
+    UntestedRequirement {
+        requirement: "ROBO-30",
+        how: Untested::NotTestable(
+            "which fields of a JointState slot a controller or supervisor uses does not show on \
+             the network: its commands follow its own control law, which the profile leaves open",
+        ),
+    },
 ];
 
-pub static TESTS: [TestCase; 17] = [
+pub static TESTS: [TestCase; 18] = [
     TestCase {
         id: "ROBO-09.1",
         requirement: "ROBO-09",
@@ -297,6 +305,22 @@ pub static TESTS: [TestCase; 17] = [
         applies: hot_swappable_tools,
         ports: 1,
         run: maap_after_link_up,
+    },
+    TestCase {
+        id: "ROBO-29.1",
+        requirement: "ROBO-29",
+        title: "JOINT_UNREACHABLE",
+        purpose: "Takes the actuator through Active, SafeTorqueOff and Damping, where \
+            JOINT_UNREACHABLE must stay clear. If a separate device drives the joint, then asks \
+            the operator to disconnect it with the joint Armed: the joint must set the flag \
+            and report SafeTorqueOff within 2 s, keep both on a CLEAR_FAULT_REQUEST while the \
+            drive is away, keep both once the drive is back, and clear the flag on a \
+            CLEAR_FAULT_REQUEST after that.",
+        observes: Observes::Wire,
+        duration_seconds: 5,
+        applies: actuators,
+        ports: 1,
+        run: unreachable_joint,
     },
     TestCase {
         id: "CORE-42.1",
@@ -2807,6 +2831,287 @@ fn state_encoding(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, Har
             frames.len()
         ),
         Vec::new(),
+    ))
+}
+
+/// Whether the operator has to disconnect the joint's drive for `test`.
+pub fn needs_operator(test: &str, pics: &Pics) -> bool {
+    test == "ROBO-29.1" && actuators(pics).is_none() && pics.robotics.separate_drive
+}
+
+/// How long the endpoint may take to notice that a drive is gone.
+const LOSS_NOTICED: Nanos = 2 * SECOND;
+
+/// How long a joint must keep `JOINT_UNREACHABLE` in each step.
+const FLAG_KEPT: Nanos = SECOND;
+
+/// How long a drive that is back may take to take a fault clear.
+const CLEAR_TAKEN: Nanos = 30 * SECOND;
+
+/// The failure of a report that sets `JOINT_UNREACHABLE` outside
+/// `SafeTorqueOff`, if it is one.
+fn unreachable_not_off(report: &StateReport, evidence: &[Evidence]) -> Option<Outcome> {
+    let code = report.unreachable_not_off?;
+    let state =
+        SafetyState::from_status(code).map_or(format!("safety_state {code}"), |s| s.to_string());
+    let mut evidence = evidence.to_vec();
+    evidence.push(note(
+        report.time,
+        format!("JOINT_UNREACHABLE set in {state}"),
+    ));
+    Some(Outcome::fail(
+        format!("sets JOINT_UNREACHABLE with the joint in {state}, not SafeTorqueOff"),
+        evidence,
+    ))
+}
+
+/// The failure among reports of a joint whose loss is not cleared yet, if
+/// any: one without the flag, or out of `SafeTorqueOff`.
+fn loss_not_kept(reports: &[StateReport], when: &str, evidence: &[Evidence]) -> Option<Outcome> {
+    if let Some(outcome) = reports
+        .iter()
+        .find_map(|report| unreachable_not_off(report, evidence))
+    {
+        return Some(outcome);
+    }
+    let dropped = reports.iter().find(|report| !report.is_unreachable())?;
+    let mut evidence = evidence.to_vec();
+    evidence.push(note(
+        dropped.time,
+        format!("JOINT_UNREACHABLE clear in {}", dropped.describe()),
+    ));
+    Some(Outcome::fail(
+        format!("cleared JOINT_UNREACHABLE {when}"),
+        evidence,
+    ))
+}
+
+/// Asks the operator to connect or disconnect the drive, running the
+/// session until the answer: the states reported meanwhile, or the
+/// inconclusive outcome of no such answer.
+fn ask_about_drive(
+    harness: &mut dyn Harness,
+    session: &mut RoboticsSession,
+    connected: bool,
+    evidence: &mut Vec<Evidence>,
+) -> Result<Result<Vec<StateReport>, Outcome>, HarnessError> {
+    let what = if connected {
+        "connect the drive again"
+    } else {
+        "disconnect the drive"
+    };
+    if !harness.ask_operator(OperatorTask::ConnectDrive { connected }) {
+        return Ok(Err(Outcome::inconclusive(
+            format!("there is no operator to {what}"),
+            evidence.clone(),
+        )));
+    }
+    evidence.push(note(harness.now(), format!("asks the operator to {what}")));
+    let deadline = harness.now() + ANSWER_WAIT;
+    let mut reports = Vec::new();
+    loop {
+        match harness.operator_answer() {
+            Some(true) => break,
+            Some(false) => {
+                return Ok(Err(Outcome::inconclusive(
+                    format!("the operator did not {what}"),
+                    evidence.clone(),
+                )));
+            }
+            None if harness.now() >= deadline => {
+                return Ok(Err(Outcome::inconclusive(
+                    format!(
+                        "the operator was asked to {what}, and did not answer within {}",
+                        duration_text(ANSWER_WAIT)
+                    ),
+                    evidence.clone(),
+                )));
+            }
+            None => {}
+        }
+        let step = harness.now() + 100 * MILLISECOND;
+        reports.extend(session.states_until(harness, step)?);
+    }
+    evidence.push(note(harness.now(), "the operator says it is done"));
+    Ok(Ok(reports))
+}
+
+fn unreachable_joint(harness: &mut dyn Harness, pics: &Pics) -> Result<Outcome, HarnessError> {
+    let mut session = match session(harness, pics) {
+        Ok(session) => session,
+        Err(outcome) => return Ok(outcome),
+    };
+    let mut evidence = Vec::new();
+    if let Err(outcome) = reachable_joint(harness, &mut session, pics, &mut evidence)? {
+        return Ok(outcome);
+    }
+    if !pics.robotics.separate_drive {
+        return Ok(Outcome::pass(
+            "JOINT_UNREACHABLE clear in Active, SafeTorqueOff and Damping; the endpoint drives \
+             its joint itself",
+            evidence,
+        ));
+    }
+    lost_drive(harness, &mut session, pics, evidence)
+}
+
+/// Takes the joint through `Active`, `SafeTorqueOff` and `Damping`, none
+/// of which may set `JOINT_UNREACHABLE`.
+fn reachable_joint(
+    harness: &mut dyn Harness,
+    session: &mut RoboticsSession,
+    pics: &Pics,
+    evidence: &mut Vec<Evidence>,
+) -> Step {
+    let mut reached = session.bring_to_active(harness, settle(pics))?;
+    if reached {
+        let deadline = harness.now() + 500 * MILLISECOND;
+        session.states_until(harness, deadline)?;
+        drive(
+            harness,
+            session,
+            system::ARMED | system::HARD_STO_REQUEST,
+            10,
+        )?;
+        reached = session.bring_to_active(harness, settle(pics))?;
+    }
+    if reached {
+        session.send_commands(harness, false);
+        let deadline = harness.now() + 10 * session.cycle() + 2 * defaults::DAMPING_DURATION;
+        session.states_until(harness, deadline)?;
+    }
+    if let Some(report) = session.first_unreachable {
+        evidence.push(note(
+            report.time,
+            format!("JOINT_UNREACHABLE set in {}", report.describe()),
+        ));
+        return Ok(Err(if !pics.robotics.separate_drive {
+            Outcome::fail(
+                "sets JOINT_UNREACHABLE, though the PICS says no separate device drives its \
+                 joint (robotics.separate_drive)",
+                evidence.clone(),
+            )
+        } else if reached {
+            Outcome::fail(
+                "sets JOINT_UNREACHABLE with the drive connected",
+                evidence.clone(),
+            )
+        } else {
+            Outcome::inconclusive(
+                "sets JOINT_UNREACHABLE from the start: is the joint's drive connected and on?",
+                evidence.clone(),
+            )
+        }));
+    }
+    if !reached {
+        return Ok(Err(never_reached_after(
+            SafetyState::Active,
+            session,
+            evidence,
+        )));
+    }
+    evidence.push(note(
+        harness.now(),
+        "JOINT_UNREACHABLE clear in Active, SafeTorqueOff and Damping",
+    ));
+    Ok(Ok(()))
+}
+
+/// Has the operator take the joint's drive away and bring it back.
+fn lost_drive(
+    harness: &mut dyn Harness,
+    session: &mut RoboticsSession,
+    pics: &Pics,
+    mut evidence: Vec<Evidence>,
+) -> Result<Outcome, HarnessError> {
+    // Armed, not Active: the joint has no torque while the operator is at it.
+    if !session.bring_to(harness, SafetyState::Armed, settle(pics))? {
+        return Ok(never_reached_after(SafetyState::Armed, session, &evidence));
+    }
+    let mut reports = match ask_about_drive(harness, session, false, &mut evidence)? {
+        Ok(reports) => reports,
+        Err(outcome) => return Ok(outcome),
+    };
+    let told = harness.now();
+    if !reports.iter().any(StateReport::is_unreachable) {
+        session.wait_for(harness, told + LOSS_NOTICED, &|report| {
+            report.is_unreachable()
+        })?;
+        reports.extend(session.last_state);
+    }
+    let Some(lost) = reports.iter().position(StateReport::is_unreachable) else {
+        let last = reports.last().map_or("no state".to_owned(), |report| {
+            format!(
+                "{}, fault_flags 0x{:04x}",
+                report.describe(),
+                report.fault_flags
+            )
+        });
+        return Ok(Outcome::fail(
+            format!(
+                "did not set JOINT_UNREACHABLE within {} of the drive's loss (last: {last})",
+                duration_text(LOSS_NOTICED)
+            ),
+            evidence,
+        ));
+    };
+    if let Some(outcome) = loss_not_kept(&reports[lost..], "with the drive away", &evidence) {
+        return Ok(outcome);
+    }
+    evidence.push(note(
+        reports[lost].time,
+        "JOINT_UNREACHABLE set, in SafeTorqueOff",
+    ));
+
+    session.command_flags = command::CLEAR_FAULT_REQUEST;
+    let deadline = harness.now() + FLAG_KEPT;
+    let reports = session.states_until(harness, deadline)?;
+    session.command_flags = 0;
+    let when = "on a CLEAR_FAULT_REQUEST with the drive still away";
+    if let Some(outcome) = loss_not_kept(&reports, when, &evidence) {
+        return Ok(outcome);
+    }
+    evidence.push(note(
+        harness.now(),
+        "keeps both on a CLEAR_FAULT_REQUEST with the drive away",
+    ));
+
+    let mut reports = match ask_about_drive(harness, session, true, &mut evidence)? {
+        Ok(reports) => reports,
+        Err(outcome) => return Ok(outcome),
+    };
+    let deadline = harness.now() + FLAG_KEPT;
+    reports.extend(session.states_until(harness, deadline)?);
+    let when = "before the fault was cleared";
+    if let Some(outcome) = loss_not_kept(&reports, when, &evidence) {
+        return Ok(outcome);
+    }
+    evidence.push(note(
+        harness.now(),
+        "keeps both with the drive back, until the fault is cleared",
+    ));
+
+    session.command_flags = command::CLEAR_FAULT_REQUEST;
+    let deadline = harness.now() + CLEAR_TAKEN;
+    let cleared = session.wait_for(harness, deadline, &|report| !report.is_unreachable())?;
+    session.command_flags = 0;
+    let Some(cleared) = cleared else {
+        return Ok(Outcome::fail(
+            format!(
+                "still sets JOINT_UNREACHABLE after {} of CLEAR_FAULT_REQUEST with the drive back",
+                duration_text(CLEAR_TAKEN)
+            ),
+            evidence,
+        ));
+    };
+    evidence.push(note(
+        cleared.time,
+        format!("JOINT_UNREACHABLE clear, in {}", cleared.describe()),
+    ));
+    Ok(Outcome::pass(
+        "sets JOINT_UNREACHABLE and reports SafeTorqueOff when the drive is lost, keeps both \
+         until the drive is back and the fault is cleared, and sets the flag in no other state",
+        evidence,
     ))
 }
 

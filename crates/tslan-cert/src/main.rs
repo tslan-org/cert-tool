@@ -468,6 +468,10 @@ impl Shared {
                 "stay by the DUT, and answer each call from tslan-cert when asked"
             }
             #[cfg(target_os = "linux")]
+            (Self::Port(_), OperatorNeed::ConnectDrive) => {
+                "stay by the DUT, disconnect and connect the joint's drive when asked, and answer y once done"
+            }
+            #[cfg(target_os = "linux")]
             (Self::Port(_), OperatorNeed::ListenToOutputs) => {
                 "stay where you hear the DUT's audio outputs, and answer y or n when asked where a tone plays"
             }
@@ -685,6 +689,8 @@ fn run(target: &Target, pics: &Pics, options: &RunOptions) -> Result<ExitCode, S
             match need {
                 OperatorNeed::AnswerCalls =>
                     "as the DUT does not answer tslan-cert's calls without a person",
+                OperatorNeed::ConnectDrive =>
+                    "as only a person can disconnect the drive of a joint",
                 OperatorNeed::ListenToOutputs =>
                     "as no audio input (--audio-in) records the DUT's audio outputs",
                 OperatorNeed::PlaceCalls => "as only a person places, ends and declines calls",

@@ -773,6 +773,9 @@ pub struct RoboticsPics {
     /// It is a tool that is attached at run time or hot-swapped, so it
     /// takes its stream addresses with MAAP (Robotics, §6.1).
     pub hot_swappable: bool,
+    /// A separate device drives the joint it reports, such as a drive it
+    /// reaches over a local bus (Robotics, §4.3.3).
+    pub separate_drive: bool,
 }
 
 impl RoboticsPics {

@@ -23,7 +23,7 @@ use tslan_cert_engine::robotics::{
     defaults, estop, fault as fault_flag, kind, maap, status, system,
 };
 use tslan_cert_engine::sim::Emission;
-use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, Verdict};
+use tslan_cert_engine::{Frame, MICROSECOND, MILLISECOND, MacAddress, Nanos, SECOND, Verdict};
 
 use crate::claim;
 use crate::entity::EntityModel;
@@ -107,6 +107,21 @@ pub enum RoboticsFault {
     /// before its link went down, and streams to it at once, without
     /// probing first.
     MaapReusesPersistedAddress,
+    /// Sets `JOINT_UNREACHABLE` in every `SafeTorqueOff`, though it drives
+    /// its joint itself.
+    FlagsUnreachableInSto,
+    /// A zonal endpoint that reports `SafeTorqueOff` but no
+    /// `JOINT_UNREACHABLE` when it loses the joint's drive.
+    LostDriveNotFlagged,
+    /// A zonal endpoint that sets `JOINT_UNREACHABLE` but keeps the joint
+    /// in its state when it loses the drive.
+    LostDriveStaysArmed,
+    /// A zonal endpoint that takes a fault clear while the drive is still
+    /// away.
+    ClearsLostDrive,
+    /// A zonal endpoint that recovers as soon as the drive is back, without
+    /// a fault clear.
+    RecoversWithoutClear,
 }
 
 impl RoboticsFault {
@@ -144,6 +159,11 @@ impl RoboticsFault {
         Self::StateReservedBitsSet,
         Self::NoTuInHoldover,
         Self::MaapReusesPersistedAddress,
+        Self::FlagsUnreachableInSto,
+        Self::LostDriveNotFlagged,
+        Self::LostDriveStaysArmed,
+        Self::ClearsLostDrive,
+        Self::RecoversWithoutClear,
     ];
 
     /// Whether the fault is the controller's or the supervisor's, so it
@@ -202,6 +222,11 @@ impl FaultKind for RoboticsFault {
             Self::StateReservedBitsSet => "state-reserved-bits-set",
             Self::NoTuInHoldover => "no-tu-in-holdover",
             Self::MaapReusesPersistedAddress => "maap-reuses-persisted-address",
+            Self::FlagsUnreachableInSto => "flags-unreachable-in-sto",
+            Self::LostDriveNotFlagged => "lost-drive-not-flagged",
+            Self::LostDriveStaysArmed => "lost-drive-stays-armed",
+            Self::ClearsLostDrive => "clears-lost-drive",
+            Self::RecoversWithoutClear => "recovers-without-clear",
         }
     }
 
@@ -233,6 +258,11 @@ impl FaultKind for RoboticsFault {
             Self::StateReservedBitsSet => "ROBO-25",
             Self::NoTuInHoldover => "CORE-42",
             Self::MaapReusesPersistedAddress => "ROBO-28",
+            Self::FlagsUnreachableInSto
+            | Self::LostDriveNotFlagged
+            | Self::LostDriveStaysArmed
+            | Self::ClearsLostDrive
+            | Self::RecoversWithoutClear => "ROBO-29",
         }
     }
 
@@ -291,6 +321,19 @@ impl FaultKind for RoboticsFault {
             Self::MaapReusesPersistedAddress => {
                 "a tool that announces its old MAAP address on link-up without probing"
             }
+            Self::FlagsUnreachableInSto => {
+                "sets JOINT_UNREACHABLE in every SafeTorqueOff, though it drives its joint itself"
+            }
+            Self::LostDriveNotFlagged => {
+                "reports SafeTorqueOff but no JOINT_UNREACHABLE when it loses the joint's drive"
+            }
+            Self::LostDriveStaysArmed => {
+                "sets JOINT_UNREACHABLE but leaves the joint Armed when it loses the drive"
+            }
+            Self::ClearsLostDrive => "takes a fault clear while the joint's drive is still away",
+            Self::RecoversWithoutClear => {
+                "recovers as soon as the joint's drive is back, without a fault clear"
+            }
         }
     }
 
@@ -298,6 +341,10 @@ impl FaultKind for RoboticsFault {
         match self {
             Self::ControllerNoWorkingClock => controller_without_working_clock_pics(),
             Self::MaapReusesPersistedAddress => tool_pics(),
+            Self::LostDriveNotFlagged
+            | Self::LostDriveStaysArmed
+            | Self::ClearsLostDrive
+            | Self::RecoversWithoutClear => zonal_endpoint_pics(),
             _ if self.on_controller() => controller_pics(),
             _ => actuator_pics(),
         }
@@ -349,6 +396,7 @@ pub(crate) fn robot_settings() -> RoboticsPics {
         setpoint_streams: Vec::new(),
         event_streams: Vec::new(),
         hot_swappable: false,
+        separate_drive: false,
     }
 }
 
@@ -420,8 +468,21 @@ pub(crate) fn tool_pics() -> Pics {
     pics
 }
 
+/// A zonal endpoint, whose joint a separate drive on a local bus moves.
+pub(crate) fn zonal_endpoint_pics() -> Pics {
+    let mut pics = actuator_pics();
+    pics.robotics.separate_drive = true;
+    pics.device.name = "simulated zonal endpoint".to_owned();
+    pics
+}
+
 pub(crate) fn sample_pics() -> Vec<Pics> {
-    vec![controller_pics(), actuator_pics(), tool_pics()]
+    vec![
+        controller_pics(),
+        actuator_pics(),
+        tool_pics(),
+        zonal_endpoint_pics(),
+    ]
 }
 
 /// The time the state frames' `avtp_timestamp` adds to the observation:
@@ -430,6 +491,10 @@ const STATE_TRANSIT: Nanos = 2 * MILLISECOND;
 
 /// The `supervisor_epoch` of the first boot.
 const FIRST_EPOCH: u32 = 41;
+
+/// How long the simulated operator takes to disconnect or connect the
+/// drive.
+const OPERATOR_ACTS: Nanos = SECOND;
 
 /// How long a REBOOT keeps the robotics roles quiet.
 const REBOOT_TIME: Nanos = 300 * MILLISECOND;
@@ -546,6 +611,18 @@ struct Actuator {
     /// The offset of its robot time from the simulated time at the last
     /// state frame, to see the Working Clock jump.
     last_offset: Option<Nanos>,
+    /// Whether it lost the joint's drive and the fault is not cleared.
+    unreachable: bool,
+}
+
+/// The separate drive of a zonal endpoint's joint.
+#[derive(Debug, Clone, Copy)]
+struct SeparateDrive {
+    connected: bool,
+    /// It went away, and the endpoint has yet to notice.
+    lost: bool,
+    /// What the operator was asked to do, and when it is done.
+    asked: Option<(Nanos, bool)>,
 }
 
 /// Where a MAAP claim stands.
@@ -738,6 +815,8 @@ pub(crate) struct RoboticsNode {
     static_streams: Vec<((DescriptorType, u16), (u64, MacAddress))>,
     /// Its MAAP claim, if it is a hot-swappable tool.
     tool: Option<MaapTool>,
+    /// Its joint's drive, if it is a separate device.
+    drive: Option<SeparateDrive>,
 }
 
 impl RoboticsNode {
@@ -766,6 +845,12 @@ impl RoboticsNode {
             static_streams: static_streams(pics),
             tool: (robotics && pics.has_role(Role::Actuator) && pics.robotics.hot_swappable)
                 .then(|| MaapTool::new(mac)),
+            drive: (robotics && pics.has_role(Role::Actuator) && pics.robotics.separate_drive)
+                .then_some(SeparateDrive {
+                    connected: true,
+                    lost: false,
+                    asked: None,
+                }),
         }
     }
 
@@ -859,6 +944,7 @@ impl FaultyDut {
     fn start_robotics(&mut self, now: Nanos) {
         let local = self.local(now);
         let node = &mut self.robotics;
+        let unreachable = node.drive.is_some_and(|drive| !drive.connected);
         let epoch = if node.has(RoboticsFault::EpochNotPersisted) {
             FIRST_EPOCH
         } else {
@@ -889,6 +975,7 @@ impl FaultyDut {
             locked: false,
             settled_since: None,
             last_offset: None,
+            unreachable,
         });
         if let Some(tool) = node.tool.as_mut() {
             tool.restart_at = Some(now);
@@ -959,6 +1046,7 @@ impl FaultyDut {
             .is_some_and(|actuator| actuator.next_state <= now)
         {
             let before = self.safety_state();
+            self.follow_drive(now);
             self.actuator_tick(now);
             self.send_state(now, out);
             self.notify_change(before, out);
@@ -1135,6 +1223,55 @@ impl FaultyDut {
         }
     }
 
+    /// Takes the loss or the return of the joint's drive.
+    fn follow_drive(&mut self, now: Nanos) {
+        let fault = self.robotics.fault;
+        let node = &mut self.robotics;
+        let (Some(drive), Some(actuator)) = (node.drive.as_mut(), node.actuator.as_mut()) else {
+            return;
+        };
+        let next = if std::mem::take(&mut drive.lost) {
+            actuator.unreachable = true;
+            (fault != Some(RoboticsFault::LostDriveStaysArmed))
+                .then_some(SafetyState::SafeTorqueOff)
+        } else if drive.connected
+            && actuator.unreachable
+            && fault == Some(RoboticsFault::RecoversWithoutClear)
+        {
+            actuator.unreachable = false;
+            Some(SafetyState::Init)
+        } else {
+            None
+        };
+        if let Some(state) = next {
+            self.enter(now, state);
+        }
+    }
+
+    /// The operator was asked at `now` to connect or disconnect the
+    /// joint's drive: whether there is one. It is done a second later.
+    pub(crate) fn ask_drive_operator(&mut self, now: Nanos, connected: bool) -> bool {
+        let Some(drive) = self.robotics.drive.as_mut() else {
+            return false;
+        };
+        drive.asked = Some((now + OPERATOR_ACTS, connected));
+        true
+    }
+
+    /// The operator's answer by `now` about the joint's drive, which is
+    /// lost or back as they give it.
+    pub(crate) fn drive_answer(&mut self, now: Nanos) -> Option<bool> {
+        let drive = self.robotics.drive.as_mut()?;
+        let (done, connected) = drive.asked?;
+        if now < done {
+            return None;
+        }
+        drive.asked = None;
+        drive.connected = connected;
+        drive.lost = !connected;
+        Some(true)
+    }
+
     /// The actuator's checks on time: missed cycles, heartbeat loss, the
     /// Armed timeout and the end of Damping.
     fn actuator_tick(&mut self, now: Nanos) {
@@ -1222,6 +1359,16 @@ impl FaultyDut {
         }
         if fault == Some(RoboticsFault::StateReservedBitsSet) {
             status_flags |= RESERVED_STATUS_FLAG;
+        }
+        let flagged = match fault {
+            Some(RoboticsFault::LostDriveNotFlagged) => false,
+            Some(RoboticsFault::FlagsUnreachableInSto) => {
+                actuator.state == SafetyState::SafeTorqueOff
+            }
+            _ => actuator.unreachable,
+        };
+        if flagged {
+            actuator.events |= fault_flag::JOINT_UNREACHABLE;
         }
         let slot = JointState {
             position_rad: 0.25,
@@ -1414,6 +1561,8 @@ impl FaultyDut {
         let flags = received.message.header.system_flags;
         let counter = received.message.header.cycle_counter;
         let heartbeat_ok = self.heartbeat_ok(now);
+        let drive_there = self.robotics.drive.is_none_or(|drive| drive.connected)
+            || fault == Some(RoboticsFault::ClearsLostDrive);
         let Some(actuator) = self.robotics.actuator.as_mut() else {
             return;
         };
@@ -1421,9 +1570,11 @@ impl FaultyDut {
         if state == SafetyState::SafeTorqueOff {
             let clear = own.command_flags & command::CLEAR_FAULT_REQUEST != 0
                 && flags & (system::ACTIVE | system::SOFT_ESTOP | system::HARD_STO_REQUEST) == 0
-                && own.is_finite();
+                && own.is_finite()
+                && drive_there;
             if clear {
                 actuator.events = 0;
+                actuator.unreachable = false;
                 let next = if flags & system::ARMED != 0 {
                     SafetyState::Armed
                 } else {

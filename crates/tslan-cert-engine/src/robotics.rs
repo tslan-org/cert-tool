@@ -105,8 +105,11 @@ pub mod fault {
     pub const SOFT_ESTOP: u16 = 0x0040;
     /// `HARD_STO`.
     pub const HARD_STO: u16 = 0x0080;
-    /// Bits 11 to 15, reserved and sent as 0.
-    pub const RESERVED: u16 = 0xf800;
+    /// `JOINT_UNREACHABLE`: the endpoint lost the device that drives the
+    /// joint.
+    pub const JOINT_UNREACHABLE: u16 = 0x0800;
+    /// Bits 12 to 15, reserved and sent as 0.
+    pub const RESERVED: u16 = 0xf000;
 }
 
 /// `status_flags` bits of a `JointState` slot (§4.3.3).

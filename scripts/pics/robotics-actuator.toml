@@ -4,7 +4,7 @@
 #
 #   DUT=sim PICS=scripts/pics/robotics-actuator.toml scripts/try-on-veth.sh -- \
 #       ROBO-13.1 ROBO-14.1 ROBO-15.1 ROBO-16.1 ROBO-17.1 ROBO-18.1 \
-#       ROBO-24.1 ROBO-25.1 CORE-42.1
+#       ROBO-24.1 ROBO-25.1 ROBO-29.1 CORE-42.1
 roles = ["actuator"]
 working_clock = true
 

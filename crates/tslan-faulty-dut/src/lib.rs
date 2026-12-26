@@ -554,6 +554,7 @@ impl SimDevice for FaultyDut {
             OperatorTask::RestartDut => self.power_cycle(now),
             OperatorTask::SetMediaVlan { .. } => self.ask_lite_operator(now, task),
             OperatorTask::ReassociateStation => false,
+            OperatorTask::ConnectDrive { connected } => self.ask_drive_operator(now, connected),
             OperatorTask::CauseVoiceEvent
             | OperatorTask::PlayLocalSound
             | OperatorTask::ConfirmLocalSound { .. }
@@ -565,6 +566,7 @@ impl SimDevice for FaultyDut {
         self.listening_answer(now)
             .or_else(|| self.watching_answer(now))
             .or_else(|| self.voice_operator_answer(now))
+            .or_else(|| self.drive_answer(now))
     }
 
     fn audio_outputs(&mut self, from: Nanos, to: Nanos) -> Option<AudioRecording> {

@@ -187,9 +187,19 @@ pub struct StateReport {
     pub state: Option<SafetyState>,
     pub status_flags: u16,
     pub fault_flags: u16,
+    /// Whether any slot of the frame sets `JOINT_UNREACHABLE`.
+    pub any_unreachable: bool,
+    /// The state of the first slot that sets `JOINT_UNREACHABLE` outside
+    /// `SafeTorqueOff`, as `status_flags` carries it.
+    pub unreachable_not_off: Option<u16>,
 }
 
 impl StateReport {
+    /// Whether its joint sets `JOINT_UNREACHABLE`.
+    pub fn is_unreachable(&self) -> bool {
+        self.fault_flags & robotics::fault::JOINT_UNREACHABLE != 0
+    }
+
     /// Its state's name, or the code it carries.
     pub fn describe(&self) -> String {
         match self.state {
@@ -247,6 +257,8 @@ pub struct RoboticsSession {
     pub last_command: Option<(Nanos, bool)>,
     /// The last state the actuator reported.
     pub last_state: Option<StateReport>,
+    /// The first report with `JOINT_UNREACHABLE` in any slot.
+    pub first_unreachable: Option<StateReport>,
     /// Whether frames other than state frames are kept in `kept`.
     pub keep_other_frames: bool,
     /// Whether the actuator's state frames are kept in `kept` too.
@@ -256,6 +268,11 @@ pub struct RoboticsSession {
     pub kept: Vec<Received>,
     skipping: u32,
     commands_sent: u64,
+}
+
+/// Whether a slot sets `JOINT_UNREACHABLE`.
+fn is_unreachable(slot: &JointState) -> bool {
+    slot.fault_flags & robotics::fault::JOINT_UNREACHABLE != 0
 }
 
 /// Decodes a frame as the actuator's `JointStateArray`, the first slot
@@ -276,6 +293,13 @@ pub fn state_report(received: &Received, state_stream: Option<u64>) -> Option<St
         state: slot.safety_state(),
         status_flags: slot.status_flags,
         fault_flags: slot.fault_flags,
+        any_unreachable: slots.iter().any(is_unreachable),
+        unreachable_not_off: slots
+            .iter()
+            .find(|slot| {
+                is_unreachable(slot) && slot.safety_state() != Some(SafetyState::SafeTorqueOff)
+            })
+            .map(|slot| slot.status_flags & robotics::status::SAFETY_STATE),
     })
 }
 
@@ -315,6 +339,7 @@ impl RoboticsSession {
             last_good_heartbeat: None,
             last_command: None,
             last_state: None,
+            first_unreachable: None,
             keep_other_frames: false,
             keep_state_frames: false,
             kept: Vec::new(),
@@ -572,6 +597,7 @@ impl RoboticsSession {
             let keep = self.keep_other_frames;
             let keep_states = self.keep_state_frames;
             let mut last_state = None;
+            let mut first_unreachable = self.first_unreachable;
             let mut kept = Vec::new();
             let mut last_sync = None;
             let end = self.time.run_until(harness, wake, &mut |event| {
@@ -588,6 +614,9 @@ impl RoboticsSession {
                         kept.push(received.clone());
                     }
                     last_state = Some(report);
+                    if report.any_unreachable {
+                        first_unreachable.get_or_insert(report);
+                    }
                     observer(&SessionEvent::State(report))
                 } else {
                     if keep {
@@ -597,6 +626,7 @@ impl RoboticsSession {
                 }
             })?;
             self.kept.extend(kept);
+            self.first_unreachable = first_unreachable;
             if last_sync.is_some() {
                 self.last_sync = last_sync;
             }

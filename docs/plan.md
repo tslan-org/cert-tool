@@ -367,9 +367,9 @@ captures checkable, and certification rests on that.
 | Robotics 1.0 | bridge, controller, safety supervisor, actuator | 1 to 3 ports; Tier 2 needs TAS and preemption | Domain 1 relay and endpoint rules; PCP and queue mapping; CBS idle slopes and the 75% budget; PSFP policing; CRC-32C, epochs and counters; the safety state machine, driven by faults and read from `JointStateArray`; heartbeat rate and contents; the ATDECC entity | Actuators are tested with their motors disconnected or in a fixture; the tester never sends torque to a moving robot |
 | Robotics TSCF 1.0 | sensor talker, motion controller, actuator listener, bridge, ATDECC controller | 1 to 3 ports | `ACF_SENSOR` and `ACF_GPC` formats; timestamps; Class C use and the fallback to A; adopting the Class C Domain; packing; SENSOR_CLUSTER descriptors; a bridge's Class C support, priority regeneration and 75% limit | "Applies values at their presentation time" needs feedback from the actuator |
 
-The conformance tables have 384 rows: AVB Core 54, Basic Audio 19,
-Extended Audio 4, Basic Video 65, Extended Video 22, AVB Lite 18, AVB
-Wireless 56, Voice Assistant 26, AV Calling 57, Robotics 28 and Robotics
+The conformance tables have 388 rows: AVB Core 55, Basic Audio 19,
+Extended Audio 4, Basic Video 65, Extended Video 23, AVB Lite 18, AVB
+Wireless 56, Voice Assistant 26, AV Calling 57, Robotics 30 and Robotics
 TSCF 35. `tslan-cert coverage` shows which have a test.
 
 ## Testing the tester

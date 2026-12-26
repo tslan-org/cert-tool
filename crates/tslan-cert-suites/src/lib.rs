@@ -96,6 +96,9 @@ impl Observes {
 pub enum OperatorNeed {
     /// To answer each call from tslan-cert.
     AnswerCalls,
+    /// To disconnect the drive of a zonal endpoint's joint, and connect it
+    /// again.
+    ConnectDrive,
     /// To say where tslan-cert's tones play from the DUT's audio outputs.
     ListenToOutputs,
     /// To place, end and decline calls on the DUT.
@@ -296,6 +299,8 @@ pub fn operator_need(case: &TestCase, pics: &Pics, audio_inputs: u16) -> Option<
         Some(OperatorNeed::PlaceCalls)
     } else if lite::OPERATOR_TESTS.contains(&case.id) {
         Some(OperatorNeed::SetMediaVlan)
+    } else if robotics::needs_operator(case.id, pics) {
+        Some(OperatorNeed::ConnectDrive)
     } else {
         None
     }
