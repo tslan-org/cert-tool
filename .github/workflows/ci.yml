@@ -12,9 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # The Rust that rust-toolchain.toml pins.
+      - run: rustup toolchain install
       # The ALSA headers, for avb-stream's audio crate; tslan-cert does
       # not load ALSA when it runs.
       - run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev
@@ -29,7 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # The Rust that rust-toolchain.toml pins.
+      - run: rustup toolchain install
       # The ALSA headers, for avb-stream's audio crate; tslan-cert does
       # not load ALSA when it runs.
       - run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev

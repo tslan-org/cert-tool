@@ -15,7 +15,7 @@ tslan-cert is early work. Each section says what works today and marks what is s
 
 ### To try it
 
-A computer with Rust 1.95 or later. Nothing else: the simulated device runs inside the tool.
+A computer with Rust 1.95 or later; with rustup, the first `cargo` command here downloads the version this repository pins. Nothing else: the simulated device runs inside the tool.
 
 ### To test a device
 
