@@ -1009,6 +1009,7 @@ version = "0.1.0"
 dependencies = [
  "atdecc 0.3.1",
  "avb-mrp",
+ "avb-net",
  "avb-stream",
  "gptp",
  "raw-ether",
@@ -1052,6 +1053,7 @@ dependencies = [
  "avb-mrp",
  "avb-stream",
  "gptp",
+ "tslan-cert-catalog",
  "tslan-cert-engine",
 ]
 
