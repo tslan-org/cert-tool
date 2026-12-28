@@ -1,0 +1,7 @@
+# The Rust that CI, the release builds and, through rustup, local builds
+# use. README.md says how to raise it. The oldest Rust that tslan-cert
+# supports is rust-version in Cargo.toml.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

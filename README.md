@@ -32,6 +32,25 @@ Before a run on a port, `tslan-cert doctor --port INTERFACE` checks that the por
 
 The catalog embeds each profile's title, version and Conformance section, copied from a checkout of tslan-org/profiles with `scripts/sync-profiles.sh`; `crates/tslan-cert-catalog/profiles/SOURCE` records the commit.
 
+## Rust version
+
+`rust-toolchain.toml` pins the Rust that CI and the release builds use. With [rustup](https://rustup.rs), every `cargo` command in this repository uses it too, and rustup downloads it the first time. A Rust installed another way, such as a distribution's package, ignores the file: it builds tslan-cert if it is at least the `rust-version` in `Cargo.toml`, but its formatting and lints can differ from CI's.
+
+To raise the pin:
+
+1. Set `channel` in `rust-toolchain.toml` to the full version, such as `1.101.0`. Nothing else names it.
+2. Run CI's checks, and fix what the new version reports:
+
+   ```sh
+   cargo fmt --all --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+
+3. Commit the pin and the fixes together.
+
+The "Latest stable Rust" workflow runs the same checks every Monday with the newest stable Rust. It blocks nothing; when it fails, its log shows what raising the pin would need. To try that Rust locally, run `rustup update stable`, then put `+stable` after `cargo`, as in `cargo +stable clippy`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

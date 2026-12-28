@@ -1,0 +1,35 @@
+name: Latest stable Rust
+
+# CI's checks with the newest stable Rust instead of the one that
+# rust-toolchain.toml pins, so that new lints show up before the pin is
+# raised. It runs weekly or by hand, never on a push or a pull request,
+# so a failure here blocks nothing.
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Takes precedence over rust-toolchain.toml.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustc --version
+      # The ALSA headers, for avb-stream's audio crate; tslan-cert does
+      # not load ALSA when it runs.
+      - run: sudo apt-get update -q && sudo apt-get install -q -y libasound2-dev
+      # Each check runs even if an earlier one fails, to show everything
+      # that raising the pin would need.
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --workspace
+        if: ${{ !cancelled() }}
