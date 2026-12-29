@@ -16,9 +16,10 @@ In the Status column, M is mandatory, R is recommended and O is optional.
 | ROBO-01 | Relays IEEE 802.1AS Domain 1 (Working Clock) as the AVB Core Profile specifies (§2.2, §2.4), with fixed port roles, support for `initialLogPdelayReqInterval = -5` and `initialLogSyncInterval` of `-7` and `-6`, and a steady-state Pdelay interval of at most 1 s | M | §2.1, §2.2 |
 | ROBO-02 | When it is the Working Clock grandmaster, keeps to the grandmaster rules of the AVB Core Profile (§2.4) while any actuator is armed or active | M | §2.1 |
 | ROBO-03 | Runs IEEE 802.1AS Domain 0 with BTCA active whenever AVB media endpoints are present | M | §2.1 |
-| ROBO-04 | Transmits and receives gPTP frames untagged, at the highest internal priority (express in Tier 2) | M | §3.1 |
+| ROBO-04 | Transmits and receives gPTP frames untagged, at the highest internal priority (express on a port that uses Frame Preemption) | M | §3.1 |
 | ROBO-05 | Supports 8 priorities, preserves priorities 3 and 2 for SR Classes A and B, supports SR Class C at priority 6, places no unshaped strict-priority queue above priorities 2 and 3, maps priorities to queues as §3.1 specifies for ports with eight and with four queues, and carries robotics control traffic in SR Class C, on VID 2 or on the Robotics Control VLAN (VID 3) | M | §3.1 |
-| ROBO-06 | Configures static CBS idle slopes for priority 7 and for the SR Class C reservations of core body streams, keeps the total shaped plus gated bandwidth within 75% of the port rate, and enforces either the Tier 1 store-and-forward cycle bounds or Tier 2 TAS plus Frame Preemption | M | §1.2, §3.2 |
+| ROBO-06 | Configures static CBS idle slopes for priority 7 and for the SR Class C reservations of core body streams, keeps the total shaped plus gated bandwidth within 75% of the port rate, and enforces either the Tier 1 store-and-forward cycle bounds or Tier 2 TAS with a guard band sized as §3.2 specifies | M | §1.2, §3.2 |
+| ROBO-31 | In Tier 2, supports Frame Preemption (802.1Qbu / 802.3br) on its trunk and limb ports, with priorities 7 and 6 express and all other priorities preemptable | R | §1.2, §3.2 |
 | ROBO-07 | Enforces PSFP (802.1Qci) or equivalent ingress policing on every port, including the controller and safety supervisor ports, and isolates perception streams from limb ports | M | §3.3 |
 | ROBO-20 | Does not let an external service, tether, or docking port join Domain 1 as a `TimeReceiverPort` | M | §2.2 |
 | | **Controller and Safety Supervisor** | | |

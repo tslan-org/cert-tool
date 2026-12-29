@@ -42,10 +42,19 @@ pub const UNTESTED: &[UntestedRequirement] = &[
     UntestedRequirement {
         requirement: "ROBO-06",
         how: Untested::NotTestable(
-            "static idle slopes, the Tier 1 cycle bounds and TAS with Frame Preemption show only \
-             in how the bridge spaces frames under load at line rate, which needs hardware receive \
-             stamps and traffic generation this version lacks; class C's share of the 75% is \
-             checked by TSCF-21.1",
+            "static idle slopes, the Tier 1 cycle bounds, and the Tier 2 TAS window and the length \
+             of its guard band show only in how the bridge spaces frames under load at line rate, \
+             which needs hardware receive stamps and traffic generation this version lacks; class \
+             C's share of the 75% is checked by TSCF-21.1",
+        ),
+    },
+    UntestedRequirement {
+        requirement: "ROBO-31",
+        how: Untested::NotTestable(
+            "a bridge splits frames only towards a port that supports Frame Preemption too, and \
+             that port's hardware joins the fragments before tslan-cert sees them; reading which \
+             priorities are express needs port support this version lacks. A Tier 2 bridge \
+             conforms without Frame Preemption",
         ),
     },
     UntestedRequirement {
@@ -143,7 +152,8 @@ pub static TESTS: [TestCase; 13] = [
         title: "gPTP frames untagged",
         purpose: "Runs gPTP neighbors on two ports, one of them a grandmaster, for 15 s, and \
             checks that every gPTP frame the bridge sends is untagged and that it answers the \
-            tester's untagged Pdelay_Req.",
+            tester's untagged Pdelay_Req. The queue the frames leave from, and whether it is \
+            express, does not show on the wire.",
         observes: Observes::Wire,
         duration_seconds: 18,
         applies: robotics_bridges,

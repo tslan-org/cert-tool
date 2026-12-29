@@ -24,7 +24,7 @@ A computer with Rust 1.95 or later; with rustup, the first `cargo` command here 
 | An endpoint, any wired profile | A Linux computer with one Intel I210, I225 or I226 Ethernet port, cabled straight to the device |
 | A bridge | Three such ports, one for each neighbor tslan-cert plays, and one for propagation tests |
 | AVB Wireless, an access point or a station | An Intel AX210 Wi-Fi card |
-| Robotics Tier 2 bridges | Ports that schedule transmissions (TAS) and preempt frames; `tslan-cert doctor` says whether yours do |
+| Robotics Tier 2 bridges | The same ports as any bridge. The TAS window, its guard band (ROBO-06) and Frame Preemption (ROBO-31) are not tested today |
 | An audio listener, optionally | A sound card input on the tester computer, cabled to the device's audio outputs, and `arecord` from alsa-utils; without it, you listen to the outputs yourself |
 
 Today tslan-cert runs on one port, on Linux, as root: it opens raw sockets, turns on the port's hardware time stamps, and takes the link down and up with `ip`. More ports, for bridges, and Wi-Fi are planned. [Connect the device](#4-connect-the-device) walks you through hooking it up.
