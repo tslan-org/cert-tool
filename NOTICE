@@ -1,0 +1,9 @@
+tslan-cert
+Copyright (c) 2026 tsLAN
+
+The files in crates/tslan-cert-catalog/profiles, which tslan-cert embeds and
+quotes in its output, are excerpts of the tsLAN profiles
+(https://github.com/tslan-org/profiles), cut down to their title, version and
+Conformance section. They are Copyright (c) 2026 tsLAN and licensed under the
+Creative Commons Attribution 4.0 International License
+(https://creativecommons.org/licenses/by/4.0/).

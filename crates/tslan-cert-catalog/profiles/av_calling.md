@@ -1,4 +1,4 @@
-<!-- From av_calling.md in tslan-org/profiles: its title, version and Conformance section. -->
+<!-- From av_calling.md in tslan-org/profiles: its title, version and Conformance section. Copyright (c) 2026 tsLAN, CC BY 4.0, https://creativecommons.org/licenses/by/4.0/ -->
 
 # AV Calling Profile
 

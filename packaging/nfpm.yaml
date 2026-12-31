@@ -17,7 +17,7 @@ priority: optional
 maintainer: tsLAN <https://github.com/tslan-org>
 vendor: tsLAN
 homepage: https://github.com/tslan-org/cert-tool
-license: MIT
+license: Apache-2.0 AND CC-BY-4.0
 description: |-
   Conformance tests for the tsLAN profiles, for endpoints and bridges
   tslan-cert checks whether an endpoint or a bridge meets the tsLAN

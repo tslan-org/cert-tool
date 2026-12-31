@@ -18,6 +18,7 @@ files="/usr/bin/tslan-cert
 /usr/share/doc/tslan-cert/README.md
 /usr/share/doc/tslan-cert/guide.md
 /usr/share/doc/tslan-cert/LICENSE
+/usr/share/doc/tslan-cert/NOTICE
 /usr/share/tslan-cert/try-on-veth.sh
 /usr/share/tslan-cert/pics/stream-endpoint.toml"
 
@@ -34,7 +35,8 @@ case $package in
     sed -i '/^NoExtract/d' /etc/pacman.conf
     pacman -Syu --noconfirm -q && pacman -U --noconfirm "$package"
     files="$files
-/usr/share/licenses/tslan-cert/LICENSE"
+/usr/share/licenses/tslan-cert/LICENSE
+/usr/share/licenses/tslan-cert/NOTICE"
     ;;
 *) fail "no package manager for $package" ;;
 esac

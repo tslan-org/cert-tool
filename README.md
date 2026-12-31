@@ -53,4 +53,6 @@ The "Latest stable Rust" workflow runs the same checks every Monday with the new
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Apache License 2.0, see [LICENSE](LICENSE). The profile text in `crates/tslan-cert-catalog/profiles` is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), see [NOTICE](NOTICE).
+
+Versions published before this change were also offered under the MIT License, and stay available under it.

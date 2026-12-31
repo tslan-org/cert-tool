@@ -21,7 +21,7 @@ profiles=(avb_core.md audio_basic.md audio_extended.md video_basic.md video_exte
 extract() {
     awk -v file="$(basename "$1")" '
         NR == 1 {
-            printf "<!-- From %s in tslan-org/profiles: its title, version and Conformance section. -->\n\n", file
+            printf "<!-- From %s in tslan-org/profiles: its title, version and Conformance section. Copyright (c) 2026 tsLAN, CC BY 4.0, https://creativecommons.org/licenses/by/4.0/ -->\n\n", file
         }
         !title && /^# / { print; print ""; title = 1; next }
         !version && /^Version:/ { print; print ""; version = 1; next }

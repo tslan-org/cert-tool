@@ -1,4 +1,4 @@
-<!-- From audio_basic.md in tslan-org/profiles: its title, version and Conformance section. -->
+<!-- From audio_basic.md in tslan-org/profiles: its title, version and Conformance section. Copyright (c) 2026 tsLAN, CC BY 4.0, https://creativecommons.org/licenses/by/4.0/ -->
 
 # Basic Audio Profile
 

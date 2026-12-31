@@ -4,7 +4,7 @@ description = "The requirement IDs of each tsLAN profile version, read from the 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "Apache-2.0 AND CC-BY-4.0"
 repository.workspace = true
 
 [lints]

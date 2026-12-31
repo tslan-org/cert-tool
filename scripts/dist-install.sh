@@ -19,6 +19,7 @@ install -D -m 0755 "$target/tslan-cert" "$root$prefix/bin/tslan-cert"
 install -D -m 0644 "$here/README.md" "$root$prefix/share/doc/tslan-cert/README.md"
 install -D -m 0644 "$here/docs/guide.md" "$root$prefix/share/doc/tslan-cert/guide.md"
 install -D -m 0644 "$here/LICENSE" "$root$prefix/share/doc/tslan-cert/LICENSE"
+install -D -m 0644 "$here/NOTICE" "$root$prefix/share/doc/tslan-cert/NOTICE"
 # Runs the tests on a virtual link; it takes the program to run, here
 # $prefix/bin/tslan-cert, as its first argument.
 install -D -m 0755 "$here/scripts/try-on-veth.sh" "$root$prefix/share/tslan-cert/try-on-veth.sh"

@@ -12,7 +12,7 @@ How tslan-cert is released, and how to build its packages yourself.
 | `../scripts/dist-install.sh` | Lays the files out as every package installs them |
 | `../.github/workflows/release.yml` | Builds, tests and attests a release, and drafts it on GitHub |
 
-Every package installs the same files: `/usr/bin/tslan-cert`; the LICENSE, README and guide in `/usr/share/doc/tslan-cert`; `scripts/try-on-veth.sh` as `/usr/share/tslan-cert/try-on-veth.sh`; and the sample PICS from `scripts/pics` in `/usr/share/tslan-cert/pics`. The Arch package also puts the LICENSE in `/usr/share/licenses/tslan-cert`, as Arch asks. tslan-cert runs as root when it tests a device, so no package adds a service or a user.
+Every package installs the same files: `/usr/bin/tslan-cert`; the LICENSE, NOTICE, README and guide in `/usr/share/doc/tslan-cert`; `scripts/try-on-veth.sh` as `/usr/share/tslan-cert/try-on-veth.sh`; and the sample PICS from `scripts/pics` in `/usr/share/tslan-cert/pics`. The Arch package also puts the LICENSE and NOTICE in `/usr/share/licenses/tslan-cert`, as Arch asks. tslan-cert runs as root when it tests a device, so no package adds a service or a user.
 
 ## Making a release
 

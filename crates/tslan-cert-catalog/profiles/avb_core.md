@@ -1,4 +1,4 @@
-<!-- From avb_core.md in tslan-org/profiles: its title, version and Conformance section. -->
+<!-- From avb_core.md in tslan-org/profiles: its title, version and Conformance section. Copyright (c) 2026 tsLAN, CC BY 4.0, https://creativecommons.org/licenses/by/4.0/ -->
 
 # AVB Core Profile
 

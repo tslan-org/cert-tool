@@ -4,7 +4,7 @@ description = "Conformance tests for the tsLAN profiles, for endpoints and bridg
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "Apache-2.0 AND CC-BY-4.0"
 repository.workspace = true
 
 [lints]

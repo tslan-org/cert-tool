@@ -121,7 +121,7 @@ jobs:
           name=tslan-cert-$VERSION-$TARGET
           install -d -m 0755 "$name"
           install -m 0755 "target/$TARGET/release/tslan-cert" scripts/try-on-veth.sh "$name/"
-          install -m 0644 README.md LICENSE docs/guide.md "$name/"
+          install -m 0644 README.md LICENSE NOTICE docs/guide.md "$name/"
           install -d -m 0755 "$name/pics"
           install -m 0644 scripts/pics/*.toml "$name/pics/"
           tar --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
